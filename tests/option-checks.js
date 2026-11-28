@@ -43,6 +43,10 @@ const rejects = async (name, fn, Type) => {
         await rejects(`encodeJPEG quality ${quality}`, () => image.encodeJPEG({quality}), RangeError);
     }
     for (const quality of [0, 1, 100]) await image.encodeJPEG({quality});
+    // (a progressive JPEG is true or false, not truthy)
+    for (const progressive of ['yes', 1, null, 'true', {}])
+        await rejects(`encodeJPEG progressive ${progressive}`, () => image.encodeJPEG({progressive}), TypeError);
+    for (const progressive of [true, false]) await image.encodeJPEG({progressive});
     for (const quality of [-1, 101, NaN]) {
         await rejects(`encodeAVIF quality ${quality}`, () => image.encodeAVIF({quality}), RangeError);
         await rejects(`encodeAVIF alphaQuality ${quality}`, () => image.encodeAVIF({alphaQuality: quality}), RangeError);
