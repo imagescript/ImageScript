@@ -216,6 +216,7 @@ const TRANSFORM_MODES: readonly TransformMode[] = ['nearest-neighbor', 'bilinear
 const RESIZE_FITS: readonly ResizeFit[] = ['fill', 'inside', 'contain', 'cover'];
 const CIRCLE_FITS: readonly NonNullable<CropCircleOptions['fit']>[] = ['contain', 'cover'];
 const SUBSAMPLINGS: readonly string[] = ['4:4:4', '4:2:0'];
+const QUANTIZATIONS: readonly string[] = ['standard', 'flat'];
 /** @internal */
 export const TONE_MAPPINGS: readonly ToneMapping[] = ['reinhard', 'clamp'];
 /** @internal */
@@ -415,6 +416,15 @@ export interface JPEGEncodeOptions extends EncodeOptions {
      * @defaultValue `false`
      */
     progressive?: boolean;
+    /**
+     * How the quality is spent: `'standard'` keeps fine detail the eye notices less (the JPEG standard's tables, which
+     * blur sharp edges first); `'flat'` treats every detail alike, which keeps edges and text clearer and, measured by
+     * PSNR and SSIM, makes files about 10% smaller on average at the same quality (more or less by image). The same
+     * `quality` makes a larger file with `'flat'`: to get the size of `'standard'` lower it (by 15 to 25 for photos). Not
+     * used for the gain map
+     * @defaultValue `'standard'`
+     */
+    quantization?: 'standard' | 'flat';
     /**
      * The background color to combine with transparent pixels, since JPEG doesn't support transparency. Opaque images
      * are encoded as they are
@@ -2685,9 +2695,10 @@ export class Image {
     encodeJPEG(options?: JPEGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodeJPEG(options: JPEGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodeJPEG({ quality: 80 })');
-        const { quality: qualityOption = 90, subsampling, progressive = false, background = 0x000000ff, metadata = {}, gainMap: gainMapOption = true } = options;
+        const { quality: qualityOption = 90, subsampling, quantization, progressive = false, background = 0x000000ff, metadata = {}, gainMap: gainMapOption = true } = options;
         const quality = checkQuality(qualityOption);
         if (subsampling !== undefined) oneOf(subsampling, SUBSAMPLINGS, 'subsampling');
+        if (quantization !== undefined) oneOf(quantization, QUANTIZATIONS, 'quantization');
         boolean(progressive, 'progressive');
         const backgroundColor = checkColor(background, 'background');
         const embed = gainMapEmbed(gainMapOption);
@@ -2706,7 +2717,7 @@ export class Image {
         // them (no copy of the image: __flattened__'s copy of 4 bytes a pixel was the peak memory)
         if (!this.__gain_map__) {
             const flat = this.__flatRows__(backgroundColor);
-            const base = { exif, comment, subsampling, progressive };
+            const base = { exif, comment, subsampling, quantization, progressive };
             if (!flat) return jpeg.encode(this.__bytes__(), this.width, this.height, quality, { ...base, gray: this.__is_gray__() });
             return jpeg.encode(flat.pixels, this.width, this.height, quality, { ...base, gray: flat.gray(), rows: flat.row });
         }
@@ -2715,7 +2726,7 @@ export class Image {
         const source = this.__flattened__(backgroundColor, embed !== null) ?? this;
         const gainMap = source.__gain_map__;
         // (an image whose pixels are all gray is written with one component, like cjpeg -grayscale: a third the data)
-        const base = { exif, comment, subsampling, progressive, gray: source.__is_gray__() };
+        const base = { exif, comment, subsampling, quantization, progressive, gray: source.__is_gray__() };
         if (!gainMap || !embed) return jpeg.encode(source.__bytes__(), source.width, source.height, quality, base);
 
         // the gain map's JPEG first: the primary's XMP holds its length

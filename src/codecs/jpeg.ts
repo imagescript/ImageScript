@@ -1482,6 +1482,9 @@ const CHROMA_QUANTIZATION = [
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
 ];
 
+// the flat tables of mozjpeg (jcparam.c, quant_tbl_master[1]): every coefficient is quantized alike
+const FLAT_QUANTIZATION = new Array<number>(64).fill(16);
+
 // libjpeg's fixed point RGB -> YCbCr tables (jccolor.c): Y = (Y_R[r] + Y_G[g] + Y_B[b]) >> 16, Cb with CB_R, CB_G and
 // CB_B, Cr with CB_B (for red), CR_G and CR_B
 const fix16 = (x: number): number => Math.round(x * 65536);
@@ -1545,8 +1548,10 @@ export interface EncodeMetadata {
     fullChroma?: boolean;
     /** the chroma subsampling, overriding the default by quality (4:2:0 up to 90, 4:4:4 above) */
     subsampling?: '4:4:4' | '4:2:0';
-    /** whether to write a progressive JPEG (mozjpeg's scans, each with Huffman tables made for it) */
+    /** whether to write a progressive JPEG (scans from mozjpeg's scan search, each with Huffman tables made for it) */
     progressive?: boolean;
+    /** the quantization tables: Annex K's (default), or all 16 (flat), scaled by the quality alike */
+    quantization?: 'standard' | 'flat';
     /**
      * with it, `pixels` is the one row of scratch pixels (width * 4 bytes): `rows(y)` fills it with row y before the
      * row is read, so the pixels need not be in memory whole (the image composited onto a background, row by row)
@@ -1556,14 +1561,14 @@ export interface EncodeMetadata {
     maxTokens?: number;
 }
 
-export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, progressive = false, rows, maxTokens = MAX_TOKENS }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
+export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, quantization, progressive = false, rows, maxTokens = MAX_TOKENS }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
     if (!width || !height) throw new RangeError('JPEG: invalid dimensions');
     checkFormatSize('JPEG', width, height, 0xffff);
 
     quality = Math.min(100, Math.max(1, Math.round(quality)));
     const scale = quality < 50 ? Math.floor(5000 / quality) : 200 - quality * 2;
     const scaleTable = (base: number[]): number[] => base.map(v => Math.min(255, Math.max(1, Math.floor((v * scale + 50) / 100))));
-    const tables = [scaleTable(LUMA_QUANTIZATION), scaleTable(CHROMA_QUANTIZATION)];
+    const tables = quantization === 'flat' ? [scaleTable(FLAT_QUANTIZATION), scaleTable(FLAT_QUANTIZATION)] : [scaleTable(LUMA_QUANTIZATION), scaleTable(CHROMA_QUANTIZATION)];
     const divisors = tables.map(reciprocals);
 
     // like libjpeg-turbo (cjpeg -optimize, -sample 1x1 above 90), byte for byte: its color conversion, downsampling,

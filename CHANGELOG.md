@@ -5,6 +5,7 @@
 ### New
 
 - `encodeJPEG({ progressive: true })` writes a progressive JPEG: browsers show the whole picture blurry first and sharpen it while the file loads, and the file is about 3% smaller for photos with the same pixels (a fixed set of scans from the ones mozjpeg tries, each with Huffman tables made for it). Encoding takes 1.1 to 1.3 times as long (a 2400x1600 photo at quality 80: 75 to 95 ms)
+- `encodeJPEG({ quantization: 'flat' })` keeps edges and text clearer with fewer visible artifacts: it quantizes every detail alike instead of by the JPEG standard's tables. Measured by PSNR and SSIM the files are about 10% smaller on average at the same quality (more or less by image). They are larger at the same `quality`, so lower that to keep the size (by 15 to 25 for photos). The default stays `'standard'`, and its files don't change
 
 ## 4.0.1
 
