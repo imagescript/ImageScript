@@ -1640,7 +1640,7 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
     const blocksPerMcu = gray ? 1 : hmax * hmax + 2;
     const count = mcusPerLine * mcusPerColumn * blocksPerMcu;
     const coefficients = new Int16Array(count * 64);
-    const owners = new Uint8Array(count), ends = new Uint8Array(count);
+    const owners = new Uint8Array(count), ends = new Uint8Array(count), masks = new Uint32Array(count * 2);
     const block = new Int32Array(64);
     let n = 0;
 
@@ -1666,20 +1666,26 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
                         }
 
                         fdct(plane, by * 8 * stride + bx * 8, stride, block);
-                        let end = 0;
+                        let end = 0, low = 0, high = 0;
                         for (let k = 0; k < 64; k++) {
                             // (the magnitude's, the product below 2^32, signed again)
                             const i = ZIGZAG[k], t = block[i], sign = t >> 31;
                             const value = (Math.imul((t ^ sign) - sign + reciprocal[64 + i], reciprocal[i]) >>> reciprocal[128 + i] ^ sign) - sign;
                             coefficients[o + k] = value;
-                            if (value) end = k;
+                            if (value) {
+                                end = k;
+                                if (k < 32) low |= 1 << k;
+                                else high |= 1 << k - 32;
+                            }
                         }
                         ends[n] = end;
+                        masks[n * 2] = low;
+                        masks[n * 2 + 1] = high;
                     }
                 }
             }
 
-    const blocks = { coefficients, owners, ends, count };
+    const blocks = { coefficients, owners, ends, masks, count };
 
     // (sequential: pass 1 gathers symbol statistics, pass 2 writes with optimal tables; progressive: both per scan)
     const frequencies = [new Int32Array(257), new Int32Array(257), new Int32Array(257), new Int32Array(257)];
@@ -1778,38 +1784,15 @@ interface ProgressiveComponent {
 
 // jcphuff.c's encoders of one scan: counts the symbols of its Huffman tables (`counts`), or writes the scan with them
 // (`tables`)
-class ScanCoder {
-    private eobrun = 0;
+abstract class ScanCoder {
+    protected eobrun = 0;
     // correction bits waiting for the end-of-band run, and how many
-    private readonly pending = new Uint8Array(MAX_CORR_BITS);
-    private waiting = 0;
-    private readonly magnitudes = new Int32Array(64);
+    protected readonly pending = new Uint8Array(MAX_CORR_BITS);
+    protected waiting = 0;
 
-    private readonly writer: BitWriter;
-    private readonly counts: Int32Array[] | null;
-    private readonly tables: OptimalTable[] | null;
-
-    constructor(writer: BitWriter, counts: Int32Array[] | null, tables: OptimalTable[] | null) {
-        this.writer = writer;
-        this.counts = counts;
-        this.tables = tables;
-    }
-
-    private symbol(table: number, symbol: number): void {
-        if (this.counts) this.counts[table][symbol]++;
-        else {
-            const { codes, sizes } = (this.tables as OptimalTable[])[table];
-            this.writer.write(codes[symbol], sizes[symbol]);
-        }
-    }
-
-    private bits(value: number, size: number): void {
-        if (!this.counts) this.writer.write(value, size);
-    }
-
-    private buffered(start: number, count: number): void {
-        if (!this.counts) for (let i = 0; i < count; i++) this.writer.write(this.pending[start + i], 1);
-    }
+    protected abstract symbol(table: number, symbol: number): void;
+    protected abstract bits(value: number, size: number): void;
+    protected abstract buffered(start: number, count: number): void;
 
     private emitEobrun(table: number): void {
         if (this.eobrun === 0) return;
@@ -1839,90 +1822,113 @@ class ScanCoder {
         for (let n = 0; n < count; n++) this.bits(coefficients[n * 64] >> al, 1);
     }
 
-    /** the first scan of a band of AC coefficients of one block, whose last nonzero coefficient is `end` */
-    acFirst(coefficients: Int16Array, o: number, end: number, table: number, ss: number, se: number, al: number): void {
-        // (the coefficients after the last nonzero one are zeros: a run)
-        const stop = Math.min(se, end);
-        let run = 0;
-        for (let k = ss; k <= stop; k++) {
-            let value = coefficients[o + k];
-            if (value === 0) {
-                run++;
-                continue;
-            }
-            // (the point transform divides the magnitude, rounding toward zero)
-            let bits: number;
-            if (value < 0) {
-                value = -value >> al;
-                bits = ~value;
-            } else {
-                value >>= al;
-                bits = value;
-            }
-            if (value === 0) {
-                run++;
-                continue;
-            }
+    /** a block without a nonzero coefficient in the band (what acFirst and acRefine do for it): one more block in the run */
+    skip(table: number): void {
+        this.eobrun++;
+        if (this.eobrun === 0x7fff || this.waiting > MAX_CORR_BITS - 63) this.emitEobrun(table);
+    }
 
-            this.emitEobrun(table);
-            for (; run > 15; run -= 16) this.symbol(table, 0xf0);
-            const nbits = 32 - Math.clz32(value);
-            this.symbol(table, run << 4 | nbits);
-            this.bits(bits, nbits);
-            run = 0;
+    /**
+     * the first scan of a band of AC coefficients of one block: `low` and `high` are the bits of its nonzero coefficients
+     * k 0 to 31 and 32 to 63 that are in the band
+     */
+    acFirst(coefficients: Int16Array, o: number, low: number, high: number, table: number, ss: number, se: number, al: number): void {
+        // (the zeros between the nonzero coefficients are runs, those after the last one too)
+        let previous = ss - 1;
+        for (let half = 0; half < 2; half++) {
+            let bits = half === 0 ? low : high;
+            while (bits !== 0) {
+                const lowest = bits & -bits;
+                bits ^= lowest;
+                const k = (half << 5) + 31 - Math.clz32(lowest);
+
+                // (the point transform divides the magnitude, rounding toward zero)
+                let value = coefficients[o + k], coded: number;
+                if (value < 0) {
+                    value = -value >> al;
+                    coded = ~value;
+                } else {
+                    value >>= al;
+                    coded = value;
+                }
+                if (value === 0) continue;
+
+                this.emitEobrun(table);
+                let run = k - previous - 1;
+                for (; run > 15; run -= 16) this.symbol(table, 0xf0);
+                const nbits = 32 - Math.clz32(value);
+                this.symbol(table, run << 4 | nbits);
+                this.bits(coded, nbits);
+                previous = k;
+            }
         }
 
-        if (stop < se) run += se - Math.max(stop, ss - 1);
-        if (run > 0) {
+        if (previous < se) {
             this.eobrun++;
             if (this.eobrun === 0x7fff) this.emitEobrun(table);
         }
     }
 
-    /** a refinement scan of a band of AC coefficients of one block: the new nonzero ones and the next bit of the others */
-    acRefine(coefficients: Int16Array, o: number, end: number, table: number, ss: number, se: number, al: number): void {
-        const magnitudes = this.magnitudes;
+    /**
+     * a refinement scan of a band of AC coefficients of one block: the new nonzero ones and the next bit of the others.
+     * `low` and `high` are the bits of the nonzero coefficients in the band, `end` the last of the block
+     */
+    acRefine(coefficients: Int16Array, o: number, end: number, low: number, high: number, table: number, ss: number, se: number, al: number): void {
         const stop = Math.min(se, end);
-        // (the last coefficient that becomes nonzero: zero runs after it fold into the end of the band)
+        // (the last coefficient that becomes nonzero: zero runs after it fold into the end of the band. The last
+        // nonzero coefficient of a block is mostly one of them, so this is a short walk back)
         let eob = 0;
-        for (let k = ss; k <= stop; k++) {
-            const value = Math.abs(coefficients[o + k]) >> al;
-            magnitudes[k] = value;
-            if (value === 1) eob = k;
+        for (let k = stop; k >= ss; k--) {
+            const value = coefficients[o + k];
+            if ((value < 0 ? -value : value) >> al === 1) {
+                eob = k;
+                break;
+            }
         }
 
-        let run = 0, start = this.waiting, count = 0;
-        for (let k = ss; k <= stop; k++) {
-            const value = magnitudes[k];
-            if (value === 0) {
-                run++;
-                continue;
-            }
+        // (a run counts the zeros since the last new nonzero coefficient: the old ones in between are not in it, those the
+        // point transform makes zero are)
+        let last = ss - 1, run = 0, start = this.waiting, count = 0;
+        for (let half = 0; half < 2; half++) {
+            let bits = half === 0 ? low : high;
+            while (bits !== 0) {
+                const lowest = bits & -bits;
+                bits ^= lowest;
+                const k = (half << 5) + 31 - Math.clz32(lowest);
+                run += k - last - 1;
+                last = k;
 
-            for (; run > 15 && k <= eob; run -= 16) {
+                const coefficient = coefficients[o + k], value = (coefficient < 0 ? -coefficient : coefficient) >> al;
+                if (value === 0) {
+                    run++;
+                    continue;
+                }
+
+                for (; run > 15 && k <= eob; run -= 16) {
+                    this.emitEobrun(table);
+                    this.symbol(table, 0xf0);
+                    this.buffered(start, count);
+                    start = 0;
+                    count = 0;
+                }
+
+                // already nonzero: only its next bit
+                if (value > 1) {
+                    this.pending[start + count++] = value & 1;
+                    continue;
+                }
+
                 this.emitEobrun(table);
-                this.symbol(table, 0xf0);
+                this.symbol(table, run << 4 | 1);
+                this.bits(coefficient < 0 ? 0 : 1, 1);
                 this.buffered(start, count);
                 start = 0;
                 count = 0;
+                run = 0;
             }
-
-            // already nonzero: only its next bit
-            if (value > 1) {
-                this.pending[start + count++] = value & 1;
-                continue;
-            }
-
-            this.emitEobrun(table);
-            this.symbol(table, run << 4 | 1);
-            this.bits(coefficients[o + k] < 0 ? 0 : 1, 1);
-            this.buffered(start, count);
-            start = 0;
-            count = 0;
-            run = 0;
         }
 
-        if (stop < se) run += se - Math.max(stop, ss - 1);
+        run += se - last;
         if (run > 0 || count > 0) {
             this.eobrun++;
             this.waiting += count;
@@ -1937,9 +1943,92 @@ class ScanCoder {
     }
 }
 
+// pass 1 of a scan: the symbols' frequencies
+class CountingCoder extends ScanCoder {
+    readonly counts = [new Int32Array(257), new Int32Array(257)];
+
+    protected symbol(table: number, symbol: number): void {
+        this.counts[table][symbol]++;
+    }
+
+    protected bits(): void {}
+
+    protected buffered(): void {}
+}
+
+// pass 2 of a scan: the bits (the writer's state in fields, which write() would load and store for every byte)
+class WritingCoder extends ScanCoder {
+    private readonly writer: BitWriter;
+    private readonly tables: OptimalTable[];
+    private acc: number;
+    private pendingBits: number;
+    private out: Uint8Array;
+    private length: number;
+
+    constructor(writer: BitWriter, tables: OptimalTable[]) {
+        super();
+        this.writer = writer;
+        this.tables = tables;
+        this.acc = writer.bits;
+        this.pendingBits = writer.count;
+        this.out = writer.buffer;
+        this.length = writer.length;
+    }
+
+    // like BitWriter.write: `size` bits MSB first, a zero stuffed after every 0xff byte
+    private put(value: number, size: number): void {
+        const acc = this.acc << size | value & (1 << size) - 1;
+        let n = this.pendingBits + size;
+        while (n >= 8) {
+            n -= 8;
+            const byte = acc >>> n & 0xff;
+            if (this.length + 2 > this.out.length) this.grow();
+            this.out[this.length++] = byte;
+            if (byte === 0xff) this.out[this.length++] = 0x00;
+        }
+        this.acc = acc & (1 << n) - 1;
+        this.pendingBits = n;
+    }
+
+    private grow(): void {
+        this.writer.length = this.length;
+        this.writer.reserve(2);
+        this.out = this.writer.buffer;
+    }
+
+    protected symbol(table: number, symbol: number): void {
+        const { codes, sizes } = this.tables[table];
+        this.put(codes[symbol], sizes[symbol]);
+    }
+
+    protected bits(value: number, size: number): void {
+        this.put(value, size);
+    }
+
+    protected buffered(start: number, count: number): void {
+        const pending = this.pending;
+        // (up to 16 at a time)
+        while (count > 0) {
+            const n = Math.min(count, 16);
+            let value = 0;
+            for (let i = 0; i < n; i++) value = value << 1 | pending[start + i];
+            this.put(value, n);
+            start += n;
+            count -= n;
+        }
+    }
+
+    /** gives the writer its state back */
+    done(): void {
+        this.writer.bits = this.acc;
+        this.writer.count = this.pendingBits;
+        this.writer.length = this.length;
+    }
+}
+
 // the scans of a progressive JPEG, each with Huffman tables made for its own symbols (libjpeg writes progressive files
 // with optimized tables: jcphuff.c, jcmarker.c)
-function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owners, ends, count }: Blocks, layout: ProgressiveComponent[], mcusPerLine: number, blocksPerMcu: number): void {
+function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owners, ends, masks, count }: Blocks, layout: ProgressiveComponent[], mcusPerLine: number, blocksPerMcu: number): void {
     // (the table of a component: luma 0, chroma 1)
     const slot = (comp: number): number => comp === 0 ? 0 : 1;
 
@@ -1953,12 +2042,20 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
         // (the blocks of the image only, a row after the other)
         const comp = comps[0], { h, v, blocksX, blocksY, offset } = layout[comp];
         const table = slot(comp);
-        for (let by = 0; by < blocksY; by++)
+        // (the coefficients ss to se in the two halves of the mask)
+        const lowBand = ss > 31 ? 0 : -1 << ss & (se > 30 ? -1 : (1 << se + 1) - 1);
+        const highBand = se < 32 ? 0 : (ss > 32 ? -1 << ss - 32 : -1) & (se > 62 ? -1 : (1 << se - 31) - 1);
+        const columns = new Int32Array(blocksX);
+        for (let bx = 0; bx < blocksX; bx++) columns[bx] = (bx / h | 0) * blocksPerMcu + bx % h;
+        for (let by = 0; by < blocksY; by++) {
+            const row = (by / v | 0) * mcusPerLine * blocksPerMcu + offset + by % v * h;
             for (let bx = 0; bx < blocksX; bx++) {
-                const n = ((by / v | 0) * mcusPerLine + (bx / h | 0)) * blocksPerMcu + offset + by % v * h + bx % h;
-                if (ah === 0) coder.acFirst(coefficients, n * 64, ends[n], table, ss, se, al);
-                else coder.acRefine(coefficients, n * 64, ends[n], table, ss, se, al);
+                const n = row + columns[bx];
+                if (ends[n] < ss) coder.skip(table);
+                else if (ah === 0) coder.acFirst(coefficients, n * 64, masks[n * 2] & lowBand, masks[n * 2 + 1] & highBand, table, ss, se, al);
+                else coder.acRefine(coefficients, n * 64, ends[n], masks[n * 2] & lowBand, masks[n * 2 + 1] & highBand, table, ss, se, al);
             }
+        }
         coder.finish(table);
     };
 
@@ -1967,8 +2064,9 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
         const dcScan = ss === 0;
 
         // pass 1: the symbols' frequencies
-        const counts = [new Int32Array(257), new Int32Array(257)];
-        run(new ScanCoder(writer, counts, null), scan);
+        const counter = new CountingCoder();
+        run(counter, scan);
+        const counts = counter.counts;
 
         // (a table once per scan, none for a DC refinement: it holds bits only)
         const used: number[] = [];
@@ -1989,7 +2087,9 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
         writer.bytes(ss, se, ah << 4 | al);
 
         // pass 2: the scan
-        run(new ScanCoder(writer, null, tables), scan);
+        const coder = new WritingCoder(writer, tables);
+        run(coder, scan);
+        coder.done();
         writer.flush();
     }
 }
@@ -1999,6 +2099,8 @@ interface Blocks {
     coefficients: Int16Array;
     owners: Uint8Array;
     ends: Uint8Array;
+    // which coefficients of a block are nonzero: bits 0 to 31 of k, then 32 to 63
+    masks: Uint32Array;
     count: number;
 }
 
