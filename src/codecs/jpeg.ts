@@ -1772,6 +1772,9 @@ function progressiveScans(componentCount: number): Scan[] {
 }
 
 // correction bits of refinement scans wait for the end-of-band run they belong to: at most this many (jcphuff.c)
+// the most symbols and bits a scan is kept in (64 MB) for the pass that writes it
+const MAX_TOKENS = 1 << 24;
+
 const MAX_CORR_BITS = 1000;
 
 interface ProgressiveComponent {
@@ -1946,14 +1949,53 @@ abstract class ScanCoder {
 // pass 1 of a scan: the symbols' frequencies
 class CountingCoder extends ScanCoder {
     readonly counts = [new Int32Array(257), new Int32Array(257)];
+    // the scan as it goes: a symbol (table << 8 | symbol) or raw bits (bit 31, size << 16, value), for the second pass to
+    // replay instead of walking the blocks again. A scan too long for the buffer is walked again
+    tokens: Uint32Array;
+    length = 0;
+    overflow: boolean;
+
+    constructor(tokens: Uint32Array, overflow: boolean) {
+        super();
+        this.tokens = tokens;
+        this.overflow = overflow;
+    }
+
+    private push(token: number): void {
+        if (this.overflow) return;
+        if (this.length === this.tokens.length) {
+            if (this.length >= MAX_TOKENS) {
+                this.overflow = true;
+                return;
+            }
+            const grown = new Uint32Array(Math.min(this.length * 2, MAX_TOKENS));
+            grown.set(this.tokens);
+            this.tokens = grown;
+        }
+        this.tokens[this.length++] = token;
+    }
 
     protected symbol(table: number, symbol: number): void {
         this.counts[table][symbol]++;
+        this.push(table << 8 | symbol);
     }
 
-    protected bits(): void {}
+    protected bits(value: number, size: number): void {
+        this.push(0x80000000 | size << 16 | value & (1 << size) - 1);
+    }
 
-    protected buffered(): void {}
+    protected buffered(start: number, count: number): void {
+        const pending = this.pending;
+        // (up to 16 at a time)
+        while (count > 0) {
+            const n = Math.min(count, 16);
+            let value = 0;
+            for (let i = 0; i < n; i++) value = value << 1 | pending[start + i];
+            this.push(0x80000000 | n << 16 | value);
+            start += n;
+            count -= n;
+        }
+    }
 }
 
 // pass 2 of a scan: the bits (the writer's state in fields, which write() would load and store for every byte)
@@ -2018,6 +2060,19 @@ class WritingCoder extends ScanCoder {
         }
     }
 
+    /** writes the scan the counting pass recorded */
+    replay(tokens: Uint32Array, length: number): void {
+        const tables = this.tables;
+        for (let i = 0; i < length; i++) {
+            const token = tokens[i];
+            if (token >= 0x80000000) this.put(token & 0xffff, token >>> 16 & 0x1f);
+            else {
+                const { codes, sizes } = tables[token >> 8];
+                this.put(codes[token & 0xff], sizes[token & 0xff]);
+            }
+        }
+    }
+
     /** gives the writer its state back */
     done(): void {
         this.writer.bits = this.acc;
@@ -2059,13 +2114,20 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
         coder.finish(table);
     };
 
+    // (kept from scan to scan)
+    let tokens: Uint32Array = new Uint32Array(1 << 16);
+    // (once a scan was too long, the others are mostly too)
+    let tooLong: boolean = false;
+
     for (const scan of scans) {
         const { comps, ss, se, ah, al } = scan;
         const dcScan = ss === 0;
 
         // pass 1: the symbols' frequencies
-        const counter = new CountingCoder();
+        const counter: CountingCoder = new CountingCoder(tokens, tooLong);
         run(counter, scan);
+        tokens = counter.tokens;
+        tooLong = counter.overflow;
         const counts = counter.counts;
 
         // (a table once per scan, none for a DC refinement: it holds bits only)
@@ -2088,7 +2150,8 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
 
         // pass 2: the scan
         const coder = new WritingCoder(writer, tables);
-        run(coder, scan);
+        if (counter.overflow) run(coder, scan);
+        else coder.replay(tokens, counter.length);
         coder.done();
         writer.flush();
     }

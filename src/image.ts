@@ -410,7 +410,7 @@ export interface JPEGEncodeOptions extends EncodeOptions {
     subsampling?: '4:4:4' | '4:2:0';
     /**
      * Whether to write a progressive JPEG: the picture first appears blurry as a whole and sharpens while it loads, and
-     * the file is 2 to 4% smaller for photos. The pixels are the same, and encoding takes 1.1 to 1.4 times as long
+     * the file is 2 to 4% smaller for photos. The pixels are the same, and encoding takes up to 1.3 times as long
      * @defaultValue `false`
      */
     progressive?: boolean;
