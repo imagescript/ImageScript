@@ -52,6 +52,17 @@ const gradient = (width, height) => {
 	return image;
 };
 
+// a shallow ramp in every block: its lowest frequencies are nonzero, but zero at the first scan's bit less
+const ramp = (width, height) => {
+	const image = new Image(width, height);
+	for (let y = 0; y < height; y++)
+		for (let x = 0; x < width; x++) {
+			const v = 124 + (x % 8 >> 1);
+			image.setPixelAt(x, y, (v << 24 | v << 16 | v << 8 | 255) >>> 0);
+		}
+	return image;
+};
+
 const flat = (width, height) => {
 	const image = new Image(width, height).fill(0x336699ff);
 	image.setPixelAt(5, 5, 0xff0000ff);
@@ -77,5 +88,7 @@ module.exports = [
 	['noise 1x1', () => noise(1, 1), 75, '4:2:0', false],
 	['noise 16x16', () => noise(16, 16), 10, '4:2:0', false],
 	// 34375 blocks: the end-of-band run is written out at 32767
-	['flat 2200x1000', () => flat(2200, 1000), 75, '4:4:4', true]
+	['flat 2200x1000', () => flat(2200, 1000), 75, '4:4:4', true],
+	// (as many blocks: the run of blocks without a coefficient at those bits fills up in the first scan, not in skips)
+	['ramp 2200x1000', () => ramp(2200, 1000), 50, '4:4:4', true]
 ];
