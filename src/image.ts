@@ -417,11 +417,13 @@ export interface JPEGEncodeOptions extends EncodeOptions {
      */
     progressive?: boolean;
     /**
-     * How the quality is spent: `'standard'` keeps fine detail the eye notices less (the JPEG standard's tables, which
-     * blur sharp edges first); `'flat'` treats every detail alike, which keeps edges and text clearer and, measured by
-     * PSNR and SSIM, makes files about 10% smaller on average at the same quality (more or less by image). The same
-     * `quality` makes a larger file with `'flat'`: to get the size of `'standard'` lower it (by 15 to 25 for photos). Not
-     * used for the gain map
+     * The quantization tables, which decide how coarsely each frequency is stored (not the colors, as in
+     * {@link Image.quantize}): `'standard'` (the JPEG standard's) stores fine detail more coarsely than smooth areas,
+     * which softens sharp edges and text first; `'flat'` uses the same step for every frequency, which keeps edges and
+     * text clearer with fewer visible artifacts. At the same PSNR, files with `'flat'` were 3 to 30% smaller in a test of
+     * photos and a screenshot; at the same SSIM they ranged from 21% smaller to 15% larger (a photo at a low quality).
+     * The same `quality` makes a larger file with `'flat'`: lower it until the size matches (by about 15 to 25 around
+     * quality 60 for photos). Qualities 96 to 100 give the same `'flat'` file. Not used for the gain map
      * @defaultValue `'standard'`
      */
     quantization?: 'standard' | 'flat';

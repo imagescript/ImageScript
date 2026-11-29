@@ -41,7 +41,7 @@ const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 		// the default is the standard's tables, and the option names them
 		const standard = Buffer.from(await image.encodeJPEG({quality, subsampling}));
 		if (!standard.equals(Buffer.from(await image.encodeJPEG({quality, subsampling, quantization: 'standard'})))) panic(`${key}: 'standard' isn't the default`);
-		// (quality 1 makes both tables 255s, quality 100 ones)
+		// (quality 1 makes both tables 255s, quality 100 ones; the flat ones are ones from 96)
 		if (quality > 1 && quality < 100 && standard.equals(flat)) panic(`${key}: 'flat' writes the standard's file`);
 		await Image.decode(flat);
 	}
@@ -52,11 +52,29 @@ const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 		const data = await image.encodeJPEG({subsampling: '4:4:4', ...options});
 		const decoded = await Image.decode(data);
 		let error = 0;
-		for (let i = 0; i < image.bitmap.length; i += 4) error += Math.abs(image.bitmap[i] - decoded.bitmap[i]);
+		for (let i = 0; i < image.bitmap.length; i++) if (i % 4 !== 3) error += Math.abs(image.bitmap[i] - decoded.bitmap[i]);
 		return {size: data.length, error};
 	};
 	const standard = await measure({quality: 60});
 	let quality = 60, flat = await measure({quality, quantization: 'flat'});
 	while (flat.size > standard.size && quality > 1) flat = await measure({quality: --quality, quantization: 'flat'});
+	if (flat.size > standard.size) panic(`flat tables reach no size below the standard's ${standard.size} bytes`);
 	if (flat.error >= standard.error) panic(`flat tables' error ${flat.error} isn't below the standard's ${standard.error} on strokes`);
+
+	// qualities 96 to 100 make every flat step 1: the same file
+	const top = await Promise.all([96, 100].map(quality => image.encodeJPEG({quality, quantization: 'flat'}).then(data => withoutExif(Buffer.from(data)))));
+	if (!top[0].equals(top[1])) panic('flat tables at quality 96 and 100 differ');
+
+	// transparent pixels go to the encoder row by row: the option reaches it there too
+	const translucent = image.clone();
+	for (let i = 3; i < translucent.bitmap.length; i += 8) translucent.bitmap[i] = 128;
+	const flattened = new Image(image.width, image.height).fill(0x000000ff).composite(translucent);
+	const rows = withoutExif(Buffer.from(await translucent.encodeJPEG({quality: 70, quantization: 'flat'})));
+	if (!rows.equals(withoutExif(Buffer.from(await flattened.encodeJPEG({quality: 70, quantization: 'flat'}))))) panic('a transparent image ignores the flat tables');
+
+	// with a gain map: the primary image takes the option, the gain map doesn't
+	const hdr = await Image.decode(require('fs').readFileSync('./tests/gainmap/multi-channel.jpg'));
+	const a = await Image.decode(await hdr.encodeJPEG({quality: 70, quantization: 'flat'})), b = await Image.decode(await hdr.encodeJPEG({quality: 70}));
+	if (!a.gainMap || Buffer.from(a.bitmap).equals(Buffer.from(b.bitmap))) panic('with a gain map, the primary image ignores the flat tables');
+	if (!Buffer.from(a.gainMap.image.bitmap).equals(Buffer.from(b.gainMap.image.bitmap))) panic('the flat tables change the gain map');
 })();
