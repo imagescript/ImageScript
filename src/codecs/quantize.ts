@@ -1,6 +1,17 @@
 import type { DitherMethod } from '../image.ts';
 import { oneOf, finite } from '../util/options.ts';
 
+/**
+ * The cube root by Newton's method, for the palette sizes 1 to 256: only + - * /, which every engine rounds the same.
+ * Math.cbrt is not: JavaScriptCore's result differs from V8's in the last bit for 27 of them, which changed the ordered
+ * dithering of some palette sizes between runtimes
+ */
+export function cubeRoot(x: number): number {
+    let y = x / 3 + 1;
+    for (let i = 0; i < 40; i++) y = (2 * y + x / (y * y)) / 3;
+    return y;
+}
+
 // perceptual channel weights for squared color distances
 const WR = 3, WG = 4, WB = 2;
 
@@ -210,7 +221,7 @@ export function applyPalette(pixels: Uint8Array, width: number, height: number, 
 
     if (dither === 'none' || dither === 'ordered') {
         // the offsets span about one step between the palette's levels per channel
-        const spread = dither === 'ordered' ? strength * 255 / Math.cbrt(entries) : 0;
+        const spread = dither === 'ordered' ? strength * 255 / cubeRoot(entries) : 0;
         // the nearest entry only depends on the pixel's RGB and its Bayer cell: remembered for the last such pair
         // that fell into each slot of a small hash table
         const slots = new Int32Array(1 << 16).fill(-1), found = new Uint16Array(1 << 16);

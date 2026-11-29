@@ -9,6 +9,10 @@
 - `encodePNG({ threads })` and `encodeAPNG({ threads })` (and `apngEncoder`) limit how many pieces of a large image are compressed at the same time. The file is the same for any number; `threads: 1` keeps a busy process's other threads free
 - `encodePNG({ colors })` and `encodeAPNG({ colors })` (and `apngEncoder`) write a palette PNG of at most `colors` (2-256) entries, each with its own transparency, so soft edges and shadows stay soft. A photo with a feathered cutout goes from 1.5 MB to about 170 kB (with `dither: 'none'`). `dither` and `ditherStrength` work as in `encodeGIF`. An image with no more colors keeps them, and gets the same file as before. APNG frames share one palette
 
+### Fixes
+
+- Ordered dithering (`dither: 'ordered'` in `encodeGIF` and `quantize()`) gives the same pixels on every runtime: for some palette sizes, Bun's results differed from Node's and Deno's by a few pixels, from a cube root that JavaScriptCore rounds differently. The pixels of those palette sizes change slightly on Node and Deno
+
 ## 4.0.1
 
 ### Performance

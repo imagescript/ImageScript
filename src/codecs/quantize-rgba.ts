@@ -1,4 +1,5 @@
 import type { DitherMethod } from '../image.ts';
+import { cubeRoot } from './quantize.ts';
 
 // A palette quantizer for RGBA images whose entries each have an alpha, for PNG's PLTE and tRNS. Colors are handled
 // premultiplied (r * a / 255, ...): the error of showing an entry for a pixel is measured over black and over white,
@@ -15,16 +16,6 @@ const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 // error diffusion patterns: x offsets (mirrored on right-to-left rows), row offsets, weights
 const FLOYD_STEINBERG = { dx: [1, -1, 0, 1], dy: [0, 1, 1, 1], w: [7 / 16, 3 / 16, 5 / 16, 1 / 16] };
 const ATKINSON = { dx: [1, 2, -1, 0, 1, 0], dy: [0, 0, 1, 1, 1, 2], w: [1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8] };
-
-/**
- * The cube root by Newton's method: only + - * /, which every engine rounds the same (Math.cbrt need not be correctly
- * rounded), so the dithering is the same everywhere. For the palette sizes 1 to 256
- */
-function cubeRoot(x: number): number {
-    let y = x / 3 + 1;
-    for (let i = 0; i < 40; i++) y = (2 * y + x / (y * y)) / 3;
-    return y;
-}
 
 const distance = (pr: number, pg: number, pb: number, pa: number, qr: number, qg: number, qb: number, qa: number): number => {
     const a = pa - qa, r = pr - qr, g = pg - qg, b = pb - qb;
