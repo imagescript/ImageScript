@@ -275,12 +275,13 @@ const cutout = (width = 160, height = 120) => {
         if (!Buffer.from(await encoder.finish()).equals(Buffer.from(await animation.encodeAPNG({colors: 64})))) panic('apngEncoder differs from encodeAPNG with opaque frames');
     }
 
-    // 16. the palette uses the colors it may: an opaque noisy image with a few translucent edge pixels gets all of them
+    // 16. the palette uses the colors it may: an opaque noisy image with 3 translucent colors gets all 256 entries (the
+    // translucent pixels' share of the entries that they can't use goes to the opaque ones)
     {
-        const noise = random(5), image = new Image(64, 64);
-        for (let i = 0; i < 64 * 64; i++) image.bitmap.set([noise() * 256, noise() * 256, noise() * 256, i < 40 ? 128 : 255], i * 4);
-        const found = chunks(await image.encodePNG({colors: 16}));
-        if (found.PLTE[0].length / 3 !== 16) panic(`${found.PLTE[0].length / 3} entries of 16 used`);
+        const noise = random(9), image = new Image(64, 64);
+        for (let i = 0; i < 64 * 64; i++) image.bitmap.set(i < 30 ? [10 * (i % 3), 0, 0, 128] : [noise() * 256, noise() * 256, noise() * 256, 255], i * 4);
+        const found = chunks(await image.encodePNG({colors: 256}));
+        if (found.PLTE[0].length / 3 !== 256) panic(`${found.PLTE[0].length / 3} entries of 256 used`);
     }
 
     // 17. fully transparent pixels with many hidden colors: one entry, and the file has only transparent pixels there
