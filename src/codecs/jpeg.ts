@@ -1,8 +1,8 @@
 /*!
  * JPEG codec. This software is based in part on the work of the Independent JPEG Group: the IDCT, FDCT, upsampling,
  * downsampling, color conversion, quantization, progressive refinement and encoding and optimal Huffman tables are
- * translated from libjpeg/libjpeg-turbo, and the progressive scan script is mozjpeg's (IJG license, see
- * licenses/README.ijg). The scan decoder follows the structure of pdf.js' jpg.js
+ * translated from libjpeg/libjpeg-turbo, and the progressive scans are chosen from mozjpeg's scan search (IJG license,
+ * see licenses/README.ijg). The scan decoder follows the structure of pdf.js' jpg.js
  * (Copyright 2014 Mozilla Foundation, Apache License 2.0). See THIRD_PARTY_NOTICES.md
  */
 
@@ -1524,7 +1524,7 @@ function reciprocals(table: number[]): Int32Array {
 }
 
 /**
- * Encodes RGBA pixel data into a baseline JPEG (alpha is ignored), byte for byte like libjpeg-turbo's
+ * Encodes RGBA pixel data into a JPEG (alpha is ignored), byte for byte like libjpeg-turbo's
  * `cjpeg -quality <quality> -baseline -optimize`: 4:2:0 chroma subsampling up to quality 90 and 4:4:4 above (-sample 1x1)
  * @param {Uint8Array} pixels
  * @param {number} width
@@ -1552,9 +1552,11 @@ export interface EncodeMetadata {
      * row is read, so the pixels need not be in memory whole (the image composited onto a background, row by row)
      */
     rows?: (y: number) => void;
+    /** for tests: the most symbols and bits of a scan the counting pass keeps for the writing pass (MAX_TOKENS) */
+    maxTokens?: number;
 }
 
-export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, progressive = false, rows }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
+export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, progressive = false, rows, maxTokens = MAX_TOKENS }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
     if (!width || !height) throw new RangeError('JPEG: invalid dimensions');
     checkFormatSize('JPEG', width, height, 0xffff);
 
@@ -1724,7 +1726,7 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
     if (progressive) {
         // (the blocks of a component, by position, in MCU order: the MCU, then the block in it)
         const layout = components.slice(0, componentCount).map((component, c) => ({ ...component, offset: c === 0 ? 0 : hmax * hmax + c - 1 }));
-        writeProgressive(writer, progressiveScans(componentCount), blocks, layout, mcusPerLine, blocksPerMcu);
+        writeProgressive(writer, progressiveScans(componentCount), blocks, layout, mcusPerLine, blocksPerMcu, maxTokens);
         writer.bytes(0xff, 0xd9);
         return writer.finish();
     }
@@ -1758,10 +1760,11 @@ interface Scan {
     al: number;
 }
 
-// mozjpeg's script (jpeg_simple_progression of its jcparam.c, the max compression profile), which makes smaller files
-// than libjpeg's ten scans (libjpeg-turbo's: DC at two bits, luma 1-5, chroma, luma 6-63 each at lower bits and refined
-// later): the DC first, the luma's lowest frequencies and the rest of its AC at one bit less than full, that bit
-// last, and each chroma component's AC in two bands
+// a fixed script from the scans mozjpeg's search tries (jpeg_search_progression of its jcparam.c: the luma split after
+// frequency 2, the chroma after 8), which makes smaller files than libjpeg's ten scans and is faster to write than
+// mozjpeg's own script (nine scans, the luma at two bits less): the DC first, the luma's lowest frequencies and the rest
+// of its AC at one bit less than full, that bit last, and each chroma component's AC in two bands. A grayscale image has
+// the luma's scans
 function progressiveScans(componentCount: number): Scan[] {
     const dc: Scan = { comps: Array.from({ length: componentCount }, (_, c) => c), ss: 0, se: 0, ah: 0, al: 0 };
     const ac = (comp: number, ss: number, se: number, ah: number, al: number): Scan => ({ comps: [comp], ss, se, ah, al });
@@ -1771,10 +1774,10 @@ function progressiveScans(componentCount: number): Scan[] {
     return [dc, ...luma, ac(1, 1, 8, 0, 0), ac(1, 9, 63, 0, 0), ac(2, 1, 8, 0, 0), ac(2, 9, 63, 0, 0)];
 }
 
-// correction bits of refinement scans wait for the end-of-band run they belong to: at most this many (jcphuff.c)
 // the most symbols and bits a scan is kept in (64 MB) for the pass that writes it
 const MAX_TOKENS = 1 << 24;
 
+// correction bits of refinement scans wait for the end-of-band run they belong to: at most this many (jcphuff.c)
 const MAX_CORR_BITS = 1000;
 
 interface ProgressiveComponent {
@@ -1820,15 +1823,11 @@ abstract class ScanCoder {
         }
     }
 
-    /** a refinement scan of the DC coefficients: their next bit */
-    dcRefine(coefficients: Int16Array, count: number, al: number): void {
-        for (let n = 0; n < count; n++) this.bits(coefficients[n * 64] >> al, 1);
-    }
-
     /** a block without a nonzero coefficient in the band (what acFirst and acRefine do for it): one more block in the run */
     skip(table: number): void {
         this.eobrun++;
-        if (this.eobrun === 0x7fff || this.waiting > MAX_CORR_BITS - 63) this.emitEobrun(table);
+        // (the correction bits can't overflow here: acRefine sends them before they could)
+        if (this.eobrun === 0x7fff) this.emitEobrun(table);
     }
 
     /**
@@ -1954,21 +1953,23 @@ class CountingCoder extends ScanCoder {
     tokens: Uint32Array;
     length = 0;
     overflow: boolean;
+    private readonly max: number;
 
-    constructor(tokens: Uint32Array, overflow: boolean) {
+    constructor(tokens: Uint32Array, overflow: boolean, max: number) {
         super();
         this.tokens = tokens;
         this.overflow = overflow;
+        this.max = max;
     }
 
     private push(token: number): void {
         if (this.overflow) return;
         if (this.length === this.tokens.length) {
-            if (this.length >= MAX_TOKENS) {
+            if (this.length >= this.max) {
                 this.overflow = true;
                 return;
             }
-            const grown = new Uint32Array(Math.min(this.length * 2, MAX_TOKENS));
+            const grown = new Uint32Array(Math.min(this.length * 2, this.max));
             grown.set(this.tokens);
             this.tokens = grown;
         }
@@ -2083,14 +2084,14 @@ class WritingCoder extends ScanCoder {
 
 // the scans of a progressive JPEG, each with Huffman tables made for its own symbols (libjpeg writes progressive files
 // with optimized tables: jcphuff.c, jcmarker.c)
-function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owners, ends, masks, count }: Blocks, layout: ProgressiveComponent[], mcusPerLine: number, blocksPerMcu: number): void {
+function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owners, ends, masks, count }: Blocks, layout: ProgressiveComponent[], mcusPerLine: number, blocksPerMcu: number, maxTokens: number): void {
     // (the table of a component: luma 0, chroma 1)
     const slot = (comp: number): number => comp === 0 ? 0 : 1;
 
     const run = (coder: ScanCoder, { comps, ss, se, ah, al }: Scan): void => {
+        // (the script has one DC scan, at full precision)
         if (ss === 0) {
-            if (ah === 0) coder.dcFirst(coefficients, owners, count, [0, 0, 0], al);
-            else coder.dcRefine(coefficients, count, al);
+            coder.dcFirst(coefficients, owners, count, [0, 0, 0], al);
             return;
         }
 
@@ -2115,8 +2116,9 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
     };
 
     // (kept from scan to scan)
-    let tokens: Uint32Array = new Uint32Array(1 << 16);
-    // (once a scan was too long, the others are mostly too)
+    let tokens: Uint32Array = new Uint32Array(Math.min(1 << 16, maxTokens));
+    // (once a scan was too long, the next are walked twice without trying: the image is large, the luma's scans are too
+    // and the chroma's often)
     let tooLong: boolean = false;
 
     for (const scan of scans) {
@@ -2124,15 +2126,15 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
         const dcScan = ss === 0;
 
         // pass 1: the symbols' frequencies
-        const counter: CountingCoder = new CountingCoder(tokens, tooLong);
+        const counter: CountingCoder = new CountingCoder(tokens, tooLong, maxTokens);
         run(counter, scan);
         tokens = counter.tokens;
         tooLong = counter.overflow;
         const counts = counter.counts;
 
-        // (a table once per scan, none for a DC refinement: it holds bits only)
+        // (a table once per scan)
         const used: number[] = [];
-        if (!(dcScan && ah !== 0)) for (const comp of comps) if (!used.includes(slot(comp))) used.push(slot(comp));
+        for (const comp of comps) if (!used.includes(slot(comp))) used.push(slot(comp));
         const tables: OptimalTable[] = [];
         for (const table of used) tables[table] = buildOptimalTable(counts[table]);
 
@@ -2143,9 +2145,9 @@ function writeProgressive(writer: BitWriter, scans: Scan[], { coefficients, owne
             for (const value of values) writer.bytes(value);
         }
 
-        // SOS: the components and their tables (a DC scan names the DC one, an AC scan the AC one, a refinement of DC none)
+        // SOS: the components and their tables (a DC scan names the DC one, an AC scan the AC one)
         writer.bytes(0xff, 0xda, 0x00, 2 * comps.length + 6, comps.length);
-        for (const comp of comps) writer.bytes(comp + 1, dcScan ? (ah === 0 ? slot(comp) << 4 : 0) : slot(comp));
+        for (const comp of comps) writer.bytes(comp + 1, dcScan ? slot(comp) << 4 : slot(comp));
         writer.bytes(ss, se, ah << 4 | al);
 
         // pass 2: the scan

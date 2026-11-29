@@ -4,7 +4,7 @@
 
 ### New
 
-- `encodeJPEG({ progressive: true })` writes a progressive JPEG: browsers show the whole picture blurry first and sharpen it while the file loads, and the file is 2 to 4% smaller for photos with the same pixels (the scans are the ones mozjpeg uses, each with Huffman tables made for it). Encoding takes up to 1.3 times as long (a 2400x1600 photo at quality 80: 80 to 97 ms)
+- `encodeJPEG({ progressive: true })` writes a progressive JPEG: browsers show the whole picture blurry first and sharpen it while the file loads, and the file is about 3% smaller for photos with the same pixels (a fixed set of scans from the ones mozjpeg tries, each with Huffman tables made for it). Encoding takes 1.1 to 1.3 times as long (a 2400x1600 photo at quality 80: 75 to 95 ms)
 
 ## 4.0.1
 

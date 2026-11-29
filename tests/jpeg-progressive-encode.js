@@ -8,8 +8,8 @@ const panic = message => {
 };
 
 // sha256 of libjpeg-turbo 2.1.5's cjpeg -baseline -scans <script> of the same pixels, with the script the encoder uses
-// (cjpeg -progressive has libjpeg's own ten scans): the encoder writes the same bytes, but for its Exif segment. Every
-// case is a different corner of the entropy coding: refinement bits waiting for the end-of-band run, runs of 16 zeros
+// (chosen from mozjpeg's scan search; cjpeg -progressive has libjpeg's own ten scans): the encoder writes the same bytes, but for its Exif
+// segment. Every case is a different corner of the entropy coding: refinement bits waiting for the end-of-band run, runs of 16 zeros
 // folded into it or written out before the last new nonzero coefficient, a run that fills up, blocks the image only
 // pads, one block
 const expected = {
@@ -29,7 +29,8 @@ const expected = {
 	'noise 7x5@75@4:2:0': 'ac9d04e15ab41aa14f824b5e5a0c4eea2d824b938e6e93426a7ae68ac94cebe4',
 	'noise 1x1@75@4:2:0': '7f79b49b069af2b52b0ac5c91f6cfcdedd31ab2db915d3ac762b0e39375128d1',
 	'noise 16x16@10@4:2:0': 'cbe7732be9ccdf10528194853fa743b599314d59152845aeec3851991b77340d',
-	'flat 2200x1000@75@4:4:4@gray': 'e7f4992c874dc49b6bbf48d949f0fb93d98051e335f4c2867c1a9ea11c5ef7e3'
+	'flat 2200x1000@75@4:4:4@gray': 'e7f4992c874dc49b6bbf48d949f0fb93d98051e335f4c2867c1a9ea11c5ef7e3',
+	'ramp 2200x1000@50@4:4:4@gray': 'bd8cf953edece5a4604bfd43d182d883c3d5e0061e5928e257916a850328fbe9'
 };
 
 // removes the APP1 (Exif) segment following SOI and APP0
@@ -54,6 +55,29 @@ const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 		if (progressive.indexOf(Buffer.of(0xff, 0xc2)) < 0 || baseline.indexOf(Buffer.of(0xff, 0xc2)) >= 0) panic(`${key}: the progressive file isn't progressive (or the default is)`);
 		const a = await Image.decode(progressive), b = await Image.decode(baseline);
 		if (!Buffer.from(a.bitmap).equals(Buffer.from(b.bitmap))) panic(`${key}: the progressive file decodes to other pixels`);
+	}
+
+	// a scan with more symbols than the counting pass keeps is walked a second time: the same bytes
+	const jpeg = await import('../dist/codecs/jpeg.js');
+	for (const [name, make, quality, subsampling, gray] of cases.slice(0, 9)) {
+		const image = make();
+		if (gray) image.saturation(0);
+		const options = {subsampling, gray, progressive: true};
+		const replayed = Buffer.from(jpeg.encode(image.bitmap, image.width, image.height, quality, options));
+		for (const maxTokens of [1, 300, 5000]) {
+			const walked = Buffer.from(jpeg.encode(image.bitmap, image.width, image.height, quality, {...options, maxTokens}));
+			if (!walked.equals(replayed)) panic(`${name}@${quality}: ${maxTokens} kept symbols change the bytes`);
+		}
+	}
+
+	// with a gain map (Ultra HDR): the primary image progressive, the gain map as it is, both decode alike
+	{
+		const hdr = await Image.decode(require('fs').readFileSync('./tests/gainmap/multi-channel.jpg'));
+		const progressive = await Image.decode(await hdr.encodeJPEG({quality: 80, progressive: true}));
+		const baseline = await Image.decode(await hdr.encodeJPEG({quality: 80}));
+		if (!progressive.gainMap) panic('the gain map is lost in a progressive file');
+		if (!Buffer.from(progressive.bitmap).equals(Buffer.from(baseline.bitmap))) panic('with a gain map, the progressive primary decodes to other pixels');
+		if (!Buffer.from(progressive.gainMap.image.bitmap).equals(Buffer.from(baseline.gainMap.image.bitmap))) panic('with a gain map, the gain map differs');
 	}
 
 	// pixels with transparency are put on the background row by row on the way to the encoder: the same for both
