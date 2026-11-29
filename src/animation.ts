@@ -84,6 +84,7 @@ export interface GIFAnimationEncodeOptions extends GIFEncodeOptions, AnimationEn
  * animation options
  */
 export interface APNGEncodeOptions extends PNGEncodeOptions, AnimationEncodeOptions {}
+// (with `colors` every frame is in one palette, which the frames of a file share; see PNGEncodeOptions)
 
 /**
  * An animation: frames ({@link Animation.frames}) that can be decoded from and encoded to GIF, APNG and WebP. It can be
@@ -575,10 +576,11 @@ export class Animation {
     }
 
     /**
-     * Encodes the animation as APNG (animated PNG, lossless and with full alpha). Viewers without APNG support show
+     * Encodes the animation as APNG (animated PNG, lossless and with full alpha, unless `colors` makes it a palette
+     * shared by all frames). Viewers without APNG support show
      * the first frame. Each frame is stored as the area that changed since the frame before, identical frames are
-     * merged (unless the `optimize` option is false): the file shows exactly the same animation, but doesn't
-     * necessarily decode to the same frames
+     * merged (unless the `optimize` option is false): the file shows the same animation, but doesn't necessarily decode
+     * to the same frames (with `colors`, the same up to the palette)
      * @param options See {@link APNGEncodeOptions}; the loop count is the animation's {@link loopCount} (the streaming
      *     {@link apngEncoder} takes it as an option)
      * @throws `RangeError` if the animation has no frames, the loop count or a frame's duration is more than APNG stores
@@ -586,16 +588,17 @@ export class Animation {
     encodeAPNG(options?: APNGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodeAPNG(options: APNGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodeAPNG({ compression: 9 })');
-        const { compression = 4, threads = Math.max(1, Math.min(availableThreads(), 8)), metadata = {}, optimize = true } = options;
+        const { compression = 4, threads = Math.max(1, Math.min(availableThreads(), 8)), colors, dither = 'floyd-steinberg', ditherStrength = 0.85, metadata = {}, optimize = true } = options;
         checkThreads(threads);
+        const palette = paletteOptions(colors, dither, ditherStrength);
         boolean(optimize, 'optimize');
         const loops = fitLoops(this.loopCount, 'APNG');
         this.__validate__('APNG');
 
         const frames = optimize
-            ? this.__optimized__({ replace: true, even: false, alpha: frames => png.alphaCost(frames.map(f => f.pixels)), maxDuration: maxDuration('APNG') }).map(f => ({ ...f, dispose: f.dispose ? 1 : 0 }))
+            ? this.__optimized__({ replace: true, even: false, alpha: frames => palette.colors === undefined ? png.alphaCost(frames.map(f => f.pixels)) : 1, maxDuration: maxDuration('APNG') }).map(f => ({ ...f, dispose: f.dispose ? 1 : 0 }))
             : this.__apngFrames__().map(({ blend: _, ...f }) => f); // blended, the encoder's default
-        return png.encodeAnimation(frames, this.width, this.height, toPlays(loops), compressionLevel(compression), pngText(resolveMetadata(metadata)), threads);
+        return png.encodeAnimation(frames, this.width, this.height, toPlays(loops), compressionLevel(compression), pngText(resolveMetadata(metadata)), threads, palette.colors === undefined ? undefined : { colors: palette.colors, dither: palette.dither, strength: palette.strength });
     }
 
     /**

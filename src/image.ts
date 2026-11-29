@@ -373,22 +373,34 @@ export interface GainMapEmbedOptions {
     scale?: number;
 }
 
-/** Options of {@link Image.encodePNG} */
-export interface PNGEncodeOptions extends EncodeOptions {
+/** Options of {@link Image.encodePNG}. `dither` and `ditherStrength` are only used with `colors` */
+export interface PNGEncodeOptions extends EncodeOptions, DitherOptions {
     /**
      * The compression level (0-9), higher is smaller but slower
      * @defaultValue `4`
      */
     compression?: number;
     /**
-     * The most compressions running at the same time. Images of 2 MiB and more are compressed in pieces of 1 MiB at
-     * once, on the runtime's thread pool (one thread where the runtime has none, as in browsers). Use `1` to leave
-     * the other threads of a busy process alone
+     * Maximum threads for compression. Small images (under 2 MiB of pixel data) and runtimes without node:zlib (such as
+     * browsers) use one thread
      * @remarks
-     * The file doesn't depend on it, only the time does
+     * The image is compressed in pieces of 1 MiB on node:zlib's thread pool, not in workers, so the file is the same
+     * for any number of threads. Node's pool has 4 threads unless `UV_THREADPOOL_SIZE` says otherwise
      * @defaultValue The available processors, up to 8
      */
     threads?: number;
+    /**
+     * Lossy: the maximum colors in the palette (2-256, including transparency), each with its own transparency, so soft
+     * edges and shadows stay soft. Makes photos with transparency and graphics with gradients much smaller. Images with
+     * no more colors keep them exactly (the file is the same as without this option); otherwise ImageScript chooses
+     * representative colors and applies `dither`. Fully transparent pixels lose their hidden color. The image itself
+     * stays unchanged
+     * @defaultValue None: the PNG is lossless
+     * @remarks
+     * Flat or smoothly shaded graphics without noise can be smaller as lossless PNGs, and dithering makes them larger:
+     * try `dither: 'none'`, and compare
+     */
+    colors?: number;
 }
 
 /** Options of {@link Image.encodeTGA}: the metadata, which TGA keeps in its extension area */
@@ -2691,10 +2703,11 @@ export class Image {
     encodePNG(options?: PNGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodePNG(options: PNGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodePNG({ compression: 9, metadata: { author: \'me\' } })');
-        const { compression = 4, threads = defaultThreads(), metadata = {} } = options;
+        const { compression = 4, threads = defaultThreads(), colors, dither = 'floyd-steinberg', ditherStrength = 0.85, metadata = {} } = options;
         checkThreads(threads);
+        const palette = quantize.paletteOptions(colors, dither, ditherStrength);
 
-        return png.encodeRGBA(this.__bytes__(), this.width, this.height, compressionLevel(compression), pngText(resolveMetadata(metadata)), threads);
+        return png.encodeRGBA(this.__bytes__(), this.width, this.height, compressionLevel(compression), pngText(resolveMetadata(metadata)), threads, palette.colors === undefined ? undefined : { colors: palette.colors, dither: palette.dither, strength: palette.strength });
     }
 
     /**

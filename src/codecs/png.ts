@@ -4,6 +4,8 @@ import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
 import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
 import { orientation as exifOrientation, xmpOrientation } from './exif.ts';
+import { RGBAPaletteBuilder, applyRGBAPalette } from './quantize-rgba.ts';
+import type { DitherMethod } from '../image.ts';
 import { compressParallel, decompressAsync, decompress, limited } from './zlib.ts';
 
 const HEAD = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
@@ -236,11 +238,6 @@ export class AlphaCost {
     }
 }
 
-function pixelFormat(images: Uint8Array[]): PixelFormat {
-    const scanner = new FormatScanner();
-    for (const rgba of images) scanner.add(rgba);
-    return scanner.format();
-}
 
 /** {@link pixelFormat} of images given one at a time */
 export class FormatScanner {
@@ -349,17 +346,64 @@ function formatOf(colors: Map<number, number> | null, opaque: boolean, gray: boo
     };
 }
 
+/** a lossy encoding: the palette's size and how the colors are dithered */
+export interface Lossy {
+    colors: number;
+    dither: DitherMethod;
+    strength: number;
+}
+
+export { applyRGBAPalette };
+
+/** A lossy palette for some images: their pixels are mapped to it (copies) and written in its format */
+export interface LossyPlan {
+    /** straight RGBA entries */
+    palette: Uint8Array;
+    format: PixelFormat;
+    lossy: Lossy;
+}
+
+/**
+ * The format of images that are all written: lossless (the smallest format of {@link FormatScanner}) if they fit in `lossy.colors`
+ * colors or no lossy option is given, else a palette of the lossy plan. `each` yields the images' RGBA pixels and is
+ * called once per pass (a scan, and the colors of the palette)
+ */
+export async function chooseFormat(each: () => AsyncIterable<Uint8Array>, lossy?: Lossy): Promise<{ format: PixelFormat, plan: LossyPlan | null }> {
+    const scanner = new FormatScanner(), builder = lossy ? new RGBAPaletteBuilder() : null;
+    for await (const pixels of each()) {
+        scanner.add(pixels);
+        builder?.count(pixels);
+    }
+    const scanned = scanner.format();
+    if (!lossy || (scanned.palette && scanned.palette.length / 3 <= lossy.colors)) return { format: scanned, plan: null };
+
+    for await (const pixels of each()) builder!.sum(pixels);
+    const palette = builder!.palette(lossy.colors);
+    const entries = new Map<number, number>();
+    for (let i = 0; i < palette.length; i += 4) entries.set(new Uint32Array(palette.slice(i, i + 4).buffer)[0], i / 4);
+    const format = formatOf(entries, false, false);
+    return { format, plan: { palette, format, lossy } };
+}
+
+/** the pixels mapped to a lossy plan: a copy (the input stays as it is) */
+export function quantizePixels(pixels: Uint8Array, width: number, height: number, plan: LossyPlan): Uint8Array {
+    const copy = pixels.slice(0, width * height * 4);
+    applyRGBAPalette(copy, width, height, plan.palette, plan.lossy.dither, plan.lossy.strength);
+    return copy;
+}
+
 // 4-byte aligned copy if needed (pixel analysis reads 32-bit words)
 const aligned = (rgba: Uint8Array): Uint8Array => rgba.byteOffset % 4 ? rgba.slice() : rgba;
 
 /**
- * Encodes 8-bit RGBA pixels into a PNG with the smallest lossless color type (see {@link pixelFormat}).
+ * Encodes 8-bit RGBA pixels into a PNG with the smallest lossless color type (see {@link FormatScanner}).
  * Rows of non-palette images are paeth filtered where that compresses better (unless the data isn't compressed),
  * palette indices aren't filtered (like libpng recommends)
  */
-export async function encodeRGBA(rgba: Uint8Array, width: number, height: number, level: number, text?: EncodeOptions['text'], threads = Infinity): Promise<Uint8Array<ArrayBuffer>> {
+export async function encodeRGBA(rgba: Uint8Array, width: number, height: number, level: number, text?: EncodeOptions['text'], threads = Infinity, lossy?: Lossy): Promise<Uint8Array<ArrayBuffer>> {
     rgba = aligned(rgba.subarray(0, width * height * 4));
-    const format = pixelFormat([rgba]);
+    const { format, plan } = await chooseFormat(async function* () { yield rgba; }, lossy);
+    if (plan) rgba = quantizePixels(rgba, width, height, plan);
     const { channels, depth, palette, transparency } = format;
     return encode(format.convert(rgba, width, height), { width, height, level, threads, text, channels, depth, palette, transparency, filter: level > 0 && !palette });
 }
@@ -386,16 +430,16 @@ export interface APNGEncodeFrame {
  * @param plays How often to play the animation, 0 = forever
  * @param text tEXt chunks, empty values are skipped
  */
-export async function encodeAnimation(frames: APNGEncodeFrame[], width: number, height: number, plays: number, level: number, text?: EncodeOptions['text'], threads = Infinity): Promise<Uint8Array<ArrayBuffer>> {
+export async function encodeAnimation(frames: APNGEncodeFrame[], width: number, height: number, plays: number, level: number, text?: EncodeOptions['text'], threads = Infinity, lossy?: Lossy): Promise<Uint8Array<ArrayBuffer>> {
     if (!frames.length) throw new RangeError('PNG: an animation needs at least one frame, not 0');
 
     frames = [coverCanvas(frames[0], width, height), ...frames.slice(1)];
     for (const f of frames) checkFrame(f, width, height);
 
     const images = frames.map(f => aligned(f.pixels.subarray(0, f.width * f.height * 4)));
-    const format = pixelFormat(images);
+    const { format, plan } = await chooseFormat(async function* () { yield* images; }, lossy);
     const encoded: EncodedAPNGFrame[] = [];
-    for (let i = 0; i < frames.length; i++) encoded.push({ ...frames[i], data: await frameData(images[i], frames[i].width, frames[i].height, format, level, threads) });
+    for (let i = 0; i < frames.length; i++) encoded.push({ ...frames[i], data: await frameData(plan ? quantizePixels(images[i], frames[i].width, frames[i].height, plan) : images[i], frames[i].width, frames[i].height, format, level, threads) });
     return animationFile(encoded, width, height, plays, format, text);
 }
 

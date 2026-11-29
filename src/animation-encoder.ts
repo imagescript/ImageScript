@@ -190,9 +190,11 @@ export class AnimationEncoder {
     }
 
     /** @internal */
-    static __apng__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, compression: compressionOption = 4, threads = Math.max(1, Math.min(availableThreads(), 8)) }: APNGEncodeOptions & AnimationOptions): AnimationEncoder {
+    static __apng__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, compression: compressionOption = 4, threads = Math.max(1, Math.min(availableThreads(), 8)), colors, dither = 'floyd-steinberg', ditherStrength = 0.85 }: APNGEncodeOptions & AnimationOptions): AnimationEncoder {
         const compression = compressionLevel(compressionOption);
         checkThreads(threads);
+        const palette = paletteOptions(colors, dither, ditherStrength);
+        const lossy = palette.colors === undefined ? undefined : { colors: palette.colors, dither: palette.dither, strength: palette.strength };
         boolean(optimize, 'optimize');
         const loops = fitLoops(loopCount(count), 'APNG');
         [width, height] = canvas(width, height, 'APNG');
@@ -204,7 +206,7 @@ export class AnimationEncoder {
         let blended = false;
         return new AnimationEncoder(width, height, {
             name: 'APNG',
-            optimize: { replace: true, even: false, alpha: () => cost.cost(), maxDuration: maxDuration('APNG') },
+            optimize: { replace: true, even: false, alpha: () => lossy ? 1 : cost.cost(), maxDuration: maxDuration('APNG') },
             async frame(f, optimized) {
                 let frame: png.APNGEncodeFrame;
                 if (optimized) {
@@ -220,7 +222,7 @@ export class AnimationEncoder {
                 stored.push({ frame: rest, packed: await compressAsync(pixels, 1) });
             },
             async file(optimizer) {
-                const fill = !!optimizer && optimizer.opaque && blended && optimizer.denseTotal < optimizer.chosenTotal * cost.cost();
+                const fill = !!optimizer && optimizer.opaque && blended && optimizer.denseTotal < optimizer.chosenTotal * (lossy ? 1 : cost.cost());
                 // the frames as encodeAPNG stores them, one at a time
                 const frames = async function* (): AsyncGenerator<png.APNGEncodeFrame> {
                     const shown32 = new Int32Array(width * height);
@@ -231,10 +233,13 @@ export class AnimationEncoder {
                         yield f;
                     }
                 };
-                const scanner = new png.FormatScanner();
-                for await (const f of frames()) scanner.add(f.pixels);
-                const format = scanner.format(), encoded: png.EncodedAPNGFrame[] = [];
-                for await (const { pixels, ...f } of frames()) encoded.push({ ...f, data: await png.frameData(pixels, f.width, f.height, format, compression, threads) });
+                // (the format and, with `colors`, one palette for all frames: read first, then each frame is mapped to it once)
+                const each = async function* (): AsyncGenerator<Uint8Array> {
+                    for await (const f of frames()) yield f.pixels;
+                };
+                const { format, plan } = await png.chooseFormat(each, lossy);
+                const encoded: png.EncodedAPNGFrame[] = [];
+                for await (const { pixels, ...f } of frames()) encoded.push({ ...f, data: await png.frameData(plan ? png.quantizePixels(pixels, f.width, f.height, plan) : pixels, f.width, f.height, format, compression, threads) });
                 return png.animationFile(encoded, width, height, toPlays(loops), format, text);
             }
         }, optimize);
