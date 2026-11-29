@@ -17,41 +17,41 @@ Photon is WebAssembly, and so is jsquash (Squoosh's libavif and libjxl, for AVIF
 
 ## Numbers
 
-Time per operation (less is faster), measured 2026-11-26 with Node.js v26.13.1 on AMD EPYC 9V74 80-Core Processor, ImageScript 4.0.1.
+Time per operation (less is faster), measured 2026-11-29 with Node.js v26.13.1 on INTEL(R) XEON(R) PLATINUM 8573C, ImageScript 4.1.0.
 
 | | **ImageScript** | **Jimp** | **image-js** | **PureJsImage** | **Photon** | **sharp** | **jsquash** | **@napi-rs/canvas** |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| decode JPEG | **45 ms** | 50 ms | 133 ms | 101 ms | 40 ms | 12 ms | – | 18 ms |
-| decode PNG | **24 ms** | 30 ms | 93 ms | 69 ms | 21 ms | 17 ms | – | 17 ms |
-| decode WebP (lossy) | **62 ms** | – | – | 85 ms | 75 ms | 24 ms | – | 13 ms |
-| decode AVIF | **174 ms** | – | – | 1.4 s | – | 72 ms | 184 ms | 51 ms |
-| decode JPEG XL | **316 ms** | – | – | 1.2 s | – | – | 388 ms | 60 ms |
-| decode animated GIF | **54 ms** | – | – | – | – | 59 ms | – | – |
-| decode animated WebP | **206 ms** | – | – | – | – | 265 ms | – | – |
-| encode JPEG (quality 80) | **60 ms** | 269 ms | 89 ms | 131 ms | 91 ms | 15 ms | – | 24 ms |
-| encode PNG | **96 ms** | 168 ms | 237 ms | 485 ms | 85 ms | 116 ms | – | 415 ms |
-| encode WebP (quality 80) | **162 ms** | – | – | 113 ms | – | 155 ms | – | 133 ms |
-| encode WebP (lossless) | **1.0 s** | – | – | 2.3 s | 37 ms | 1.3 s | – | 421 ms |
-| encode AVIF (quality 60) | **4.0 s** | – | – | 1.1 s | – | 1.8 s | 2.0 s | – |
-| encode JPEG XL (quality 90) | **1.7 s** | – | – | – | – | – | 2.1 s | – |
-| encode JPEG XL (lossless) | **608 ms** | – | – | – | – | – | 390 ms | – |
-| encode animated GIF | **191 ms** | – | – | – | – | 932 ms | – | – |
-| encode animated WebP (q 80) | **815 ms** | – | – | – | – | 649 ms | – | – |
-| resize to half | **11 ms** | 18 ms | 57 ms | 58 ms | 52 ms | 8.6 ms | – | 2.2 ms |
-| resize to half, bicubic | **38 ms** | 68 ms | 241 ms | – | 87 ms | 9.6 ms | – | – |
-| thumbnail (cover 400×400) | **15 ms** | 25 ms | – | 37 ms | – | 5.2 ms | – | 0.96 ms |
-| crop | **1.3 ms** | 1.2 ms | 12 ms | 9.5 ms | 5.7 ms | 0.84 ms | – | 0.59 ms |
-| rotate by 30° | **33 ms** | 384 ms | 610 ms | 457 ms | 169 ms | 38 ms | – | 12 ms |
-| rotate by 90° | **11 ms** | 38 ms | 18 ms | 213 ms | 118 ms | 4.3 ms | – | 11 ms |
-| flip | **1.9 ms** | 90 ms | 8.6 ms | 116 ms | 19 ms | 3.9 ms | – | 6.4 ms |
-| blur (radius 5) | **64 ms** | 604 ms | 733 ms | – | 129 ms | 15 ms | – | 15 ms |
-| sharpen | **194 ms** | – | – | – | 91 ms | 171 ms | – | – |
-| composite an overlay | **1.8 ms** | 22 ms | 7.2 ms | – | 5.9 ms | 5.1 ms | – | 1.1 ms |
-| greyscale | **5.7 ms** | 120 ms | 16 ms | – | 5.5 ms | 21 ms | – | 3.8 ms |
-| brightness and contrast | **11 ms** | 285 ms | – | – | 26 ms | 12 ms | – | 13 ms |
-| render text | **0.50 ms** | – | – | – | – | 0.43 ms | – | 0.27 ms |
-| render SVG | **133 ms** | – | – | – | – | 33 ms | – | 8.0 ms |
-| thumbnail, keeping HDR | **162 ms** | – | – | – | – | 126 ms | – | – |
+| decode JPEG | **43 ms** | 53 ms | 136 ms | 109 ms | 37 ms | 13 ms | – | 16 ms |
+| decode PNG | **25 ms** | 33 ms | 109 ms | 73 ms | 23 ms | 20 ms | – | 18 ms |
+| decode WebP (lossy) | **64 ms** | – | – | 91 ms | 73 ms | 26 ms | – | 14 ms |
+| decode AVIF | **195 ms** | – | – | 1.5 s | – | 74 ms | 187 ms | 55 ms |
+| decode JPEG XL | **382 ms** | – | – | 1.4 s | – | – | 379 ms | 61 ms |
+| decode animated GIF | **61 ms** | – | – | – | – | 63 ms | – | – |
+| decode animated WebP | **225 ms** | – | – | – | – | 283 ms | – | – |
+| encode JPEG (quality 80) | **81 ms** | 215 ms | 101 ms | 128 ms | 97 ms | 17 ms | – | 24 ms |
+| encode PNG | **101 ms** | 177 ms | 262 ms | 509 ms | 86 ms | 122 ms | – | 426 ms |
+| encode WebP (quality 80) | **170 ms** | – | – | 117 ms | – | 160 ms | – | 149 ms |
+| encode WebP (lossless) | **1.1 s** | – | – | 2.1 s | 35 ms | 1.3 s | – | 408 ms |
+| encode AVIF (quality 60) | **4.3 s** | – | – | 1.1 s | – | 2.2 s | 2.0 s | – |
+| encode JPEG XL (quality 90) | **1.8 s** | – | – | – | – | – | 2.0 s | – |
+| encode JPEG XL (lossless) | **703 ms** | – | – | – | – | – | 384 ms | – |
+| encode animated GIF | **212 ms** | – | – | – | – | 960 ms | – | – |
+| encode animated WebP (q 80) | **885 ms** | – | – | – | – | 668 ms | – | – |
+| resize to half | **10 ms** | 18 ms | 59 ms | 61 ms | 45 ms | 7.9 ms | – | 2.2 ms |
+| resize to half, bicubic | **35 ms** | 77 ms | 244 ms | – | 66 ms | 8.9 ms | – | – |
+| thumbnail (cover 400×400) | **15 ms** | 25 ms | – | 38 ms | – | 4.6 ms | – | 0.86 ms |
+| crop | **1.5 ms** | 1.6 ms | 12 ms | 10.0 ms | 4.3 ms | 0.81 ms | – | 0.35 ms |
+| rotate by 30° | **41 ms** | 322 ms | 621 ms | 470 ms | 204 ms | 36 ms | – | 13 ms |
+| rotate by 90° | **11 ms** | 40 ms | 18 ms | 209 ms | 137 ms | 4.3 ms | – | 11 ms |
+| flip | **2.3 ms** | 71 ms | 9.7 ms | 118 ms | 17 ms | 3.8 ms | – | 6.2 ms |
+| blur (radius 5) | **56 ms** | 615 ms | 568 ms | – | 146 ms | 14 ms | – | 16 ms |
+| sharpen | **228 ms** | – | – | – | 110 ms | 167 ms | – | – |
+| composite an overlay | **2.1 ms** | 19 ms | 8.3 ms | – | 5.4 ms | 4.6 ms | – | 1.1 ms |
+| greyscale | **6.2 ms** | 91 ms | 13 ms | – | 5.6 ms | 21 ms | – | 4.2 ms |
+| brightness and contrast | **12 ms** | 231 ms | – | – | 22 ms | 12 ms | – | 16 ms |
+| render text | **0.56 ms** | – | – | – | – | 0.47 ms | – | 0.22 ms |
+| render SVG | **147 ms** | – | – | – | – | 35 ms | – | 8.0 ms |
+| thumbnail, keeping HDR | **177 ms** | – | – | – | – | 129 ms | – | – |
 
 Encoded sizes:
 
@@ -77,8 +77,8 @@ Encoded sizes:
 | | **ImageScript** | **Jimp** | **image-js** | **PureJsImage** | **Photon** | **sharp** | **jsquash** | **@napi-rs/canvas** |
 |---|---|---|---|---|---|---|---|---|
 | kind | JavaScript | JavaScript | JavaScript | JavaScript | WebAssembly | native (libvips) | WebAssembly | native (Skia) |
-| package | `imagescript@4.0.1` | `jimp@2.2.0` | `image-js@1.7.1` | `purejsimage@0.18.0` | `@silvia-odwyer/photon-node@0.3.4` | `sharp@0.35.5` | `@jsquash/avif@2.1.1 @jsquash/jxl@1.3.0` | `@napi-rs/canvas@1.2.1` |
-| install size | 2.6 MB | 35.8 MB | 47.9 MB | 9.0 MB | 2.3 MB | 20.3 MB | 14.2 MB | 36.1 MB |
+| package | `imagescript@4.1.0` | `jimp@2.2.0` | `image-js@1.7.1` | `purejsimage@0.18.0` | `@silvia-odwyer/photon-node@0.3.4` | `sharp@0.35.5` | `@jsquash/avif@2.1.1 @jsquash/jxl@1.3.0` | `@napi-rs/canvas@1.2.1` |
+| install size | 2.7 MB | 35.8 MB | 47.9 MB | 9.0 MB | 2.3 MB | 20.3 MB | 14.2 MB | 36.1 MB |
 | packages | 1 | 72 | 55 | 1 | 1 | 6 | 3 | 2 |
 
 ## Method
