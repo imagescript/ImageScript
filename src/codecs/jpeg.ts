@@ -1482,7 +1482,8 @@ const CHROMA_QUANTIZATION = [
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
 ];
 
-// the flat tables of mozjpeg (jcparam.c, quant_tbl_master[1]): every coefficient is quantized alike
+// the flat tables of mozjpeg (jcparam.c, std_luminance_quant_tbl[1] and std_chrominance_quant_tbl[1]): every
+// coefficient is quantized alike
 const FLAT_QUANTIZATION = new Array<number>(64).fill(16);
 
 // libjpeg's fixed point RGB -> YCbCr tables (jccolor.c): Y = (Y_R[r] + Y_G[g] + Y_B[b]) >> 16, Cb with CB_R, CB_G and
