@@ -1,3 +1,4 @@
+import { availableThreads } from './util/threads.ts';
 import * as gifCodec from './codecs/gif.ts';
 import { paletteOptions } from './codecs/quantize.ts';
 import * as png from './codecs/png.ts';
@@ -7,7 +8,7 @@ import { Frame, FrameOptions } from './frame.ts';
 import { Optimizer, Compositor, InputFrame, OptimizeOptions, OptimizedFrame, coverCanvas, fillUnchanged } from './util/optimize.ts';
 import { compressAsync, decompressAsync } from './codecs/zlib.ts';
 import { resolveMetadata, pngText, exifData, gifComments } from './metadata.ts';
-import { instance, checkOptions, finite, nonNegative, canvasSize, compressionLevel, loopCount, toPlays, fitLoops, fitDuration, maxDuration, boolean } from './util/options.ts';
+import { instance, checkOptions, finite, nonNegative, canvasSize, compressionLevel, checkThreads, loopCount, toPlays, fitLoops, fitDuration, maxDuration, boolean } from './util/options.ts';
 import type { AnimationOptions, WebPAnimationEncodeOptions, GIFAnimationEncodeOptions, APNGEncodeOptions } from './animation.ts';
 import { checkFormatSize } from './util/limits.ts';
 
@@ -189,8 +190,9 @@ export class AnimationEncoder {
     }
 
     /** @internal */
-    static __apng__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, compression: compressionOption = 4 }: APNGEncodeOptions & AnimationOptions): AnimationEncoder {
+    static __apng__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, compression: compressionOption = 4, threads = Math.max(1, Math.min(availableThreads(), 8)) }: APNGEncodeOptions & AnimationOptions): AnimationEncoder {
         const compression = compressionLevel(compressionOption);
+        checkThreads(threads);
         boolean(optimize, 'optimize');
         const loops = fitLoops(loopCount(count), 'APNG');
         [width, height] = canvas(width, height, 'APNG');
@@ -232,7 +234,7 @@ export class AnimationEncoder {
                 const scanner = new png.FormatScanner();
                 for await (const f of frames()) scanner.add(f.pixels);
                 const format = scanner.format(), encoded: png.EncodedAPNGFrame[] = [];
-                for await (const { pixels, ...f } of frames()) encoded.push({ ...f, data: await png.frameData(pixels, f.width, f.height, format, compression) });
+                for await (const { pixels, ...f } of frames()) encoded.push({ ...f, data: await png.frameData(pixels, f.width, f.height, format, compression, threads) });
                 return png.animationFile(encoded, width, height, toPlays(loops), format, text);
             }
         }, optimize);

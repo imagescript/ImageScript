@@ -380,6 +380,15 @@ export interface PNGEncodeOptions extends EncodeOptions {
      * @defaultValue `4`
      */
     compression?: number;
+    /**
+     * The most compressions running at the same time. Images of 2 MiB and more are compressed in pieces of 1 MiB at
+     * once, on the runtime's thread pool (one thread where the runtime has none, as in browsers). Use `1` to leave
+     * the other threads of a busy process alone
+     * @remarks
+     * The file doesn't depend on it, only the time does
+     * @defaultValue The available processors, up to 8
+     */
+    threads?: number;
 }
 
 /** Options of {@link Image.encodeTGA}: the metadata, which TGA keeps in its extension area */
@@ -2682,9 +2691,10 @@ export class Image {
     encodePNG(options?: PNGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodePNG(options: PNGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodePNG({ compression: 9, metadata: { author: \'me\' } })');
-        const { compression = 4, metadata = {} } = options;
+        const { compression = 4, threads = defaultThreads(), metadata = {} } = options;
+        checkThreads(threads);
 
-        return png.encodeRGBA(this.__bytes__(), this.width, this.height, compressionLevel(compression), pngText(resolveMetadata(metadata)));
+        return png.encodeRGBA(this.__bytes__(), this.width, this.height, compressionLevel(compression), pngText(resolveMetadata(metadata)), threads);
     }
 
     /**

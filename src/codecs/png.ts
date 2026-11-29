@@ -4,7 +4,7 @@ import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
 import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
 import { orientation as exifOrientation, xmpOrientation } from './exif.ts';
-import { compressParallel, decompressAsync, decompress } from './zlib.ts';
+import { compressParallel, decompressAsync, decompress, limited } from './zlib.ts';
 
 const HEAD = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 const IHDR = 0x49484452;
@@ -34,6 +34,8 @@ export interface EncodeOptions {
     channels: number;
     depth?: number;
     level?: number;
+    /** the most compressions running at the same time */
+    threads?: number;
     /** packed RGB palette, makes the data palette indices (1 channel) */
     palette?: Uint8Array;
     /** alpha per palette entry */
@@ -69,7 +71,7 @@ const ADAM7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2,
  * Encodes raw pixel data into a PNG
  * @param data Raw pixel data, rows packed MSB first for depths below 8
  */
-export async function encode(data: Uint8Array, { text, width, height, channels, depth = 8, level = 0, palette, transparency, filter: filterRows = false }: EncodeOptions): Promise<Uint8Array<ArrayBuffer>> {
+export async function encode(data: Uint8Array, { text, width, height, channels, depth = 8, level = 0, threads = Infinity, palette, transparency, filter: filterRows = false }: EncodeOptions): Promise<Uint8Array<ArrayBuffer>> {
     const header = new Uint8Array(13);
     const view = new DataView(header.buffer);
     view.setUint32(0, width);
@@ -81,7 +83,7 @@ export async function encode(data: Uint8Array, { text, width, height, channels, 
     if (palette) chunks.push(chunk(PLTE, palette));
     if (transparency) chunks.push(chunk(tRNS, transparency));
     chunks.push(...textChunks(text));
-    chunks.push(chunk(IDAT, await compressRows(data, width, height, channels, depth, level, filterRows)));
+    chunks.push(chunk(IDAT, await compressRows(data, width, height, channels, depth, level, filterRows, threads)));
 
     chunks.push(chunk(IEND, new Uint8Array(0)));
     return concat([HEAD, ...chunks]);
@@ -144,12 +146,12 @@ const SAMPLE_ROWS = 32, SAMPLE_STEP = 512;
  * repeated shapes stay the same bytes), by up to 40%. Decided by compressing samples both ways, 32 rows of every 512
  * (about 8% more time); picking a filter per row (libpng's heuristic) costs twice as much and does worse for graphics
  */
-async function compressRows(data: Uint8Array, width: number, height: number, channels: number, depth: number, level: number, filterRows: boolean): Promise<Uint8Array> {
+async function compressRows(data: Uint8Array, width: number, height: number, channels: number, depth: number, level: number, filterRows: boolean, threads: number): Promise<Uint8Array> {
     const rowBytes = Math.ceil(width * channels * depth / 8), bpp = Math.max(1, channels * depth / 8);
-    if (!filterRows) return compressParallel(prefix(data, rowBytes, 0, height), level);
+    if (!filterRows) return compressParallel(prefix(data, rowBytes, 0, height), level, threads);
     // (small images: the smaller of both)
     if (height <= SAMPLE_ROWS) {
-        const [unfiltered, filtered] = await Promise.all([compressParallel(prefix(data, rowBytes, 0, height), level), compressParallel(filter(data, rowBytes, 0, height, bpp), level)]);
+        const [unfiltered, filtered] = await limited(2, threads, i => compressParallel(i ? filter(data, rowBytes, 0, height, bpp) : prefix(data, rowBytes, 0, height), level, Math.max(1, Math.floor(threads / 2))));
         return unfiltered.length < filtered.length ? unfiltered : filtered;
     }
     const unfilteredSamples: Uint8Array[] = [], filteredSamples: Uint8Array[] = [];
@@ -158,8 +160,8 @@ async function compressRows(data: Uint8Array, width: number, height: number, cha
         unfilteredSamples.push(prefix(data, rowBytes, y, end));
         filteredSamples.push(filter(data, rowBytes, y, end, bpp));
     }
-    const [unfiltered, filtered] = await Promise.all([compressParallel(concat(unfilteredSamples), level), compressParallel(concat(filteredSamples), level)]);
-    return compressParallel(unfiltered.length < filtered.length ? prefix(data, rowBytes, 0, height) : filter(data, rowBytes, 0, height, bpp), level);
+    const [unfiltered, filtered] = await limited(2, threads, i => compressParallel(concat(i ? filteredSamples : unfilteredSamples), level, Math.max(1, Math.floor(threads / 2))));
+    return compressParallel(unfiltered.length < filtered.length ? prefix(data, rowBytes, 0, height) : filter(data, rowBytes, 0, height, bpp), level, threads);
 }
 
 function chunk(type: number, body: Uint8Array): Uint8Array {
@@ -355,11 +357,11 @@ const aligned = (rgba: Uint8Array): Uint8Array => rgba.byteOffset % 4 ? rgba.sli
  * Rows of non-palette images are paeth filtered where that compresses better (unless the data isn't compressed),
  * palette indices aren't filtered (like libpng recommends)
  */
-export async function encodeRGBA(rgba: Uint8Array, width: number, height: number, level: number, text?: EncodeOptions['text']): Promise<Uint8Array<ArrayBuffer>> {
+export async function encodeRGBA(rgba: Uint8Array, width: number, height: number, level: number, text?: EncodeOptions['text'], threads = Infinity): Promise<Uint8Array<ArrayBuffer>> {
     rgba = aligned(rgba.subarray(0, width * height * 4));
     const format = pixelFormat([rgba]);
     const { channels, depth, palette, transparency } = format;
-    return encode(format.convert(rgba, width, height), { width, height, level, text, channels, depth, palette, transparency, filter: level > 0 && !palette });
+    return encode(format.convert(rgba, width, height), { width, height, level, threads, text, channels, depth, palette, transparency, filter: level > 0 && !palette });
 }
 
 
@@ -384,7 +386,7 @@ export interface APNGEncodeFrame {
  * @param plays How often to play the animation, 0 = forever
  * @param text tEXt chunks, empty values are skipped
  */
-export async function encodeAnimation(frames: APNGEncodeFrame[], width: number, height: number, plays: number, level: number, text?: EncodeOptions['text']): Promise<Uint8Array<ArrayBuffer>> {
+export async function encodeAnimation(frames: APNGEncodeFrame[], width: number, height: number, plays: number, level: number, text?: EncodeOptions['text'], threads = Infinity): Promise<Uint8Array<ArrayBuffer>> {
     if (!frames.length) throw new RangeError('PNG: an animation needs at least one frame, not 0');
 
     frames = [coverCanvas(frames[0], width, height), ...frames.slice(1)];
@@ -393,7 +395,7 @@ export async function encodeAnimation(frames: APNGEncodeFrame[], width: number, 
     const images = frames.map(f => aligned(f.pixels.subarray(0, f.width * f.height * 4)));
     const format = pixelFormat(images);
     const encoded: EncodedAPNGFrame[] = [];
-    for (let i = 0; i < frames.length; i++) encoded.push({ ...frames[i], data: await frameData(images[i], frames[i].width, frames[i].height, format, level) });
+    for (let i = 0; i < frames.length; i++) encoded.push({ ...frames[i], data: await frameData(images[i], frames[i].width, frames[i].height, format, level, threads) });
     return animationFile(encoded, width, height, plays, format, text);
 }
 
@@ -422,8 +424,8 @@ export function checkFrame(f: { x: number, y: number, width: number, height: num
 }
 
 /** A frame's pixels (RGBA) in a pixel format, compressed */
-export function frameData(rgba: Uint8Array, width: number, height: number, format: PixelFormat, level: number): Promise<Uint8Array> {
-    return compressRows(format.convert(rgba, width, height), width, height, format.channels, format.depth, level, level > 0 && !format.palette);
+export function frameData(rgba: Uint8Array, width: number, height: number, format: PixelFormat, level: number, threads = Infinity): Promise<Uint8Array> {
+    return compressRows(format.convert(rgba, width, height), width, height, format.channels, format.depth, level, level > 0 && !format.palette, threads);
 }
 
 /** An APNG from its compressed frames, all in one pixel format */

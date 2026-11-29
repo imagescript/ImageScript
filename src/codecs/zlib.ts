@@ -713,6 +713,16 @@ export async function compressAsync(data: Uint8Array, level: number): Promise<Ui
     return compress(data, level);
 }
 
+/** Runs `count` tasks, at most `limit` at a time, and returns their results in order */
+export async function limited<T>(count: number, limit: number, run: (i: number) => Promise<T>): Promise<T[]> {
+    const results = new Array<T>(count);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, count) }, async () => {
+        for (let i; (i = next++) < count;) results[i] = await run(i);
+    }));
+    return results;
+}
+
 // pieces compressed in parallel: fixed in size, so the output doesn't depend on how many threads there are, and each
 // primed with the window of data before it, so matches can reach back into the piece before
 const PIECE = 1 << 20, WINDOW = 1 << 15;
@@ -723,8 +733,9 @@ const PIECE = 1 << 20, WINDOW = 1 << 15;
  * ending with a sync flush, so they concatenate; one zlib header and one Adler-32 of all data around them). The output
  * is a valid zlib stream of the same data; its bytes differ from a single stream's
  * @param level compression level 0-9
+ * @param threads the most pieces compressed at the same time
  */
-export async function compressParallel(data: Uint8Array, level: number): Promise<Uint8Array> {
+export async function compressParallel(data: Uint8Array, level: number, threads = Infinity): Promise<Uint8Array> {
     level = Math.min(9, Math.max(0, level | 0));
     const zlib = nodeZlib;
     if (!zlib || !zlib.deflate || !zlib.deflateRaw) return compressAsync(data, level);
@@ -733,12 +744,12 @@ export async function compressParallel(data: Uint8Array, level: number): Promise
     if (data.length < 2 * PIECE) return new Promise((resolve, reject) => zlib.deflate?.(data, { level }, done(resolve, reject)));
 
     const count = Math.ceil(data.length / PIECE);
-    const pieces = await Promise.all(Array.from({ length: count }, (_, i) => {
+    const pieces = await limited(count, threads, i => {
         const start = i * PIECE;
         const options: { level: number, dictionary?: Uint8Array, finishFlush: number } = { level, finishFlush: i === count - 1 ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH };
         if (i) options.dictionary = data.subarray(start - WINDOW, start);
         return new Promise<Uint8Array>((resolve, reject) => zlib.deflateRaw?.(data.subarray(start, start + PIECE), options, done(resolve, reject)));
-    }));
+    });
 
     let length = 6;
     for (const piece of pieces) length += piece.length;

@@ -586,7 +586,8 @@ export class Animation {
     encodeAPNG(options?: APNGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodeAPNG(options: APNGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodeAPNG({ compression: 9 })');
-        const { compression = 4, metadata = {}, optimize = true } = options;
+        const { compression = 4, threads = Math.max(1, Math.min(availableThreads(), 8)), metadata = {}, optimize = true } = options;
+        checkThreads(threads);
         boolean(optimize, 'optimize');
         const loops = fitLoops(this.loopCount, 'APNG');
         this.__validate__('APNG');
@@ -594,7 +595,7 @@ export class Animation {
         const frames = optimize
             ? this.__optimized__({ replace: true, even: false, alpha: frames => png.alphaCost(frames.map(f => f.pixels)), maxDuration: maxDuration('APNG') }).map(f => ({ ...f, dispose: f.dispose ? 1 : 0 }))
             : this.__apngFrames__().map(({ blend: _, ...f }) => f); // blended, the encoder's default
-        return png.encodeAnimation(frames, this.width, this.height, toPlays(loops), compressionLevel(compression), pngText(resolveMetadata(metadata)));
+        return png.encodeAnimation(frames, this.width, this.height, toPlays(loops), compressionLevel(compression), pngText(resolveMetadata(metadata)), threads);
     }
 
     /**

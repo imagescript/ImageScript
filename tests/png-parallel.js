@@ -47,4 +47,33 @@ function idat(png) {
         const decoded = await Image.decode(png);
         if (!Buffer.from(decoded.bitmap).equals(Buffer.from(image.bitmap))) panic(`compression ${compression}: different pixels`);
     }
+
+    // threads limits how many pieces run at once (counted in node:zlib), the file doesn't depend on it
+    {
+        const zlib = require('zlib');
+        const deflateRaw = zlib.deflateRaw;
+        let running = 0, most = 0;
+        zlib.deflateRaw = (data, options, callback) => {
+            running++;
+            most = Math.max(most, running);
+            deflateRaw(data, options, (error, result) => {
+                running--;
+                callback(error, result);
+            });
+        };
+        try {
+            for (const threads of [1, 2]) {
+                most = 0;
+                await image.encodePNG({ threads });
+                if (most > threads) panic(`threads ${threads}: ${most} pieces at once`);
+            }
+        } finally {
+            zlib.deflateRaw = deflateRaw;
+        }
+    }
+    const reference = Buffer.from(await image.encodePNG());
+    for (const threads of [1, 2, 3, 8]) {
+        const png = Buffer.from(await image.encodePNG({ threads }));
+        if (!png.equals(reference)) panic(`threads ${threads}: a different file`);
+    }
 })();
