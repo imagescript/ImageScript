@@ -12,8 +12,19 @@ const WEIGHTS = [3, 4, 2];
 const SPLIT_WEIGHTS = [3, 4, 2, 9];
 
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-const FLOYD_STEINBERG = [[1, 0, 7 / 16], [-1, 1, 3 / 16], [0, 1, 5 / 16], [1, 1, 1 / 16]];
-const ATKINSON = [[1, 0, 1 / 8], [2, 0, 1 / 8], [-1, 1, 1 / 8], [0, 1, 1 / 8], [1, 1, 1 / 8], [0, 2, 1 / 8]];
+// error diffusion patterns: x offsets (mirrored on right-to-left rows), row offsets, weights
+const FLOYD_STEINBERG = { dx: [1, -1, 0, 1], dy: [0, 1, 1, 1], w: [7 / 16, 3 / 16, 5 / 16, 1 / 16] };
+const ATKINSON = { dx: [1, 2, -1, 0, 1, 0], dy: [0, 0, 1, 1, 1, 2], w: [1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8] };
+
+/**
+ * The cube root by Newton's method: only + - * /, which every engine rounds the same (Math.cbrt need not be correctly
+ * rounded), so the dithering is the same everywhere. For the palette sizes 1 to 256
+ */
+function cubeRoot(x: number): number {
+    let y = x / 3 + 1;
+    for (let i = 0; i < 40; i++) y = (2 * y + x / (y * y)) / 3;
+    return y;
+}
 
 const distance = (pr: number, pg: number, pb: number, pa: number, qr: number, qg: number, qb: number, qa: number): number => {
     const a = pa - qa, r = pr - qr, g = pg - qg, b = pb - qb;
@@ -39,34 +50,43 @@ interface Box {
  * is fully transparent (the pixels that are, are left alone). Opaque pixels have entries of their own
  */
 export class RGBAPaletteBuilder {
-    private counts = new Uint32Array(1 << 20);
-    private ids: Int32Array | null = null;
+    // the pixels per bin while counting; then, from the first sum, each bin's point number + 1 (0 = empty)
+    private bins = new Uint32Array(1 << 20);
+    private summing = false;
+    private weight = new Float64Array(0);
     private mean = new Float64Array(0);
     private transparent = false;
 
     count(pixels: Uint8Array): void {
-        if (this.ids) throw new Error('RGBAPaletteBuilder: count after sum');
+        if (this.summing) throw new Error('RGBAPaletteBuilder: count after sum');
         for (let i = 0; i < pixels.length; i += 4) {
             const a = pixels[i + 3];
             if (!a) this.transparent = true;
             else {
-                this.counts[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)]++;
+                this.bins[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)]++;
             }
         }
     }
 
     sum(pixels: Uint8Array): void {
-        if (!this.ids) {
-            const ids = this.ids = new Int32Array(1 << 20).fill(-1);
+        const { bins } = this;
+        if (!this.summing) {
+            this.summing = true;
             let n = 0;
-            for (let bin = 0; bin < this.counts.length; bin++) if (this.counts[bin]) ids[bin] = n++;
+            for (let bin = 0; bin < bins.length; bin++) if (bins[bin]) n++;
+            const weight = this.weight = new Float64Array(n);
             this.mean = new Float64Array(n * 4);
+            for (let bin = 0, id = 0; bin < bins.length; bin++)
+                if (bins[bin]) {
+                    weight[id] = bins[bin];
+                    bins[bin] = ++id;
+                }
         }
-        const { ids, mean } = this;
+        const { mean } = this;
         for (let i = 0; i < pixels.length; i += 4) {
             const a = pixels[i + 3];
             if (!a) continue;
-            const id = ids[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)] * 4;
+            const id = (bins[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)] - 1) * 4;
             mean[id] += pixels[i] * a / 255;
             mean[id + 1] += pixels[i + 1] * a / 255;
             mean[id + 2] += pixels[i + 2] * a / 255;
@@ -75,14 +95,10 @@ export class RGBAPaletteBuilder {
     }
 
     palette(colors: number): Uint8Array {
-        const { counts, transparent } = this;
-        const n = this.mean.length / 4, weight = new Float64Array(n), mean = Float64Array.from(this.mean);
-        for (let id = 0, bin = 0; bin < counts.length; bin++)
-            if (counts[bin]) {
-                weight[id] = counts[bin];
-                for (let k = 0; k < 4; k++) mean[id * 4 + k] /= counts[bin];
-                id++;
-            }
+        const { weight, transparent } = this;
+        const n = weight.length, mean = Float64Array.from(this.mean);
+        for (let id = 0; id < n; id++)
+            for (let k = 0; k < 4; k++) mean[id * 4 + k] /= weight[id];
 
         // opaque and translucent pixels get entries of their own: a cluster of both would have an alpha that fits
         // neither, and the few translucent pixels of an edge would take entries from the many opaque ones
@@ -271,12 +287,13 @@ export function applyRGBAPalette(rgba: Uint8Array, width: number, height: number
     const findSolid = solid.length ? searcher(premultiplied, solid) : findVisible;
     const clamp = (v: number, max: number): number => v < 0 ? 0 : v > max ? max : v;
 
-    const spread = dither === 'ordered' ? strength * 255 / Math.cbrt(count) : 0;
+    const spread = dither === 'ordered' ? strength * 255 / cubeRoot(count) : 0;
     const pattern = dither === 'atkinson' ? ATKINSON : FLOYD_STEINBERG;
     const diffuse = dither === 'floyd-steinberg' || dither === 'atkinson';
     const rows = diffuse ? [new Float32Array(width * 4), new Float32Array(width * 4), new Float32Array(width * 4)] : [];
-    // (flat runs: the same pixel as the one before, without error to add, has the same entry)
-    let lastValue = -1, lastEntry = 0;
+    // without error diffusion the entry only depends on the pixel and its Bayer cell: remembered for the last such pair
+    // that fell into each slot of a small hash table (cells + 1, 0 = empty)
+    const keys = diffuse ? null : new Uint32Array(1 << 16), cells = diffuse ? null : new Uint8Array(1 << 16), found = diffuse ? null : new Uint16Array(1 << 16);
 
     for (let y = 0; y < height; y++) {
         const direction = y & 1 ? -1 : 1;
@@ -301,16 +318,17 @@ export function applyRGBAPalette(rgba: Uint8Array, width: number, height: number
                 tg = clamp(tg + current[e + 1], ta);
                 tb = clamp(tb + current[e + 2], ta);
                 entry = (solidPixel ? findSolid : findVisible)(tr, tg, tb, ta);
-            } else if (spread) {
-                const offset = ((BAYER[(y & 3) * 4 + (x & 3)] + 0.5) / 16 - 0.5) * spread;
-                entry = (solidPixel ? findSolid : findVisible)(clamp(tr + offset, a), clamp(tg + offset, a), clamp(tb + offset, a), a);
             } else {
+                const cell = spread ? (y & 3) * 4 + (x & 3) : 0;
                 const value = (rgba[p] << 24 | rgba[p + 1] << 16 | rgba[p + 2] << 8 | a) >>> 0;
-                if (value === lastValue) entry = lastEntry;
+                const slot = Math.imul(value ^ Math.imul(cell + 1, 0x85ebca6b), 0x9e3779b1) >>> 16;
+                if (keys![slot] === value && cells![slot] === cell + 1) entry = found![slot];
                 else {
-                    entry = (solidPixel ? findSolid : findVisible)(tr, tg, tb, a);
-                    lastValue = value;
-                    lastEntry = entry;
+                    const offset = spread ? ((BAYER[cell] + 0.5) / 16 - 0.5) * spread : 0;
+                    entry = (solidPixel ? findSolid : findVisible)(clamp(tr + offset, a), clamp(tg + offset, a), clamp(tb + offset, a), a);
+                    keys![slot] = value;
+                    cells![slot] = cell + 1;
+                    found![slot] = entry;
                 }
             }
 
@@ -322,11 +340,11 @@ export function applyRGBAPalette(rgba: Uint8Array, width: number, height: number
             if (current) {
                 const er = tr - premultiplied[entry * 4], eg = tg - premultiplied[entry * 4 + 1], eb = tb - premultiplied[entry * 4 + 2];
                 const ea = ta - premultiplied[entry * 4 + 3];
-                for (let k = 0; k < pattern.length; k++) {
-                    const [dx, dy, w] = pattern[k];
-                    const tx = x + dx * direction, ty = y + dy;
+                const { dx, dy, w } = pattern;
+                for (let k = 0; k < dx.length; k++) {
+                    const tx = x + dx[k] * direction, ty = y + dy[k];
                     if (tx < 0 || tx >= width || ty >= height) continue;
-                    const target = rows[ty % 3], t = tx * 4, s = w * strength;
+                    const target = rows[ty % 3], t = tx * 4, s = w[k] * strength;
                     target[t] += er * s;
                     target[t + 1] += eg * s;
                     target[t + 2] += eb * s;

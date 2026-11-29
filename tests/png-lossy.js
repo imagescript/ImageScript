@@ -44,6 +44,19 @@ const error = (a, b) => {
     return Math.sqrt(sum / (a.length / 4 * 6));
 };
 
+// the files of test 21
+const HASHES = {
+    'cutout none': '767b5f8e207158ba',
+    'card none': 'f66e21c245b7de34',
+    'cutout floyd-steinberg': '0f562d852b4b8b00',
+    'card floyd-steinberg': '7847ed9f3fce7f73',
+    'cutout atkinson': '722bb2974f021d6e',
+    'card atkinson': '9ff7d68f4c5eed65',
+    'cutout ordered': '1b1af9f36798b4c1',
+    'card ordered': '6d1e899e59d47b32',
+    'apng': '2f9bd59f66e4832d',
+};
+
 // a pseudo-random sequence
 const random = seed => () => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 2 ** 32;
 
@@ -57,7 +70,8 @@ const card = (width = 160, height = 120) => {
             const inside = x > 30 && x < width - 50 && y > 20 && y < height - 40;
             if (inside) image.bitmap.set([40 + x + next() * 6, 100 + y + next() * 6, 220 - x + next() * 6, 255], i);
             else {
-                const d = Math.hypot(Math.max(0, 30 - x, x - (width - 50)), Math.max(0, 20 - y, y - (height - 40)));
+                // (Math.sqrt, not Math.hypot: hypot isn't rounded the same by every engine, sqrt is)
+                const dx = Math.max(0, 30 - x, x - (width - 50)), dy = Math.max(0, 20 - y, y - (height - 40)), d = Math.sqrt(dx * dx + dy * dy);
                 image.bitmap.set([0, 0, 0, Math.max(0, Math.round(160 * (1 - d / 28)))], i);
             }
         }
@@ -69,7 +83,7 @@ const cutout = (width = 160, height = 120) => {
     const next = random(7), image = new Image(width, height);
     for (let y = 0; y < height; y++)
         for (let x = 0; x < width; x++) {
-            const d = Math.hypot((x - width / 2) / (width / 2), (y - height / 2) / (height / 2));
+            const dx = (x - width / 2) / (width / 2), dy = (y - height / 2) / (height / 2), d = Math.sqrt(dx * dx + dy * dy);
             const a = Math.max(0, Math.min(255, Math.round((1 - d) * 5 * 255)));
             const n = next() * 24;
             image.bitmap.set([x * 1.5 + n, y * 2 + n, 255 - x + n, a], (y * width + x) * 4);
@@ -298,6 +312,35 @@ const cutout = (width = 160, height = 120) => {
     {
         const photo = cutout(40, 30);
         if (!Buffer.from(await photo.encodePNG({colors: 16, dither: 'ordered', ditherStrength: 0})).equals(Buffer.from(await photo.encodePNG({colors: 16, dither: 'none'})))) panic('ordered with strength 0 differs from none');
+    }
+
+    // 21. the same pixels on every runtime (hashes made with Node; the compressed bytes may differ by the runtime's
+    // zlib): the quantizer, every dither method, APNG
+    {
+        const crypto = require('crypto');
+        const sha = data => crypto.createHash('sha256').update(data).digest('hex').slice(0, 16);
+        const photo = cutout(), shadow = card();
+        const files = {};
+        for (const dither of ['none', 'floyd-steinberg', 'atkinson', 'ordered']) {
+            files[`cutout ${dither}`] = await photo.encodePNG({colors: 64, dither});
+            files[`card ${dither}`] = await shadow.encodePNG({colors: 16, dither, ditherStrength: 0.6});
+        }
+        files.apng = await new Animation([new Frame(photo, {duration: 100}), new Frame(shadow, {duration: 100})]).encodeAPNG({colors: 32});
+        const pixels = async data => data === files.apng ? Buffer.concat((await Animation.decode(data)).__flattened__().map(f => Buffer.from(f.image.bitmap))) : Buffer.from((await Image.decode(data)).bitmap);
+        const got = {};
+        for (const [name, data] of Object.entries(files)) got[name] = sha(await pixels(data));
+        if (process.env.PRINT_HASHES) console.log(JSON.stringify(got, null, 4));
+        for (const [name, hash] of Object.entries(HASHES)) if (got[name] !== hash) panic(`${name}: hash ${got[name]}, not ${hash}`);
+    }
+
+    // 22. APNG files don't depend on threads either
+    {
+        const big = cutout(1100, 700), frames = [new Frame(big, {duration: 100}), new Frame(big.clone().invert(), {duration: 100})];
+        const reference = Buffer.from(await new Animation(frames).encodeAPNG({threads: 8}));
+        if (!Buffer.from(await new Animation(frames).encodeAPNG({threads: 1})).equals(reference)) panic('encodeAPNG: threads change the file');
+        const encoder = Animation.apngEncoder(1100, 700, {threads: 1});
+        for (const frame of frames) await encoder.add(frame);
+        if (!Buffer.from(await encoder.finish()).equals(reference)) panic('apngEncoder: threads change the file');
     }
 
 })();
