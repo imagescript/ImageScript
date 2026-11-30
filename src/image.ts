@@ -2792,6 +2792,18 @@ export class Image {
         if (opaque) return null;
         const width = this.width, bgR = background >>> 24, bgG = background >>> 16 & 255, bgB = background >>> 8 & 255;
         const scratch = new Uint8ClampedArray(width * 4);
+        // the translucent pixels' results by alpha and value, a channel each (filled for an alpha when it first shows
+        // up: the same arithmetic, worked out once per alpha instead of once per pixel)
+        const mixed = new Uint8ClampedArray(3 << 16), known = new Uint8Array(256);
+        const mix = (sa: number): void => {
+            known[sa] = 1;
+            const fa = sa / 255, ba = 1 - fa, a = fa + ba, r = bgR * ba, g = bgG * ba, b = bgB * ba;
+            for (let c = 0, o = sa << 8; c < 256; c++, o++) {
+                mixed[o] = (c * fa + r) / a;
+                mixed[o + 65536] = (c * fa + g) / a;
+                mixed[o + 131072] = (c * fa + b) / a;
+            }
+        };
         const row = (y: number): void => {
             // (source over an opaque background, the arithmetic of composite(): a clamped byte per channel)
             for (let x = 0, s = 4 * y * width, d = 0; x < width; x++, s += 4, d += 4) {
@@ -2808,10 +2820,11 @@ export class Image {
                     scratch[d + 2] = src[s + 2];
                     continue;
                 }
-                const fa = sa / 255, ba = 1 - fa, a = fa + ba;
-                scratch[d] = (src[s] * fa + bgR * ba) / a;
-                scratch[d + 1] = (src[s + 1] * fa + bgG * ba) / a;
-                scratch[d + 2] = (src[s + 2] * fa + bgB * ba) / a;
+                if (!known[sa]) mix(sa);
+                const o = sa << 8;
+                scratch[d] = mixed[o | src[s]];
+                scratch[d + 1] = mixed[o + 65536 | src[s + 1]];
+                scratch[d + 2] = mixed[o + 131072 | src[s + 2]];
             }
         };
         const gray = (): boolean => {
