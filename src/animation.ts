@@ -68,10 +68,26 @@ export interface AnimationEncodeOptions extends EncodeOptions {
 
 /**
  * Options of {@link Animation.encodeWebP} and {@link Animation.webpEncoder}: those of {@link WebPEncodeOptions} for every
- * frame (but `threads`: the frames are encoded one at a time), and the animation options. Without `quality` the frames
- * are lossless
+ * frame, and the animation options. Without `quality` the frames are lossless
  */
-export interface WebPAnimationEncodeOptions extends Omit<WebPEncodeOptions, 'threads'>, AnimationEncodeOptions {}
+export interface WebPAnimationEncodeOptions extends Omit<WebPEncodeOptions, 'threads'>, AnimationEncodeOptions {
+    // (`threads` is the same option, but means something else here)
+    /**
+     * Maximum threads: lossy and lossless frames are encoded several at a time, one on each thread, and the file is the
+     * same for any number. The calling thread is one of them, so `2` starts one worker. {@link Animation.encodeWebP}
+     * adds a worker per half megapixel of frames (none for animations of less than a megapixel in all, or of one frame);
+     * {@link Animation.webpEncoder}, which can't know how many frames are to come, starts 1 once its `add` calls have
+     * taken about 0.15 seconds and twice as many each time that has doubled, and stops them after a second without
+     * frames
+     * @remarks
+     * Unlike other formats' threads this needs no shared memory, so it also works on browser pages that aren't
+     * cross-origin isolated. Where workers can't start, the work runs on the calling thread with the same output. That
+     * includes pages that load the package from another origin (a CDN such as jsDelivr), which browsers don't allow to
+     * start workers
+     * @defaultValue The available processors, up to 8
+     */
+    threads?: number;
+}
 
 /**
  * Options of {@link Animation.encodeGIF} and {@link Animation.gifEncoder}: those of {@link GIFEncodeOptions} for every
@@ -611,15 +627,16 @@ export class Animation {
      */
     async encodeWebP(options: WebPAnimationEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'animation.encodeWebP({ quality: 80 })');
-        const { metadata = {}, optimize = true, quality, effort = 2, sharpYuv = false, alphaQuality = 100 } = options;
+        const { metadata = {}, optimize = true, quality, effort = 2, sharpYuv = false, alphaQuality = 100, threads = Math.max(1, Math.min(availableThreads(false), 8)) } = options;
         boolean(optimize, 'optimize');
+        checkThreads(threads);
         const loops = fitLoops(this.loopCount, 'WebP');
         this.__validate__('WebP');
         const lossy = webp.lossyOptions(quality, effort, sharpYuv, alphaQuality);
 
         const tolerance = lossy ? webp.lossyTolerance(lossy.quality) : undefined;
         const frames = optimize ? this.__optimized__({ replace: true, even: true, alpha: 'frame', tolerance, maxDuration: maxDuration('WebP') }) : this.__webpFrames__();
-        return webp.encodeAnimation(frames, this.width, this.height, toPlays(loops), exifData(resolveMetadata(metadata)), lossy, effort);
+        return webp.encodeAnimation(frames, this.width, this.height, toPlays(loops), exifData(resolveMetadata(metadata)), lossy, effort, threads);
     }
 
     /**

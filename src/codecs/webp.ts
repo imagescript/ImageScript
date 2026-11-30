@@ -11,7 +11,7 @@ import { rgbaToYUV } from './vp8-enc-dsp.ts';
 import { orientation as exifOrientation } from './exif.ts';
 import { MAX_PIXELS, checkPixels, checkFormatSize } from '../util/limits.ts';
 import { effort as checkEffort, quality as checkQuality, boolean as checkBoolean } from '../util/options.ts';
-import { startThreads } from '../util/threads.ts';
+import { startThreads, type Thread } from '../util/threads.ts';
 
 const fourCC = (s: string): number => s.charCodeAt(0) | s.charCodeAt(1) << 8 | s.charCodeAt(2) << 16 | s.charCodeAt(3) << 24;
 const RIFF = fourCC('RIFF'), WEBP = fourCC('WEBP');
@@ -460,16 +460,212 @@ export function lossyTolerance(quality: number): number {
  * @param lossy For lossy frames
  * @param effort For lossless frames: 0 fast, 1 in between, 2 (and above) the most compression
  */
-export async function encodeAnimation(frames: WebPEncodeFrame[], width: number, height: number, plays: number, exif?: Uint8Array, lossy?: LossyOptions, effort = 2): Promise<Uint8Array<ArrayBuffer>> {
+export async function encodeAnimation(frames: WebPEncodeFrame[], width: number, height: number, plays: number, exif?: Uint8Array, lossy?: LossyOptions, effort = 2, threads = 1): Promise<Uint8Array<ArrayBuffer>> {
     if (!frames.length) throw new RangeError('WebP: an animation needs at least one frame, not 0');
     checkFormatSize('WebP', width, height, 1 << 24);
 
     let alpha = false;
     for (const [i, f] of frames.entries()) alpha ||= needsAlpha(f, i === 0, width, height);
-    const chunks: Uint8Array[] = [];
-    for (const f of frames) chunks.push(await frameChunk(f, lossy, effort));
-    return animationFile(chunks, width, height, plays, alpha, exif);
+    let total = 0;
+    for (const f of frames) total += f.width * f.height;
+    const encoder = new FrameEncoder(lossy, effort, threads, { frames: frames.length, total });
+    for (const f of frames) await encoder.add(f);
+    return animationFile(await encoder.finish(), width, height, plays, alpha, exif);
 }
+
+// (every runtime has them; the library's types include no runtime's)
+const runtime = globalThis as unknown as {
+    setTimeout(callback: () => void, ms: number): unknown, clearTimeout(timer: unknown): void, performance?: { now(): number },
+    Deno?: { unrefTimer?(id: unknown): void }
+};
+const now = (): number => runtime.performance ? runtime.performance.now() : Date.now();
+const Channel = (globalThis as unknown as { MessageChannel?: new () => { port1: { onmessage: (() => void) | null, close(): void }, port2: { postMessage(m: unknown): void } } }).MessageChannel;
+
+/** Resolves in a later task of the event loop (by a message, which background tabs don't hold back like timers) */
+function nextTask(): Promise<void> {
+    return new Promise(resolve => {
+        if (!Channel) return void runtime.setTimeout(resolve, 0);
+        const { port1, port2 } = new Channel();
+        port1.onmessage = () => {
+            port1.close();
+            resolve();
+        };
+        port2.postMessage(null);
+    });
+}
+
+// (a worker takes 50 to 100 ms to start and to get fast at its first frames, so it pays off from about this many pixels
+// of frames: animations of fewer pixels in all encode faster without threads. Frames given one at a time move to 2
+// threads once encoding has taken this long, since how many are still to come is unknown, and to twice as many each
+// time it has taken twice as long)
+const PIXELS_PER_FRAME_THREAD = 512 << 10, MIN_THREADED_ANIMATION_PIXELS = 2 * PIXELS_PER_FRAME_THREAD, STREAMED_MS_BEFORE_THREADS = 150;
+// (workers without a frame for this long stop: an encoder that is never finished leaves none behind, and frames that
+// come in more slowly than they're encoded don't start new ones each time)
+const IDLE_MS = 1000;
+
+/**
+ * Encodes an animation's frames into ANMF chunks, given one at a time, on `threads` threads: this one and up to
+ * `threads - 1` workers, each a frame at a time (this thread encodes until the workers are up, and whenever they're
+ * all busy: more threads than processors make it slower, and this one is busy too). With the frames known (`frames` of
+ * `total` pixels), the workers start at the first one, one per PIXELS_PER_FRAME_THREAD; else once `add` has taken STREAMED_MS_BEFORE_THREADS in all, more and more (see wanted).
+ * The workers stop when none has had a frame for IDLE_MS (and start again for more). The chunks are the same as on
+ * one thread
+ */
+export class FrameEncoder {
+    private readonly chunks: Uint8Array[] = [];
+    // the time spent in add (encoding here, or waiting to give a frame away): how long the encoding has taken so far
+    private spent = 0;
+    // whether the workers last stopped before any had a frame (then they don't start again)
+    private wasted = false;
+    private given = false;
+    private pool: Thread[] | null = null;
+    private idle: Thread[] = [];
+    // whether a worker failed (then this thread does the rest)
+    private broken = false;
+    // (counts the pools: a worker of a stopped one isn't idle)
+    private generation = 0;
+    private readonly running = new Set<Promise<void>>();
+    private failure: Error | null = null;
+    private adding = false;
+    private timer: unknown = null;
+
+    constructor(private readonly lossy: LossyOptions | undefined, private readonly effort: number, private readonly threads: number, private readonly known?: { frames: number, total: number }) {}
+
+    async add(f: WebPEncodeFrame): Promise<void> {
+        if (f.x & 1 || f.y & 1) throw new RangeError('WebP: frame offsets have to be even');
+        this.check();
+        this.adding = true;
+        const begin = now();
+        try {
+            await this.encode(f);
+        } finally {
+            this.spent += now() - begin;
+            this.adding = false;
+            this.stopIdle();
+        }
+    }
+
+    private async encode(f: WebPEncodeFrame): Promise<void> {
+        const i = this.chunks.length;
+        this.chunks.push(new Uint8Array(0));
+        if (this.pool && !this.idle.length && !this.broken) {
+            // (the workers' replies come in as tasks of the event loop: let them in; if none is free then, this
+            // thread works on the frame, as one more)
+            await nextTask();
+            this.check();
+        }
+        if (!this.broken && !this.wasted && this.threads > 1) this.grow(this.wanted());
+        // (here without threads, while the workers start, and while they're all busy)
+        if (!this.idle.length || this.broken) {
+            this.chunks[i] = await frameChunk(f, this.lossy, this.effort);
+            return;
+        }
+        const thread = this.idle.pop() as Thread;
+        this.given = true;
+        // (the worker gets a copy of the pixels when the task is posted, which run does at once)
+        this.track(thread, thread.run({ task: 'webp-frame', frame: f, lossy: this.lossy, effort: this.effort } satisfies FrameTask)
+            .then(chunk => {
+                this.chunks[i] = chunk as Uint8Array;
+            }, async () => {
+                // (threads that fail: here, from the frame as it was given)
+                this.chunks[i] = await frameChunk(f, this.lossy, this.effort);
+                return false;
+            }));
+    }
+
+    /** How many workers to have: the calling thread is one of the `threads` (it encodes while the workers start, and when they're all busy) */
+    private wanted(): number {
+        // (a single frame has nothing to share)
+        if (this.known) return this.known.total < MIN_THREADED_ANIMATION_PIXELS || this.known.frames < 2 ? 0 : Math.min(this.threads - 1, this.known.frames, Math.floor(this.known.total / PIXELS_PER_FRAME_THREAD));
+        return this.spent < STREAMED_MS_BEFORE_THREADS ? 0 : Math.min(this.threads - 1, 2 ** (1 + Math.floor(Math.log2(this.spent / STREAMED_MS_BEFORE_THREADS))));
+    }
+
+    /** Starts workers up to n: each is idle once it has answered that it's up (copies go to them: no shared memory needed) */
+    private grow(n: number): void {
+        const have = this.pool?.length ?? 0;
+        if (n <= have) return;
+        const added = startThreads(n - have, false);
+        if (!added) {
+            this.broken = true;
+            return;
+        }
+        if (!this.pool) this.given = false;
+        this.pool = [...this.pool ?? [], ...added];
+        // (not among the running tasks: nothing waits for a worker to start, and one that never does is just not used)
+        const generation = this.generation;
+        for (const thread of added) void thread.run({ task: 'ready' }).then(() => {
+            if (generation === this.generation) this.idle.push(thread);
+        }, () => {
+            this.broken = true;
+        });
+    }
+
+    /**
+     * Keeps track of a worker's task: the worker is idle again when it's done, unless it failed (false: then no worker
+     * gets more frames, the ones they have are done here)
+     */
+    private track(thread: Thread, task: Promise<unknown>): void {
+        const generation = this.generation;
+        const done: Promise<void> = task.then(result => {
+            if (result === false) this.broken = true;
+            else if (generation === this.generation) this.idle.push(thread);
+        }, (e: unknown) => {
+            this.failure ??= e instanceof Error ? e : new Error(String(e));
+        }).finally(() => {
+            this.running.delete(done);
+            this.stopIdle();
+        });
+        this.running.add(done);
+    }
+
+    /** The chunks of all frames, in order; the workers are done afterwards */
+    async finish(): Promise<Uint8Array[]> {
+        await Promise.all(this.running);
+        this.close();
+        this.check();
+        return this.chunks;
+    }
+
+    /** Stops the workers once none has had a frame for IDLE_MS (the timer doesn't keep the process running) */
+    private stopIdle(): void {
+        if (this.timer !== null) runtime.clearTimeout(this.timer);
+        this.timer = null;
+        if (!this.pool || this.running.size || this.adding) return;
+        const timer = this.timer = runtime.setTimeout(() => {
+            if (this.timer !== timer) return;
+            this.timer = null;
+            if (!this.running.size && !this.adding) this.close();
+        }, IDLE_MS);
+        if (typeof (timer as { unref?: unknown }).unref === 'function') (timer as { unref(): void }).unref();
+        else runtime.Deno?.unrefTimer?.(timer);
+    }
+
+    /** Stops the workers (none may have a frame) */
+    private close(): void {
+        if (this.timer !== null) runtime.clearTimeout(this.timer);
+        this.timer = null;
+        if (this.pool && !this.given) this.wasted = true;
+        if (this.pool) for (const t of this.pool) t.terminate();
+        this.generation++;
+        this.pool = null;
+        this.idle = [];
+    }
+
+    private check(): void {
+        if (this.failure) throw this.failure;
+    }
+}
+
+/** A frame for a worker to encode (see worker.ts) */
+export interface FrameTask {
+    task: 'webp-frame';
+    frame: WebPEncodeFrame;
+    lossy: LossyOptions | undefined;
+    effort: number;
+}
+
+/** A worker's frame task: the frame's ANMF chunk */
+export const frameTask = ({ frame, lossy, effort }: FrameTask): Promise<Uint8Array> => frameChunk(frame, lossy, effort);
 
 /**
  * Whether a frame makes the animation need the alpha flag: transparency also comes from the canvas, where the first

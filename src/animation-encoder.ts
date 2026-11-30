@@ -127,21 +127,23 @@ export class AnimationEncoder {
     }
 
     /** @internal */
-    static __webp__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, quality, effort = 2, sharpYuv = false, alphaQuality = 100 }: WebPAnimationEncodeOptions & AnimationOptions): AnimationEncoder {
+    static __webp__(width: number, height: number, { loopCount: count = Infinity, metadata = {}, optimize = true, quality, effort = 2, sharpYuv = false, alphaQuality = 100, threads = Math.max(1, Math.min(availableThreads(false), 8)) }: WebPAnimationEncodeOptions & AnimationOptions): AnimationEncoder {
         boolean(optimize, 'optimize');
+        checkThreads(threads);
         const loops = fitLoops(loopCount(count), 'WebP');
         [width, height] = canvas(width, height, 'WebP');
         checkFormatSize('WebP', width, height, 1 << 24);
         const lossy = webp.lossyOptions(quality, effort, sharpYuv, alphaQuality);
-        const resolved = resolveMetadata(metadata), chunks: Uint8Array[] = [];
-        let alpha = false;
+        const resolved = resolveMetadata(metadata), encoder = new webp.FrameEncoder(lossy, effort, threads);
+        let alpha = false, first = true;
         // without optimizing: frames WebP can't store (disposed to the previous frame, or disposed with odd offsets) are
         // stored as the canvas they show, replacing it, and so are all after them
         const compositor = optimize ? null : new Compositor(width, height);
         let full = false;
         const add = async (f: webp.WebPEncodeFrame): Promise<void> => {
-            alpha ||= webp.needsAlpha(f, !chunks.length, width, height);
-            chunks.push(await webp.frameChunk(f, lossy, effort));
+            alpha ||= webp.needsAlpha(f, first, width, height);
+            first = false;
+            await encoder.add(f);
         };
         return new AnimationEncoder(width, height, {
             name: 'WebP',
@@ -154,7 +156,7 @@ export class AnimationEncoder {
                 if (full) return add({ x: 0, y: 0, width, height, duration: input.duration, dispose: true, blend: false, pixels: shown });
                 await add(webpFrame(input));
             },
-            file: () => webp.animationFile(chunks, width, height, toPlays(loops), alpha, exifData(resolved))
+            file: async () => webp.animationFile(await encoder.finish(), width, height, toPlays(loops), alpha, exifData(resolved))
         }, optimize);
     }
 

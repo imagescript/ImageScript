@@ -1,6 +1,6 @@
 // runs tests/browser/page.mjs in Chromium (Playwright), bundled by Vite (which has to find the worker's module), on a
 // page with cross-origin isolation (threads: workers must start and write the same file) and one without (no
-// SharedArrayBuffer: the same file without threads). Needs the build and
+// SharedArrayBuffer: the same file without threads, but for animated WebP, which needs no shared memory). Needs the build and
 //   npm install --no-save vite playwright && npx playwright install chromium
 // (CHROMIUM: a Chromium to use instead of Playwright's)
 import http from 'node:http';
@@ -70,7 +70,9 @@ try {
         if (r.jxlSingle !== r.jxlThreaded) problems.push('threads wrote a different JPEG XL');
         if (r.losslessSingle !== r.losslessThreaded) problems.push('threads wrote a different lossless JPEG XL');
         if (r.decodeSingle !== r.decodeThreaded) problems.push('threads decoded a JPEG XL differently');
-        if (isolated ? workers < 2 : workers) problems.push(`${workers} workers started`);
+        if (r.webpSingle !== r.webpThreaded) problems.push('threads wrote a different animated WebP');
+        // (without isolation only the animated WebP has threads, which need no shared memory: 2 for its 1.08 megapixels)
+        if (isolated ? workers < 2 : workers !== 2) problems.push(`${workers} workers started`);
         for (const [step, result] of Object.entries(r.smoke ?? {})) if (String(result).startsWith('FAIL')) problems.push(`${step}: ${result}`);
         console.log(`${isolated ? 'cross-origin isolated' : 'not isolated'}: ${workers} workers, ${problems.length ? problems.join('\n  ') : 'ok'}`);
         if (problems.length) failed = true;

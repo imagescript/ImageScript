@@ -88,7 +88,7 @@ const rejects = async (name, fn, Type) => {
         const map = await new Image(8, 8).fill(0x808080ff).encodeJPEG();
         for (const bad of [0, -1, NaN]) await rejects(`GainMap.decode maxPixels ${bad}`, () => require('..').GainMap.decode(map, {maxPixels: bad}), RangeError);
         for (const threads of [0, -1, 1.5, NaN])
-            for (const [name, call] of Object.entries({'Image.decode': () => Image.decode(png, {threads}), 'encodeWebP': () => image.encodeWebP({threads}), 'encodeAVIF': () => image.encodeAVIF({threads}), 'encodeJXL': () => image.encodeJXL({threads}), 'encodePNG': () => image.encodePNG({threads}), 'encodeAPNG': () => animation().encodeAPNG({threads}), 'apngEncoder': () => Animation.apngEncoder(8, 8, {threads}).finish()}))
+            for (const [name, call] of Object.entries({'Image.decode': () => Image.decode(png, {threads}), 'encodeWebP': () => image.encodeWebP({threads}), 'encodeAVIF': () => image.encodeAVIF({threads}), 'encodeJXL': () => image.encodeJXL({threads}), 'encodePNG': () => image.encodePNG({threads}), 'encodeAPNG': () => animation().encodeAPNG({threads}), 'apngEncoder': () => Animation.apngEncoder(8, 8, {threads}).finish(), 'Animation.encodeWebP': () => animation().encodeWebP({threads}), 'webpEncoder': () => Animation.webpEncoder(8, 8, {threads}).finish()}))
                 await rejects(`${name} threads ${threads}`, call, RangeError);
     }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.2.0
+
+### New
+
+- `Animation.encodeWebP({ threads })` and `webpEncoder` encode lossy and lossless frames several at a time: the calling thread and up to `threads - 1` workers (by default the available processors, up to 8), also on browser pages that aren't cross-origin isolated. The file is the same for any number of threads. The 101 frames of the benchmark's 300x300 animation encode in 397 instead of 616 ms lossy on 12 processors and 511 instead of 615 ms on 4, and as fast as before on 2; lossless 597 instead of 1155 ms (a single run, workers starting cold). `encodeWebP` adds a worker per half megapixel of frames; `webpEncoder` starts its first once encoding has taken about 0.15 seconds
+
 ## 4.1.0
 
 ### New

@@ -82,9 +82,13 @@ function thread(post: (m: unknown) => void, listen: (message: (m: Reply) => void
     };
 }
 
-/** The number of threads the runtime can run in parallel (0 if it can't start workers sharing memory) */
-export function availableThreads(): number {
-    if (typeof SharedArrayBuffer === 'undefined' || typeof Atomics === 'undefined' || globals.crossOriginIsolated === false) return 0;
+/**
+ * The number of threads the runtime can run in parallel (0 if it can't start workers sharing memory, or without
+ * `shared` workers at all: tasks that only pass copies need no shared memory, which pages that aren't cross-origin
+ * isolated lack)
+ */
+export function availableThreads(shared = true): number {
+    if (shared && (typeof SharedArrayBuffer === 'undefined' || typeof Atomics === 'undefined' || globals.crossOriginIsolated === false)) return 0;
     if (!globals.Worker && !builtin('node:worker_threads')) return 0;
     const os = builtin<{ availableParallelism?(): number, cpus(): unknown[] }>('node:os');
     const n = os ? os.availableParallelism ? os.availableParallelism() : os.cpus().length : globals.navigator?.hardwareConcurrency ?? 1;
@@ -92,9 +96,9 @@ export function availableThreads(): number {
 }
 
 
-/** Starts n workers, null if the runtime can't */
-export function startThreads(n: number): Thread[] | null {
-    if (n < 1 || !availableThreads()) return null;
+/** Starts n workers, null if the runtime can't (see availableThreads for `shared`) */
+export function startThreads(n: number, shared = true): Thread[] | null {
+    if (n < 1 || !availableThreads(shared)) return null;
     const threads: Thread[] = [];
     try {
         for (let i = 0; i < n; i++) {

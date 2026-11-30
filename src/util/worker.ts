@@ -7,6 +7,7 @@ import { maskBlurChunks, maskingChunks } from '../codecs/jxl/aq-enc.ts';
 import { coefficientChunks, hfTokenChunks, xybChunks } from '../codecs/jxl/vardct-enc.ts';
 import { groupChunks, postChunks } from '../codecs/jxl/frame.ts';
 import { modularGroupChunks, modularWriteChunks } from '../codecs/jxl/modular-lossless.ts';
+import { frameTask, type FrameTask } from '../codecs/webp.ts';
 import type { ChunkTask } from './threads.ts';
 
 // the chunk tasks (see runChunks): a task's function of its chunks
@@ -39,12 +40,15 @@ interface Globals {
 
 const globals = globalThis as unknown as Globals;
 
-function handle(port: Port, task: { task: string }): void {
+async function handle(port: Port, task: { task: string }): Promise<void> {
     try {
         const message = (m: unknown): void => port.post({ message: m });
         let result: unknown;
         if (task.task === 'av1-search') result = searchRows(task as SearchTask, message);
         else if (task.task === 'av1-filter') result = filterTrials(task as FilterTask);
+        else if (task.task === 'webp-frame') result = await frameTask(task as FrameTask);
+        // (answered once the worker is up)
+        else if (task.task === 'ready') result = null;
         else if (task.task in chunkTasks) {
             const { counter, chunks } = task as ChunkTask, run = chunkTasks[task.task](task as never);
             for (let chunk; (chunk = Atomics.add(counter as Int32Array, 0, 1)) < (chunks as number);) message({ chunk, result: run(chunk) });
@@ -58,9 +62,9 @@ function handle(port: Port, task: { task: string }): void {
 
 if (typeof globals.postMessage === 'function' && 'onmessage' in globals) {
     const port = { post: (m: unknown) => (globals.postMessage as (m: unknown) => void)(m) };
-    globals.onmessage = e => handle(port, e.data as { task: string });
+    globals.onmessage = e => void handle(port, e.data as { task: string });
 } else {
     const { parentPort } = globals.process?.getBuiltinModule?.('node:worker_threads') as { parentPort: { on(e: 'message', l: (m: unknown) => void): void, postMessage(m: unknown): void } };
     const port = { post: (m: unknown) => parentPort.postMessage(m) };
-    parentPort.on('message', m => handle(port, m as { task: string }));
+    parentPort.on('message', m => void handle(port, m as { task: string }));
 }

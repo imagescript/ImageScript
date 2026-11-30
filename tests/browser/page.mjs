@@ -1,6 +1,6 @@
-// the browser test's page script: AVIF and JXL with and without threads (the same files and pixels), the codecs' smoke
+// the browser test's page script: AVIF, JXL and animated WebP with and without threads (the same files and pixels), the codecs' smoke
 // test
-import { Image, Colors } from 'imagescript';
+import { Image, Colors, Frame, Animation } from 'imagescript';
 import { smoke } from '../edge/smoke.mjs';
 
 const digest = async data => [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -20,6 +20,11 @@ const digest = async data => [...new Uint8Array(await crypto.subtle.digest('SHA-
         results.losslessThreaded = await digest(await lossless.encodeJXL({ threads: 4, metadata: { creationTime: 0 } }));
         results.decodeSingle = await digest((await Image.decode(jxl, { threads: 1 })).bitmap);
         results.decodeThreaded = await digest((await Image.decode(jxl, { threads: 4 })).bitmap);
+        // (animated WebP: 12 whole frames of 300x300, encoded a few at a time)
+        const frames = Array.from({ length: 12 }, (_, i) => new Frame(image.clone().crop(i * 20, 0, 300, 300), { duration: 50 }));
+        const animation = new Animation(frames);
+        results.webpSingle = await digest(await animation.encodeWebP({ optimize: false, threads: 1 }));
+        results.webpThreaded = await digest(await animation.encodeWebP({ optimize: false, threads: 4 }));
         results.smoke = await smoke();
     } catch (e) {
         results.error = String(e && e.stack || e);
