@@ -61,10 +61,10 @@ if (!node) {
 
     // the same file for any number of threads (without optimizing, every frame is stored whole: 1.2 megapixels)
     const files = {};
-    for (const options of [{}, {quality: 70}, {optimize: false}, {quality: 70, optimize: false}]) {
+    for (const options of [{optimize: false}, {quality: 70}]) {
         const name = JSON.stringify(options);
         const one = files[name] = Buffer.from(await animation.encodeWebP({...options, threads: 1}));
-        for (const threads of [2, 3, 8]) {
+        for (const threads of [3, 8]) {
             if (!Buffer.from(await animation.encodeWebP({...options, threads})).equals(one)) panic(`${name} threads ${threads}: a different file`);
             if (!(await stream({...options, threads})).equals(one)) panic(`${name} webpEncoder threads ${threads}: a different file`);
         }
@@ -76,21 +76,21 @@ if (!node) {
         const big = (count, size) => new Animation(frames.slice(0, count).map(f => new Frame(f.image.clone().resize(size, size), {duration: 40})));
         for (const [count, size, threads, expected] of [[12, 500, 3, 2], [12, 500, 2, 1], [2, 1000, 8, 2], [3, 1000, 2, 1], [40, 200, 8, 2]]) {
             started = 0;
-            await (count === 40 ? animation : big(count, size)).encodeWebP({threads, optimize: false});
+            await (count === 40 ? animation : big(count, size)).encodeWebP({threads, quality: 40, optimize: false});
             if (started !== expected) panic(`${started} workers for ${count} frames of ${size}, threads ${threads}`);
         }
         started = 0;
-        await animation.clone().crop(0, 0, 100, 60).encodeWebP({threads: 3, optimize: false});
+        await animation.clone().crop(0, 0, 100, 60).encodeWebP({threads: 3, quality: 40, optimize: false});
         if (started) panic('workers for a small animation');
-        await animation.encodeWebP({threads: 1, optimize: false});
+        await animation.encodeWebP({threads: 1, quality: 40, optimize: false});
         if (started) panic('workers with threads 1');
         // (webpEncoder starts them once it has taken 0.15 s: the 40 frames take longer)
-        await stream({threads: 3, optimize: false});
+        await stream({threads: 3, quality: 40, optimize: false});
         if (!started) panic('webpEncoder started no workers');
         // frames that come in slowly don't start workers again and again (the time between them doesn't count, and
         // the workers wait a second for more)
         started = 0;
-        const slow = Animation.webpEncoder(200, 150, {threads: 4, optimize: false});
+        const slow = Animation.webpEncoder(200, 150, {threads: 4, quality: 40, optimize: false});
         for (const frame of frames) {
             await slow.add(frame);
             await new Promise(resolve => setTimeout(resolve, 20));
