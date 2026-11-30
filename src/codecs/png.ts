@@ -106,10 +106,8 @@ function textChunks(text: EncodeOptions['text']): Uint8Array[] {
     return chunks;
 }
 
-/** Filters rows y0 to y1 with the paeth filter */
-function filter(data: Uint8Array, rowBytes: number, y0: number, y1: number, bpp: number): Uint8Array {
-    const out = new Uint8Array((y1 - y0) * (rowBytes + 1));
-
+/** Filters rows y0 to y1 with the paeth filter (into `out`, if given: the rows' bytes there) */
+function filter(data: Uint8Array, rowBytes: number, y0: number, y1: number, bpp: number, out = new Uint8Array((y1 - y0) * (rowBytes + 1))): Uint8Array {
     for (let y = y0; y < y1; y++) {
         const row = y * rowBytes, o = (y - y0) * (rowBytes + 1) + 1;
         out[o - 1] = 4;
@@ -121,6 +119,10 @@ function filter(data: Uint8Array, rowBytes: number, y0: number, y1: number, bpp:
         }
 
         for (let i = 0; i < bpp; i++) out[o + i] = data[row + i] - data[row + i - rowBytes];
+        if (bpp === 3 || bpp === 4) {
+            paethRowFilter(data, row, rowBytes, out, o, bpp);
+            continue;
+        }
         for (let i = bpp; i < rowBytes; i++) {
             const a = data[row + i - bpp], b = data[row + i - rowBytes], c = data[row + i - rowBytes - bpp];
             const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
@@ -131,6 +133,56 @@ function filter(data: Uint8Array, rowBytes: number, y0: number, y1: number, bpp:
     }
 
     return out;
+}
+
+// the paeth filter of one row of 3 or 4 byte pixels, the left and upper left neighbors in variables (every byte is read
+// once instead of three times), the channels' predictors not waiting for each other
+function paethRowFilter(data: Uint8Array, row: number, rowBytes: number, out: Uint8Array, o: number, bpp: number): void {
+    const up = row - rowBytes;
+    let a0 = data[row], a1 = data[row + 1], a2 = data[row + 2], a3 = bpp === 4 ? data[row + 3] : 0;
+    let c0 = data[up], c1 = data[up + 1], c2 = data[up + 2], c3 = bpp === 4 ? data[up + 3] : 0;
+    for (let i = bpp; i < rowBytes; i += bpp) {
+        let x = data[row + i], b = data[up + i], pa = Math.abs(b - c0), pb = Math.abs(a0 - c0), pc = Math.abs(a0 + b - 2 * c0);
+        let notA = (pb - pa | pc - pa) >> 31, takeC = (pc - pb) >> 31;
+        out[o + i] = x - (a0 ^ (a0 ^ b ^ (b ^ c0) & takeC) & notA);
+        a0 = x;
+        c0 = b;
+
+        x = data[row + i + 1];
+        b = data[up + i + 1];
+        pa = Math.abs(b - c1);
+        pb = Math.abs(a1 - c1);
+        pc = Math.abs(a1 + b - 2 * c1);
+        notA = (pb - pa | pc - pa) >> 31;
+        takeC = (pc - pb) >> 31;
+        out[o + i + 1] = x - (a1 ^ (a1 ^ b ^ (b ^ c1) & takeC) & notA);
+        a1 = x;
+        c1 = b;
+
+        x = data[row + i + 2];
+        b = data[up + i + 2];
+        pa = Math.abs(b - c2);
+        pb = Math.abs(a2 - c2);
+        pc = Math.abs(a2 + b - 2 * c2);
+        notA = (pb - pa | pc - pa) >> 31;
+        takeC = (pc - pb) >> 31;
+        out[o + i + 2] = x - (a2 ^ (a2 ^ b ^ (b ^ c2) & takeC) & notA);
+        a2 = x;
+        c2 = b;
+
+        if (bpp === 4) {
+            x = data[row + i + 3];
+            b = data[up + i + 3];
+            pa = Math.abs(b - c3);
+            pb = Math.abs(a3 - c3);
+            pc = Math.abs(a3 + b - 2 * c3);
+            notA = (pb - pa | pc - pa) >> 31;
+            takeC = (pc - pb) >> 31;
+            out[o + i + 3] = x - (a3 ^ (a3 ^ b ^ (b ^ c3) & takeC) & notA);
+            a3 = x;
+            c3 = b;
+        }
+    }
 }
 
 /** Prefixes rows y0 to y1 with filter type 0 (none) */
@@ -163,7 +215,15 @@ async function compressRows(data: Uint8Array, width: number, height: number, cha
         filteredSamples.push(filter(data, rowBytes, y, end, bpp));
     }
     const [unfiltered, filtered] = await limited(2, threads, i => compressParallel(concat(i ? filteredSamples : unfilteredSamples), level, Math.max(1, Math.floor(threads / 2))));
-    return compressParallel(unfiltered.length < filtered.length ? prefix(data, rowBytes, 0, height) : filter(data, rowBytes, 0, height, bpp), level, threads);
+    if (unfiltered.length < filtered.length) return compressParallel(prefix(data, rowBytes, 0, height), level, threads);
+    // the rows are filtered as the pieces are needed, while the pieces before are compressed
+    const stride = rowBytes + 1, all = new Uint8Array(height * stride);
+    let rows = 0;
+    return compressParallel(all, level, threads, (_from, to) => {
+        const end = Math.min(height, Math.ceil(to / stride));
+        if (end > rows) filter(data, rowBytes, rows, end, bpp, all.subarray(rows * stride, end * stride));
+        rows = Math.max(rows, end);
+    });
 }
 
 function chunk(type: number, body: Uint8Array): Uint8Array {

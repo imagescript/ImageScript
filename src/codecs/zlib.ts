@@ -580,8 +580,9 @@ function deflate(dat: Uint8Array, lvl: number, plvl: number, pre: number, post: 
     return o.subarray(0, pre + shft(pos) + post);
 }
 
-function adler32(data: Uint8Array): number {
-    let a = 1, b = 0;
+/** the Adler-32 of data, continuing the one of the data before it (`previous`) */
+function adler32(data: Uint8Array, previous = 1): number {
+    let a = previous & 65535, b = previous >>> 16;
     for (let i = 0; i < data.length;) {
         // the sums can't overflow for 2655 bytes, then reduce them
         const e = Math.min(i + 2655, data.length);
@@ -734,18 +735,35 @@ const PIECE = 1 << 20, WINDOW = 1 << 15;
  * is a valid zlib stream of the same data; its bytes differ from a single stream's
  * @param level compression level 0-9
  * @param threads the most pieces compressed at the same time
+ * @param fill makes `data` as it goes: data is an empty buffer, and `fill(from, to)` writes the bytes from `from` to
+ * `to`, in order, just before they're needed, so a piece is being compressed while the next one is made
  */
-export async function compressParallel(data: Uint8Array, level: number, threads = Infinity): Promise<Uint8Array> {
+export async function compressParallel(data: Uint8Array, level: number, threads = Infinity, fill?: (from: number, to: number) => void): Promise<Uint8Array> {
     level = Math.min(9, Math.max(0, level | 0));
     const zlib = nodeZlib;
-    if (!zlib || !zlib.deflate || !zlib.deflateRaw) return compressAsync(data, level);
+    if (!zlib || !zlib.deflate || !zlib.deflateRaw) {
+        fill?.(0, data.length);
+        return compressAsync(data, level);
+    }
     const done = (resolve: (data: Uint8Array) => void, reject: (error: Error) => void): NodeCallback => (error, result) => error ? reject(error) : resolve(plain(result));
 
-    if (data.length < 2 * PIECE) return new Promise((resolve, reject) => zlib.deflate?.(data, { level }, done(resolve, reject)));
+    if (data.length < 2 * PIECE) {
+        fill?.(0, data.length);
+        return new Promise((resolve, reject) => zlib.deflate?.(data, { level }, done(resolve, reject)));
+    }
 
     const count = Math.ceil(data.length / PIECE);
+    // the data made and checksummed so far (the checksum runs while earlier pieces are compressing)
+    let made = 0, checksum = 1;
+    const make = (end: number): void => {
+        if (end <= made) return;
+        fill?.(made, end);
+        checksum = adler32(data.subarray(made, end), checksum);
+        made = end;
+    };
     const pieces = await limited(count, threads, i => {
         const start = i * PIECE;
+        make(Math.min(data.length, start + PIECE));
         const options: { level: number, dictionary?: Uint8Array, finishFlush: number } = { level, finishFlush: i === count - 1 ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH };
         if (i) options.dictionary = data.subarray(start - WINDOW, start);
         return new Promise<Uint8Array>((resolve, reject) => zlib.deflateRaw?.(data.subarray(start, start + PIECE), options, done(resolve, reject)));
@@ -763,7 +781,6 @@ export async function compressParallel(data: Uint8Array, level: number, threads 
         out.set(piece, offset);
         offset += piece.length;
     }
-    const checksum = adler32(data);
     out[offset] = checksum >>> 24;
     out[offset + 1] = checksum >> 16 & 255;
     out[offset + 2] = checksum >> 8 & 255;
