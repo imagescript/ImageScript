@@ -8,6 +8,7 @@
 - 8-bit RGBA PNGs decode about 9% faster and with a copy of the pixels less at the peak: the rows unfiltered in place are kept as the pixels instead of being copied (a 4000x3000 image: 228 to 207 ms, 48 MB less)
 - PNG and APNG encoding is 8 to 9% faster for images of 2 MiB of data and more under Node.js, Bun and Deno: their rows are filtered while the piece before is compressed, and the paeth filter keeps its neighbors in variables (a 2400x2400 photo: 170 to 156 ms)
 - `encodeJPEG` of images with translucent pixels is about 5% faster: the blend onto the background is worked out once per alpha value instead of once per pixel (a 1200x480 logo: 12.1 to 11.5 ms)
+- GIF encoding is up to 20% faster, and frames of a few thousand pixels several times faster: the LZW dictionary (2 MB) is made once and only the entries a frame set are cleared again, instead of zeroing all of it for every frame (the 101 frames of 300x300 of the benchmark animation: 140 to 114 ms; 80 frames of 64x48: 26 to 5 ms)
 
 ## 4.2.0
 

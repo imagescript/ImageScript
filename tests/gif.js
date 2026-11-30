@@ -117,4 +117,31 @@ const panic = message => {
             }
         }
     }
+
+    // the encoder's dictionary is kept between frames and cleaned again by the keys set in it: a frame that fills it up
+    // (noise, with clear codes in the middle) must not leave anything for the ones after it
+    {
+        const make = (width, height, color) => {
+            const image = new Image(width, height);
+            image.fill((x, y) => color(x, y));
+            return image;
+        };
+        let seed = 12345;
+        const random = () => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 2 ** 32;
+        const noise = make(120, 100, () => Colors.fromHSL(random() * 360, 1, 0.3 + random() * 0.4));
+        const flat = make(37, 29, x => x < 18 ? 0xff0000ff : 0x0000ffff);
+        const small = make(5, 3, x => x % 2 ? 0x00ff00ff : 0x000000ff);
+        const encode = image => new Animation([new Frame(image)]).encodeGIF({colors: 64, dither: 'none'}).then(bytes => crypto.createHash('sha256').update(bytes).digest('hex'));
+        const first = [await encode(noise), await encode(flat), await encode(small)];
+        const again = [await encode(small), await encode(noise), await encode(flat), await encode(noise), await encode(small)];
+        for (const [name, a, b] of [['noise', first[0], again[1]], ['flat', first[1], again[2]], ['noise again', first[0], again[3]], ['small', first[2], again[0]], ['small after noise', first[2], again[4]]]) {
+            if (a !== b) panic(`GIF of ${name} depends on the frames encoded before it`);
+        }
+
+        // and a frame of two colors reads back as it was written after the dictionary was full
+        const back = await Image.decode(await flat.encodeGIF());
+        for (const [x, y] of [[0, 0], [17, 5], [18, 5], [36, 28]]) {
+            if (back.getPixelAt(x, y) !== flat.getPixelAt(x, y)) panic(`GIF pixel ${x},${y} changed after a full dictionary`);
+        }
+    }
 })();

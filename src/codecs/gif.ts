@@ -146,13 +146,17 @@ export function encodeFrame(frame: GIFFrame, colors: GIFPalette, transparent: bo
     return out.finish();
 }
 
+// the dictionary of the encoder, keyed by (prefix code << 8 | next index), made on first use and kept between frames
+// (it's 2 MB): only the keys set since the last clear are zeroed again, `keys` lists the `used` of them
+let dictionary: Int16Array | undefined;
+const keys = new Int32Array(4096);
+let used = 0;
+
 function lzwEncode(indices: Uint8Array, minCodeSize: number): Uint8Array {
     const out = new GIFWriter(indices.length);
     const clear = 1 << minCodeSize;
     const eoi = clear + 1;
-
-    // dictionary keyed by (prefix code << 8 | next index)
-    const dictionary = new Int16Array(4096 * 256);
+    const table = dictionary ??= new Int16Array(4096 * 256);
 
     let codeSize = 0, next = 0, buffer = 0, bufferBits = 0;
     const emit = (code: number): void => {
@@ -166,7 +170,8 @@ function lzwEncode(indices: Uint8Array, minCodeSize: number): Uint8Array {
     };
 
     const reset = () => {
-        dictionary.fill(0);
+        for (let i = 0; i < used; i++) table[keys[i]] = 0;
+        used = 0;
         codeSize = minCodeSize + 1;
         next = eoi + 1;
     };
@@ -183,7 +188,7 @@ function lzwEncode(indices: Uint8Array, minCodeSize: number): Uint8Array {
     for (let i = 1; i < indices.length; i++) {
         const index = indices[i];
         const key = prefix << 8 | index;
-        const code = dictionary[key];
+        const code = table[key];
 
         if (code) {
             prefix = code;
@@ -193,7 +198,8 @@ function lzwEncode(indices: Uint8Array, minCodeSize: number): Uint8Array {
         emit(prefix);
 
         if (next <= MAX_CODE) {
-            dictionary[key] = next;
+            table[key] = next;
+            keys[used++] = key;
             if (next === 1 << codeSize && codeSize < 12) codeSize++;
             next++;
         } else {
