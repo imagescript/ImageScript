@@ -706,6 +706,8 @@ function imagePixels(p: Parsed, data: Uint8Array, width: number, height: number)
     const bpp = Math.max(1, bitsPerPixel >> 3);
     const { passes, expected } = passesOf(p, width, height);
     if (data.length < expected) throw new Error('PNG: image data is truncated');
+    // 8-bit RGBA rows unfiltered in place are the pixels already (no copy of them)
+    if (!interlace && colorType === 6 && depth === 8) return unfilter(data, 0, height, width * 4, 4, true);
 
     const rgba = new Uint8Array(width * height * 4);
     const toRGBA = createConverter(colorType, depth, p.palette, p.transparency);

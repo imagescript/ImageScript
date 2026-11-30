@@ -5,6 +5,7 @@
 ### Performance
 
 - 8- and 16-bit gray and RGB TIFFs in strips decode up to twice as fast: each strip is converted to RGBA straight from its data instead of being copied into one buffer first, and uncompressed strips aren't copied at all (a 4000x3000 uncompressed RGB image: 70 to 37 ms)
+- 8-bit RGBA PNGs decode about 9% faster and with a copy of the pixels less at the peak: the rows unfiltered in place are kept as the pixels instead of being copied (a 4000x3000 image: 228 to 207 ms, 48 MB less)
 
 ## 4.2.0
 
