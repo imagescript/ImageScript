@@ -5,8 +5,8 @@
     "packages": 1
   },
   "Jimp": {
-    "package": "jimp@2.2.0",
-    "bytes": 35801276,
+    "package": "jimp@2.2.2",
+    "bytes": 35824234,
     "packages": 72
   },
   "image-js": {
@@ -15,8 +15,8 @@
     "packages": 55
   },
   "PureJsImage": {
-    "package": "purejsimage@0.18.0",
-    "bytes": 8983137,
+    "package": "purejsimage@0.19.0",
+    "bytes": 9559364,
     "packages": 1
   },
   "Photon": {
@@ -25,8 +25,8 @@
     "packages": 1
   },
   "sharp": {
-    "package": "sharp@0.35.5",
-    "bytes": 20323080,
+    "package": "sharp@0.35.6",
+    "bytes": 20527050,
     "packages": 6
   },
   "jsquash": {
