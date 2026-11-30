@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.2.1
+
+### Performance
+
+- 8- and 16-bit gray and RGB TIFFs in strips decode up to twice as fast: each strip is converted to RGBA straight from its data instead of being copied into one buffer first, and uncompressed strips aren't copied at all (a 4000x3000 uncompressed RGB image: 70 to 37 ms)
+
 ## 4.2.0
 
 ### New

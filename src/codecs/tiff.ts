@@ -246,8 +246,30 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
 
     const rowBytes = Math.ceil(width * samplesPerRow * bps / 8);
     const planeBytes = rowBytes * height;
-    const raw = new Uint8Array(planeBytes * planes);
     const segmentRowBytes = Math.ceil(segmentWidth * samplesPerRow * bps / 8);
+    // the floating point predictor reassembles samples as little endian
+    const sampleLittle = predictor === 3 ? true : little;
+    // gray and RGB with 8 or 16 unsigned bits per sample, interleaved: the common layouts, converted a row at a time
+    const common = !planar && (bps === 8 || bps === 16) && sampleFormat !== 2 && sampleFormat !== 3 && photometric <= 2;
+    const high = bps === 16 ? (sampleLittle ? 1 : 0) : -1;
+
+    // strips of those convert straight from each strip's bytes (uncompressed ones without copying them)
+    if (common && !tiled) {
+        for (let s = 0; s < segmentsPerPlane; s++) {
+            const sy = s * segmentHeight, rows = Math.min(segmentHeight, height - sy);
+            if (rows <= 0) break;
+            const expected = rows * rowBytes, stored = segment(s);
+            const inPlace = fillOrder === 2 || predictor === 2 || predictor === 3;
+            const bytes = compression === 1 && !inPlace && stored.length >= expected ? stored : await decompressSegment(stored, compression, expected);
+            if (fillOrder === 2) reverseBits(bytes);
+            if (predictor === 2) undoHorizontalPredictor(bytes, rowBytes, rows, samplesPerRow, bps, little);
+            else if (predictor === 3) undoFloatingPointPredictor(bytes, rowBytes, rows, samplesPerRow, bps);
+            rowsToRGBA(bytes, width, rows, rowBytes, samplesPerPixel, high, photometric, alphaChannel, alphaType === 1, pixels.subarray(sy * width * 4));
+        }
+        return { width, height, pixels, orientation, icc };
+    }
+
+    const raw = new Uint8Array(planeBytes * planes);
 
     for (let plane = 0; plane < planes; plane++) {
         for (let s = 0; s < segmentsPerPlane; s++) {
@@ -277,12 +299,8 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     }
 
     // read samples into RGBA
-    // the floating point predictor reassembles samples as little endian
-    const sampleLittle = predictor === 3 ? true : little;
-
-    // gray and RGB with 8 or 16 unsigned bits per sample, interleaved: the common layouts, converted a row at a time
-    if (!planar && (bps === 8 || bps === 16) && sampleFormat !== 2 && sampleFormat !== 3 && photometric <= 2) {
-        rowsToRGBA(raw, width, height, rowBytes, samplesPerPixel, bps === 16 ? (sampleLittle ? 1 : 0) : -1, photometric, alphaChannel, alphaType === 1, pixels);
+    if (common) {
+        rowsToRGBA(raw, width, height, rowBytes, samplesPerPixel, high, photometric, alphaChannel, alphaType === 1, pixels);
         return { width, height, pixels, orientation, icc };
     }
     const readSample = sampleReader(raw, bps, sampleFormat, sampleLittle, sampleFormat === 3 ? floatRange(raw, bps, sampleLittle) : null);
