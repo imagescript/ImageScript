@@ -13,19 +13,19 @@ results aren't identical, the difference is described.
 
 ## Why switch
 
-From the [benchmark](https://github.com/imagescript/ImageScript/blob/master/bench/README.md) (ImageScript 3.20.5 and
-Jimp 1.6.1 on a GitHub Actions runner, a 1920×1080 photo):
+From the [benchmark](https://github.com/imagescript/ImageScript/blob/master/bench/README.md) (ImageScript 4.2.1 and
+Jimp 2.2.2 on a GitHub Actions runner, a 1920×1080 photo):
 
 | | ImageScript | Jimp |
 |---|--:|--:|
-| decode JPEG | 62 ms | 168 ms |
-| encode JPEG (quality 80) | 81 ms | 429 ms |
-| encode PNG | 181 ms | 236 ms |
-| resize to half, bicubic | 46 ms | 195 ms |
-| rotate by 30° | 42 ms | 643 ms |
-| gaussian blur (radius 5) | 73 ms | 79 s |
-| brightness and contrast | 13 ms | 272 ms |
-| install size | 2.6 MB, 1 package | 26.8 MB, 64 packages |
+| decode JPEG | 53 ms | 64 ms |
+| encode JPEG (quality 80) | 69 ms | 291 ms |
+| encode PNG | 113 ms | 202 ms |
+| resize to half, bicubic | 48 ms | 85 ms |
+| rotate by 30° | 42 ms | 419 ms |
+| gaussian blur (radius 5) | 73 ms | 643 ms |
+| brightness and contrast | 13 ms | 314 ms |
+| install size | 2.7 MB, 1 package | 35.8 MB, 72 packages |
 
 Apart from speed:
 
