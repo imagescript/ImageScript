@@ -49,7 +49,7 @@ const rejects = async (name, fn, Type) => {
     for (const progressive of [true, false]) await image.encodeJPEG({progressive});
     for (const quantization of ['flat ', 'Flat', 1, null, true, {}])
         await rejects(`encodeJPEG quantization ${quantization}`, () => image.encodeJPEG({quantization}), TypeError);
-    for (const quantization of ['standard', 'flat']) await image.encodeJPEG({quantization});
+    for (const quantization of ['standard', 'flat', 'mozjpeg']) await image.encodeJPEG({quantization});
     for (const quality of [-1, 101, NaN]) {
         await rejects(`encodeAVIF quality ${quality}`, () => image.encodeAVIF({quality}), RangeError);
         await rejects(`encodeAVIF alphaQuality ${quality}`, () => image.encodeAVIF({alphaQuality: quality}), RangeError);
