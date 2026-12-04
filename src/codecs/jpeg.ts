@@ -1486,6 +1486,14 @@ const CHROMA_QUANTIZATION = [
 // coefficient is quantized alike
 const FLAT_QUANTIZATION = new Array<number>(64).fill(16);
 
+// mozjpeg's table 3 (jcparam.c, std_luminance_quant_tbl[3] and std_chrominance_quant_tbl[3], the same values for both),
+// from an ImageMagick forum thread, in natural order; mozjpeg's default with its max-compression profile
+const MOZJPEG_QUANTIZATION = [
+    16, 16, 16, 18, 25, 37, 56, 85, 16, 17, 20, 27, 34, 40, 53, 75, 16, 20, 24, 31, 43, 62, 91, 135, 18, 27, 31, 40,
+    53, 74, 106, 156, 25, 34, 43, 53, 69, 94, 131, 189, 37, 40, 62, 74, 94, 124, 169, 238, 56, 53, 91, 106, 131, 169,
+    226, 311, 85, 75, 135, 156, 189, 238, 311, 418,
+];
+
 // libjpeg's fixed point RGB -> YCbCr tables (jccolor.c): Y = (Y_R[r] + Y_G[g] + Y_B[b]) >> 16, Cb with CB_R, CB_G and
 // CB_B, Cr with CB_B (for red), CR_G and CR_B
 const fix16 = (x: number): number => Math.round(x * 65536);
@@ -1551,8 +1559,8 @@ export interface EncodeMetadata {
     subsampling?: '4:4:4' | '4:2:0';
     /** whether to write a progressive JPEG (scans from mozjpeg's scan search, each with Huffman tables made for it) */
     progressive?: boolean;
-    /** the quantization tables: Annex K's (default), or all 16 (flat), scaled by the quality alike */
-    quantization?: 'standard' | 'flat';
+    /** the quantization tables: Annex K's (default), all 16 (flat) or mozjpeg's table 3, scaled by the quality alike */
+    quantization?: 'standard' | 'flat' | 'mozjpeg';
     /**
      * with it, `pixels` is the one row of scratch pixels (width * 4 bytes): `rows(y)` fills it with row y before the
      * row is read, so the pixels need not be in memory whole (the image composited onto a background, row by row)
@@ -1569,7 +1577,10 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
     quality = Math.min(100, Math.max(1, Math.round(quality)));
     const scale = quality < 50 ? Math.floor(5000 / quality) : 200 - quality * 2;
     const scaleTable = (base: number[]): number[] => base.map(v => Math.min(255, Math.max(1, Math.floor((v * scale + 50) / 100))));
-    const tables = quantization === 'flat' ? [scaleTable(FLAT_QUANTIZATION), scaleTable(FLAT_QUANTIZATION)] : [scaleTable(LUMA_QUANTIZATION), scaleTable(CHROMA_QUANTIZATION)];
+    const base = quantization === 'flat' ? [FLAT_QUANTIZATION, FLAT_QUANTIZATION]
+        : quantization === 'mozjpeg' ? [MOZJPEG_QUANTIZATION, MOZJPEG_QUANTIZATION]
+            : [LUMA_QUANTIZATION, CHROMA_QUANTIZATION];
+    const tables = base.map(scaleTable);
     const divisors = tables.map(reciprocals);
 
     // like libjpeg-turbo (cjpeg -optimize, -sample 1x1 above 90), byte for byte: its color conversion, downsampling,

@@ -216,7 +216,7 @@ const TRANSFORM_MODES: readonly TransformMode[] = ['nearest-neighbor', 'bilinear
 const RESIZE_FITS: readonly ResizeFit[] = ['fill', 'inside', 'contain', 'cover'];
 const CIRCLE_FITS: readonly NonNullable<CropCircleOptions['fit']>[] = ['contain', 'cover'];
 const SUBSAMPLINGS: readonly string[] = ['4:4:4', '4:2:0'];
-const QUANTIZATIONS: readonly string[] = ['standard', 'flat'];
+const QUANTIZATIONS: readonly string[] = ['standard', 'flat', 'mozjpeg'];
 /** @internal */
 export const TONE_MAPPINGS: readonly ToneMapping[] = ['reinhard', 'clamp'];
 /** @internal */
@@ -444,10 +444,14 @@ export interface JPEGEncodeOptions extends EncodeOptions {
      * text clearer with fewer visible artifacts. At the same PSNR, files with `'flat'` were 3 to 30% smaller in a test of
      * photos and a screenshot; at the same SSIM they ranged from 21% smaller to 15% larger (a photo at a low quality).
      * The same `quality` makes a larger file with `'flat'`: lower it until the size matches (by about 15 to 25 around
-     * quality 60 for photos). Qualities 96 to 100 give the same `'flat'` file. Not used for the gain map
+     * quality 60 for photos). Qualities 96 to 100 give the same `'flat'` file. `'mozjpeg'` uses the table mozjpeg takes
+     * by default (its table 3, from ImageMagick). Its values are limited to 255 (baseline), so below about quality 70 the
+     * table differs from mozjpeg's default output, which allows larger values. The tables change the size and the
+     * quality, so compare results at equal visual quality. Its output is not byte for byte the same as mozjpeg's. Not
+     * used for the gain map
      * @defaultValue `'standard'`
      */
-    quantization?: 'standard' | 'flat';
+    quantization?: 'standard' | 'flat' | 'mozjpeg';
     /**
      * The background color to combine with transparent pixels, since JPEG doesn't support transparency. Opaque images
      * are encoded as they are
