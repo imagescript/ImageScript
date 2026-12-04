@@ -5,6 +5,7 @@
 ### New
 
 - `encodeJPEG` takes `quantization: 'mozjpeg'`, mozjpeg's table 3 (the table it uses by default), next to `'standard'` and `'flat'`. The files are byte for byte the same as libjpeg-turbo's `cjpeg` writes with those tables; they are not byte for byte the same as mozjpeg's own output (see the option's docs)
+- `encodeJPEG` takes `deringing: true` (off by default), mozjpeg's overshoot deringing: the ringing around clipped white, in text and line art, is softened. The scans match mozjpeg's own output with the same tables and no trellis
 
 ## 4.2.2
 
