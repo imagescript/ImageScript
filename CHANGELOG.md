@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.3.0
+
+### New
+
+- `encodeJPEG` takes `deringing: true` (off by default), mozjpeg's overshoot deringing: the ringing around clipped white, in text and line art, is softened. The scans match mozjpeg's own output with the same tables and no trellis
+
 ## 4.2.1
 
 ### Performance

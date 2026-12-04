@@ -1553,6 +1553,8 @@ export interface EncodeMetadata {
     progressive?: boolean;
     /** the quantization tables: Annex K's (default), or all 16 (flat), scaled by the quality alike */
     quantization?: 'standard' | 'flat';
+    /** whether to soften the ringing around clipped white (mozjpeg's overshoot deringing), see `encodeJPEG` */
+    deringing?: boolean;
     /**
      * with it, `pixels` is the one row of scratch pixels (width * 4 bytes): `rows(y)` fills it with row y before the
      * row is read, so the pixels need not be in memory whole (the image composited onto a background, row by row)
@@ -1562,7 +1564,7 @@ export interface EncodeMetadata {
     maxTokens?: number;
 }
 
-export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, quantization, progressive = false, rows, maxTokens = MAX_TOKENS }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
+export function encode(pixels: Uint8Array, width: number, height: number, quality = 90, { exif, comment, segments, gray = false, fullChroma = false, subsampling, quantization, progressive = false, deringing = false, rows, maxTokens = MAX_TOKENS }: EncodeMetadata = {}): Uint8Array<ArrayBuffer> {
     if (!width || !height) throw new RangeError('JPEG: invalid dimensions');
     checkFormatSize('JPEG', width, height, 0xffff);
 
@@ -1649,7 +1651,7 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
     const count = mcusPerLine * mcusPerColumn * blocksPerMcu;
     const coefficients = new Int16Array(count * 64);
     const owners = new Uint8Array(count), ends = new Uint8Array(count), masks = new Uint32Array(count * 2);
-    const block = new Int32Array(64);
+    const block = new Int32Array(64), samples = new Int32Array(64);
     let n = 0;
 
     for (let my = 0; my < mcusPerColumn; my++)
@@ -1673,7 +1675,14 @@ export function encode(pixels: Uint8Array, width: number, height: number, qualit
                             continue;
                         }
 
-                        fdct(plane, by * 8 * stride + bx * 8, stride, block);
+                        // only a block with some but not all samples at 255 changes (dering returns early for the others,
+                        // so they keep the plane's DCT, which is also faster: most blocks of a document are all 255)
+                        const clipped = deringing ? countClipped(plane, by * 8 * stride + bx * 8, stride) : 0;
+                        if (clipped && clipped < 64) {
+                            loadSamples(plane, by * 8 * stride + bx * 8, stride, samples);
+                            dering(samples, tables[table][0]);
+                            fdctSamples(samples, block);
+                        } else fdct(plane, by * 8 * stride + bx * 8, stride, block);
                         let end = 0, low = 0, high = 0;
                         for (let k = 0; k < 64; k++) {
                             // (the magnitude's, the product below 2^32, signed again)
@@ -2348,15 +2357,154 @@ function buildOptimalTable(frequencies: Int32Array): OptimalTable {
     return { bits: bits.subarray(0, 17), values, codes, sizes };
 }
 
-// libjpeg's jpeg_fdct_float (AAN), output scaled by AAN_SCALE[row] * AAN_SCALE[col] * 8
+// the number of samples at 255 (the clipped maximum the deringing works on) in the 8x8 block at `offset`
+function countClipped(plane: Uint8Array, offset: number, stride: number): number {
+    let count = 0;
+    for (let row = 0; row < 8; row++, offset += stride)
+        for (let c = 0; c < 8; c++) if (plane[offset + c] === 255) count++;
+    return count;
+}
+
+// the 8x8 samples of a block, level-shifted (minus 128), in natural order (for the deringing path)
+function loadSamples(plane: Uint8Array, offset: number, stride: number, s: Int32Array): void {
+    for (let row = 0; row < 64; row += 8, offset += stride)
+        for (let c = 0; c < 8; c++) s[row + c] = plane[offset + c] - 128;
+}
+
+// mozjpeg's overshoot deringing (jcdctmgr.c, preprocess_deringing and catmull_rom), for the blocks with samples at 255:
+// the clipped maximum is replaced by a curve that overshoots 255 a little, which the decoder clamps. The C code
+// computes the curve in single precision, so the arithmetic is rounded to float32 at each step, as it is there (the
+// reference hashes in tests/jpeg-deringing.js come from a build without FMA contraction)
+const f32 = Math.fround;
+function catmullRom(value1: number, value2: number, value3: number, value4: number, t: number, size: number): number {
+    const tan1 = (value3 - value1) * size, tan2 = (value4 - value2) * size;
+    const t2 = f32(t * t), t3 = f32(t2 * t);
+    const f1 = f32(f32(f32(2 * t3) - f32(3 * t2)) + 1);
+    const f2 = f32(f32(-2 * t3) + f32(3 * t2));
+    const f3 = f32(f32(t3 - f32(2 * t2)) + t);
+    const f4 = f32(t3 - t2);
+    return f32(f32(f32(f32(value2 * f1) + f32(tan1 * f3)) + f32(value3 * f2)) + f32(tan2 * f4));
+}
+
+// `data` holds a block's level-shifted samples in natural order; `quantval0` is the DC quantization value of its table
+function dering(data: Int32Array, quantval0: number): void {
+    const maxsample = 255 - 128, size = 64;
+    // (the decoders don't handle overflow of the DC well: the overshoot is limited so the DC stays in range)
+    let sum = 0, maxsampleCount = 0;
+    for (let i = 0; i < size; i++) {
+        sum += data[i];
+        if (data[i] >= maxsample) maxsampleCount++;
+    }
+    // nothing reaches the maximum, or the block is flat: nothing to overshoot
+    if (!maxsampleCount || maxsampleCount === size) return;
+    const maxovershoot = maxsample + Math.min(Math.min(31, 2 * quantval0), Math.trunc((maxsample * size - sum) / maxsampleCount));
+
+    // runs of pixels at the maximum, in zigzag order
+    let n = 0;
+    do {
+        if (data[ZIGZAG[n]] < maxsample) {
+            n++;
+            continue;
+        }
+        const start = n;
+        while (++n < size && data[ZIGZAG[n]] >= maxsample);
+        const end = n;
+
+        // the slopes outside the run, from the pixels before it (not right at its edge, which clipping may have flattened)
+        const f1 = data[ZIGZAG[start >= 1 ? start - 1 : 0]], f2 = data[ZIGZAG[start >= 2 ? start - 2 : 0]];
+        const l1 = data[ZIGZAG[end < size - 1 ? end : size - 1]], l2 = data[ZIGZAG[end < size - 2 ? end + 1 : size - 1]];
+        let fslope = Math.max(f1 - f2, maxsample - f1);
+        let lslope = Math.max(l1 - l2, maxsample - l1);
+        // (an unknown slope at either end of the block: the curve is symmetric)
+        if (start === 0) fslope = lslope;
+        if (end === size) lslope = fslope;
+
+        // the first and last pixels of the run are left to the curve's ends
+        const length = end - start;
+        const step = f32(1 / (length + 1));
+        let position = step;
+        for (let i = start; i < end; i++) {
+            data[ZIGZAG[i]] = Math.min(Math.ceil(catmullRom(maxsample - fslope, maxsample, maxsample, maxsample - lslope, position, length)), maxovershoot);
+            position = f32(position + step);
+        }
+        n++;
+    } while (n < size);
+}
+
 // libjpeg's integer forward DCT (jfdctint.c, jpeg_fdct_islow) of the block at `offset` in a plane, its samples
-// centered around 0, into d (scaled up by 8)
+// centered around 0, into d (scaled up by 8). The same arithmetic as fdctSamples, reading the plane directly: the
+// common case, kept as fast as it was
 function fdct(plane: Uint8Array, offset: number, stride: number, d: Int32Array): void {
     const P1 = CONST_BITS - PASS1_BITS, R1 = 1 << P1 - 1;
 
     for (let row = 0; row < 64; row += 8, offset += stride) {
         const s0 = plane[offset] - 128, s1 = plane[offset + 1] - 128, s2 = plane[offset + 2] - 128, s3 = plane[offset + 3] - 128;
         const s4 = plane[offset + 4] - 128, s5 = plane[offset + 5] - 128, s6 = plane[offset + 6] - 128, s7 = plane[offset + 7] - 128;
+        let tmp4 = s3 - s4, tmp5 = s2 - s5, tmp6 = s1 - s6, tmp7 = s0 - s7;
+        const tmp0 = s0 + s7, tmp1 = s1 + s6, tmp2 = s2 + s5, tmp3 = s3 + s4;
+
+        const tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3, tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+        d[row] = tmp10 + tmp11 << PASS1_BITS;
+        d[row + 4] = tmp10 - tmp11 << PASS1_BITS;
+        const z1 = (tmp12 + tmp13) * FIX_0_541196100;
+        d[row + 2] = z1 + tmp13 * FIX_0_765366865 + R1 >> P1;
+        d[row + 6] = z1 - tmp12 * FIX_1_847759065 + R1 >> P1;
+
+        let o1 = tmp4 + tmp7, o2 = tmp5 + tmp6, o3 = tmp4 + tmp6, o4 = tmp5 + tmp7;
+        const z5 = (o3 + o4) * FIX_1_175875602;
+        tmp4 *= FIX_0_298631336;
+        tmp5 *= FIX_2_053119869;
+        tmp6 *= FIX_3_072711026;
+        tmp7 *= FIX_1_501321110;
+        o1 *= -FIX_0_899976223;
+        o2 *= -FIX_2_562915447;
+        o3 = o3 * -FIX_1_961570560 + z5;
+        o4 = o4 * -FIX_0_390180644 + z5;
+        d[row + 7] = tmp4 + o1 + o3 + R1 >> P1;
+        d[row + 5] = tmp5 + o2 + o4 + R1 >> P1;
+        d[row + 3] = tmp6 + o2 + o3 + R1 >> P1;
+        d[row + 1] = tmp7 + o1 + o4 + R1 >> P1;
+    }
+
+    const P2 = CONST_BITS + PASS1_BITS, R2 = 1 << P2 - 1;
+
+    for (let c = 0; c < 8; c++) {
+        const s0 = d[c], s1 = d[c + 8], s2 = d[c + 16], s3 = d[c + 24], s4 = d[c + 32], s5 = d[c + 40], s6 = d[c + 48], s7 = d[c + 56];
+        let tmp4 = s3 - s4, tmp5 = s2 - s5, tmp6 = s1 - s6, tmp7 = s0 - s7;
+        const tmp0 = s0 + s7, tmp1 = s1 + s6, tmp2 = s2 + s5, tmp3 = s3 + s4;
+
+        const tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3, tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+        d[c] = tmp10 + tmp11 + (1 << PASS1_BITS - 1) >> PASS1_BITS;
+        d[c + 32] = tmp10 - tmp11 + (1 << PASS1_BITS - 1) >> PASS1_BITS;
+        const z1 = (tmp12 + tmp13) * FIX_0_541196100;
+        d[c + 16] = z1 + tmp13 * FIX_0_765366865 + R2 >> P2;
+        d[c + 48] = z1 - tmp12 * FIX_1_847759065 + R2 >> P2;
+
+        let o1 = tmp4 + tmp7, o2 = tmp5 + tmp6, o3 = tmp4 + tmp6, o4 = tmp5 + tmp7;
+        const z5 = (o3 + o4) * FIX_1_175875602;
+        tmp4 *= FIX_0_298631336;
+        tmp5 *= FIX_2_053119869;
+        tmp6 *= FIX_3_072711026;
+        tmp7 *= FIX_1_501321110;
+        o1 *= -FIX_0_899976223;
+        o2 *= -FIX_2_562915447;
+        o3 = o3 * -FIX_1_961570560 + z5;
+        o4 = o4 * -FIX_0_390180644 + z5;
+        d[c + 56] = tmp4 + o1 + o3 + R2 >> P2;
+        d[c + 40] = tmp5 + o2 + o4 + R2 >> P2;
+        d[c + 24] = tmp6 + o2 + o3 + R2 >> P2;
+        d[c + 8] = tmp7 + o1 + o4 + R2 >> P2;
+    }
+}
+
+// libjpeg's integer forward DCT (jfdctint.c, jpeg_fdct_islow) of a block's level-shifted samples s (natural order,
+// not changed) into d (scaled up by 8), for the deringing path
+function fdctSamples(s: Int32Array, d: Int32Array): void {
+    const P1 = CONST_BITS - PASS1_BITS, R1 = 1 << P1 - 1;
+
+    for (let row = 0; row < 64; row += 8) {
+        const s0 = s[row], s1 = s[row + 1], s2 = s[row + 2], s3 = s[row + 3];
+        const s4 = s[row + 4], s5 = s[row + 5], s6 = s[row + 6], s7 = s[row + 7];
         let tmp4 = s3 - s4, tmp5 = s2 - s5, tmp6 = s1 - s6, tmp7 = s0 - s7;
         const tmp0 = s0 + s7, tmp1 = s1 + s6, tmp2 = s2 + s5, tmp3 = s3 + s4;
 
