@@ -50,6 +50,8 @@ const rejects = async (name, fn, Type) => {
     for (const quantization of ['flat ', 'Flat', 1, null, true, {}])
         await rejects(`encodeJPEG quantization ${quantization}`, () => image.encodeJPEG({quantization}), TypeError);
     for (const quantization of ['standard', 'flat', 'mozjpeg']) await image.encodeJPEG({quantization});
+    for (const deringing of [1, 'true', null, {}]) await rejects(`encodeJPEG deringing ${deringing}`, () => image.encodeJPEG({deringing}), TypeError);
+    for (const deringing of [true, false]) await image.encodeJPEG({deringing});
     for (const quality of [-1, 101, NaN]) {
         await rejects(`encodeAVIF quality ${quality}`, () => image.encodeAVIF({quality}), RangeError);
         await rejects(`encodeAVIF alphaQuality ${quality}`, () => image.encodeAVIF({alphaQuality: quality}), RangeError);

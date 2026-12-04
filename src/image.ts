@@ -453,6 +453,13 @@ export interface JPEGEncodeOptions extends EncodeOptions {
      */
     quantization?: 'standard' | 'flat' | 'mozjpeg';
     /**
+     * mozjpeg's overshoot deringing: it softens the ringing (gray halos) that JPEG draws around text and line art on
+     * white. In 8×8 blocks with some samples at 255 (white in luma, saturated blue or red in chroma), the clipped maximum
+     * may overshoot before the DCT. Other blocks are unchanged, so the file size can change. Not used for the gain map
+     * @defaultValue `false`
+     */
+    deringing?: boolean;
+    /**
      * The background color to combine with transparent pixels, since JPEG doesn't support transparency. Opaque images
      * are encoded as they are
      * @defaultValue `0x000000ff` (black)
@@ -2724,11 +2731,12 @@ export class Image {
     encodeJPEG(options?: JPEGEncodeOptions): Promise<Uint8Array<ArrayBuffer>>;
     async encodeJPEG(options: JPEGEncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
         checkOptions(options, 'encodeJPEG({ quality: 80 })');
-        const { quality: qualityOption = 90, subsampling, quantization, progressive = false, background = 0x000000ff, metadata = {}, gainMap: gainMapOption = true } = options;
+        const { quality: qualityOption = 90, subsampling, quantization, progressive = false, deringing = false, background = 0x000000ff, metadata = {}, gainMap: gainMapOption = true } = options;
         const quality = checkQuality(qualityOption);
         if (subsampling !== undefined) oneOf(subsampling, SUBSAMPLINGS, 'subsampling');
         if (quantization !== undefined) oneOf(quantization, QUANTIZATIONS, 'quantization');
         boolean(progressive, 'progressive');
+        boolean(deringing, 'deringing');
         const backgroundColor = checkColor(background, 'background');
         const embed = gainMapEmbed(gainMapOption);
         const m = resolveMetadata(metadata);
@@ -2746,7 +2754,7 @@ export class Image {
         // them (no copy of the image: __flattened__'s copy of 4 bytes a pixel was the peak memory)
         if (!this.__gain_map__) {
             const flat = this.__flatRows__(backgroundColor);
-            const base = { exif, comment, subsampling, quantization, progressive };
+            const base = { exif, comment, subsampling, quantization, progressive, deringing };
             if (!flat) return jpeg.encode(this.__bytes__(), this.width, this.height, quality, { ...base, gray: this.__is_gray__() });
             return jpeg.encode(flat.pixels, this.width, this.height, quality, { ...base, gray: flat.gray(), rows: flat.row });
         }
@@ -2755,7 +2763,7 @@ export class Image {
         const source = this.__flattened__(backgroundColor, embed !== null) ?? this;
         const gainMap = source.__gain_map__;
         // (an image whose pixels are all gray is written with one component, like cjpeg -grayscale: a third the data)
-        const base = { exif, comment, subsampling, quantization, progressive, gray: source.__is_gray__() };
+        const base = { exif, comment, subsampling, quantization, progressive, deringing, gray: source.__is_gray__() };
         if (!gainMap || !embed) return jpeg.encode(source.__bytes__(), source.width, source.height, quality, base);
 
         // the gain map's JPEG first: the primary's XMP holds its length
