@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.3.0
+
+### New
+
+- `encodeJPEG` takes `quantization: 'mozjpeg'`, mozjpeg's table 3 (the table it uses by default), next to `'standard'` and `'flat'`. The files are byte for byte the same as libjpeg-turbo's `cjpeg` writes with those tables; they are not byte for byte the same as mozjpeg's own output (see the option's docs)
+
 ## 4.2.1
 
 ### Performance

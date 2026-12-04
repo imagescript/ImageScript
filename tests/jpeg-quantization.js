@@ -21,6 +21,19 @@ const expected = {
 	'noise 1x1@75@4:2:0': '1363efd1853da75088d64a40141890c54e65f5aa7a7ab7730d6cdaf1a3ec5560'
 };
 
+// the same with mozjpeg's table 3 (jcparam.c) as the tables (cjpeg -qtables of its values, both tables)
+const expectedMozjpeg = {
+	'noise 97x61@75@4:2:0': '14025bc11316b5f08246943fdf51fb877728a0dfb31e6db1ceba34044c84c468',
+	'noise 97x61@30@4:4:4': '64ab2c994209382aa5908cbf411ae267241e15412f2245b90e5e7195687d3d2a',
+	'noise 97x61@100@4:4:4@gray': '717fc0931759b1f91d5e8c119f7bf010de507862f6ffefe64dbdb265de0366bb',
+	'gradient 100x75@90@4:2:0': 'baba4ee7ad94272235260a744b17b612418b62c0b5f990a774cd659d35a49747',
+	'gradient 100x75@1@4:2:0': 'd50b297917f1e762d44a2d5de342593b418d9454815311a7776a12d6f16f8c38',
+	'gradient 33x17@60@4:4:4@gray': '1f32625433f441fe1409322b60d31c983417c1023a9ecc23b73b410d4f0cf227',
+	'strokes 120x80@50@4:2:0': '0370dc77da1dd9f843ccc1b549aad5e9a0ad72e41f5a2f1d0cf3cbe29200d210',
+	'strokes 120x80@95@4:4:4': '85a31b76011bbac005afb85bfb304be711cea3a9ad3a78acbb33d96b8a4561ee',
+	'noise 1x1@75@4:2:0': '4b9fc9b70a8d40b06c2ef3b3fd1e120139b8216415094eaddad43e409f0123c6'
+};
+
 // removes the APP1 (Exif) segment following SOI and APP0
 const withoutExif = data => {
 	if (data[20] !== 0xff || data[21] !== 0xe1) panic('no Exif segment after APP0');
@@ -37,6 +50,9 @@ const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 
 		const flat = Buffer.from(await image.encodeJPEG({quality, subsampling, quantization: 'flat'}));
 		if (sha(withoutExif(flat)) !== expected[key]) panic(`${key}: encoded bytes don't match cjpeg's`);
+
+		const mozjpeg = Buffer.from(await image.encodeJPEG({quality, subsampling, quantization: 'mozjpeg'}));
+		if (sha(withoutExif(mozjpeg)) !== expectedMozjpeg[key]) panic(`${key}: 'mozjpeg' bytes don't match cjpeg with mozjpeg's table 3`);
 
 		// the default is the standard's tables, and the option names them
 		const standard = Buffer.from(await image.encodeJPEG({quality, subsampling}));
