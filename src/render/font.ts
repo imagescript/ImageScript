@@ -1142,9 +1142,14 @@ function fromWOFF(data: Uint8Array): Uint8Array {
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const count = view.getUint16(12);
     const tables: Array<{ tag: number, data: Uint8Array, checksum: number }> = [];
+    // the uncompressed size of all tables together, declared by the file (a table's length is only a claim until it's
+    // decompressed, so the budget is checked before any allocation for it)
+    let budget = 1 << 27;
     for (let i = 0; i < count; i++) {
         const e = 44 + i * 20, offset = view.getUint32(e + 4), compressed = view.getUint32(e + 8), length = view.getUint32(e + 12);
         if (offset + compressed > data.length) throw new Error('Font: damaged or truncated font data');
+        if (length > budget) throw new Error('Font: WOFF tables are too large');
+        budget -= length;
         const raw = data.subarray(offset, offset + compressed);
         let table = raw;
         if (compressed < length) {
@@ -1153,6 +1158,7 @@ function fromWOFF(data: Uint8Array): Uint8Array {
             } catch (err) {
                 throw new Error('Font: damaged WOFF table', { cause: err });
             }
+            if (table.length !== length) throw new Error('Font: damaged WOFF table');
         }
         tables.push({ tag: view.getUint32(e), checksum: view.getUint32(e + 16), data: table });
     }
