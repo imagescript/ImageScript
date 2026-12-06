@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.2.2
+
+### Fixes
+
+- WOFF fonts whose tables declare a huge uncompressed length could make rendering allocate memory without limit
+  (`renderText`, and SVG `@font-face`). The tables of one font now share a budget of 128 MiB, and a table that doesn't
+  decompress to its declared length is a damaged font.
+
 ## 4.2.1
 
 ### Performance
