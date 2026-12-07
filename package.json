@@ -1,6 +1,6 @@
 {
   "name": "imagescript",
-  "version": "4.2.2",
+  "version": "4.3.0",
   "description": "Pure TypeScript image processing that runs everywhere",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
