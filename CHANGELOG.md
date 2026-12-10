@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.4.0
+
+### New
+
+- JPEGs, WebPs and PNGs whose Exif data has no orientation tag (or that have no Exif data) are rotated as the `tiff:Orientation` of their XMP packet says. An Exif orientation tag still wins, even when it is 1. AVIF keeps using its `irot` and `imir` properties only (#93)
+
+### Fixes
+
+- A JPEG's orientation comes from its first Exif block only: a later one no longer overrides an orientation of 1, or a first block without the tag (#94)
+
 ## 4.3.0
 
 ### New

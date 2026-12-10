@@ -3,7 +3,7 @@ import { MAX_PIXELS, checkPixels } from '../util/limits.ts';
 import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
 import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
-import { orientation as exifOrientation, xmpOrientation } from './exif.ts';
+import { orientation as exifOrientation, orientationTag, xmpOrientation } from './exif.ts';
 import { RGBAPaletteBuilder, applyRGBAPalette } from './quantize-rgba.ts';
 import type { DitherMethod } from '../image.ts';
 import { compressParallel, decompressAsync, decompress, limited } from './zlib.ts';
@@ -790,15 +790,15 @@ function imagePixels(p: Parsed, data: Uint8Array, width: number, height: number)
 /**
  * Decodes a PNG into 8-bit RGBA pixel data (for APNGs, the default image)
  * Supports all color types, bit depths, tRNS transparency and adam7 interlacing
- * The orientation comes from the eXIf chunk, or, if there is none, from the Exif text ImageMagick wrote before eXIf
- * existed ("Raw profile type exif") or from the XMP packet
+ * The orientation comes from the eXIf chunk, or, if it has no orientation tag or there is none, from the Exif text
+ * ImageMagick wrote before eXIf existed ("Raw profile type exif") or from the XMP packet
  */
 export async function decode(array: Uint8Array, maxPixels = MAX_PIXELS): Promise<Decoded> {
     const p = parse(array);
     const { width, height } = p.header;
     checkPixels(width, height, maxPixels);
     const pixels = await decodeImageData(p, p.idat, width, height);
-    return { width, height, pixels, orientation: p.exif ? exifOrientation(p.exif) : await textOrientation(p.text), icc: await profile(p.iccp) };
+    return { width, height, pixels, orientation: await orientationOf(p), icc: await profile(p.iccp) };
 }
 
 // an iCCP chunk's profile (a name, the compression method 0, the deflated profile), undefined if it's damaged
@@ -856,7 +856,7 @@ export function isAnimated(array: Uint8Array): boolean {
 export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false, maxPixels = MAX_PIXELS): Promise<{ width: number, height: number, plays: number, frames: AsyncIterable<APNGFrame>, icc?: Uint8Array, orientation: number }> {
     const p = parse(array);
     const { width, height } = p.header;
-    const orientation = p.exif ? exifOrientation(p.exif) : await textOrientation(p.text);
+    const orientation = await orientationOf(p);
     // every frame is composited onto a canvas of its own
     checkPixels(width, height, maxPixels, !p.animation || p.animationError || firstFrameOnly ? 1 : Math.max(1, p.frames.length));
 
@@ -948,6 +948,11 @@ export function compositor(width: number, height: number): (f: APNGFrame) => Uin
 
 const RAW_EXIF = /^Raw profile type (exif|APP1)$/;
 const XMP = 'XML:com.adobe.xmp';
+
+// a PNG's orientation: the eXIf chunk's tag (even when it says 1), or without one the text chunks'
+async function orientationOf(p: { exif: Uint8Array | null, text: Array<{ type: number, chunk: Uint8Array }> }): Promise<number> {
+    return (p.exif ? orientationTag(p.exif) : undefined) ?? await textOrientation(p.text);
+}
 
 /**
  * Finds the orientation in Exif or XMP text chunks

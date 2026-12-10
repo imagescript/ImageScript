@@ -8,7 +8,7 @@
 
 import { ByteWriter } from '../util/bytes.ts';
 import { MAX_PIXELS, checkPixels, checkFormatSize } from '../util/limits.ts';
-import { orientation as exifOrientation } from './exif.ts';
+import { metadataOrientation } from './exif.ts';
 import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
 
@@ -106,7 +106,8 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
     let frame: Frame | null = null;
     let adobe: { transform: number } | null = null;
     let jfif = false;
-    let orientation = 1;
+    // the first Exif block (it holds the orientation; later ones don't count) and the first XMP packet
+    let exif: Uint8Array | undefined, xmp: Uint8Array | undefined;
     // the ICC profile's parts (APP2 ICC_PROFILE segments) by their sequence numbers
     const profile: Uint8Array[] = [];
     let restartInterval = 0;
@@ -197,8 +198,11 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
                 if (data[start] === 0x4a && data[start + 1] === 0x46 && data[start + 2] === 0x49 && data[start + 3] === 0x46 && data[start + 4] === 0) jfif = true;
                 break;
 
-            case 0xe1: // APP1, the first Exif block holds the orientation
-                if (orientation === 1) orientation = exifOrientation(data.subarray(start, end));
+            case 0xe1: // APP1: "Exif\0" and the Exif data, or the XMP namespace URI, a zero byte and the XMP packet
+                if (end - start >= 6 && data[start] === 0x45 && data[start + 1] === 0x78 && data[start + 2] === 0x69 && data[start + 3] === 0x66 && data[start + 4] === 0)
+                    exif ??= data.subarray(start, end);
+                else if (end - start > XMP_NAMESPACE.length && XMP_NAMESPACE.every((c, i) => data[start + i] === c))
+                    xmp ??= data.subarray(start + XMP_NAMESPACE.length, end);
                 break;
 
             case 0xe2: // APP2, "ICC_PROFILE\0", sequence number (from 1), count, data
@@ -254,8 +258,11 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
     if (!scans) throw new Error('JPEG: no image data (the file is truncated)');
     // (the profile only if no part is missing)
     const icc = profile.length && Array.from(profile).every(Boolean) ? concat(profile) : undefined;
-    return { width: frame.width, height: frame.height, pixels: output(frame, adobe, jfif, transform), orientation, icc };
+    return { width: frame.width, height: frame.height, pixels: output(frame, adobe, jfif, transform), orientation: metadataOrientation(exif, xmp), icc };
 }
+
+// the start of an APP1 segment with an XMP packet: its namespace URI and a zero byte
+const XMP_NAMESPACE = Array.from('http://ns.adobe.com/xap/1.0/\0', c => c.charCodeAt(0));
 
 function createFrame(progressive: boolean, height: number, width: number, componentData: Uint8Array, available: number): Frame {
     const count = componentData[0];

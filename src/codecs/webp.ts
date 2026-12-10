@@ -8,7 +8,7 @@ import * as vp8l from './vp8l.ts';
 import * as vp8 from './vp8.ts';
 import { encodeVP8, encodeAlpha } from './vp8-enc.ts';
 import { rgbaToYUV } from './vp8-enc-dsp.ts';
-import { orientation as exifOrientation } from './exif.ts';
+import { metadataOrientation } from './exif.ts';
 import { MAX_PIXELS, checkPixels, checkFormatSize } from '../util/limits.ts';
 import { effort as checkEffort, quality as checkQuality, boolean as checkBoolean } from '../util/options.ts';
 import { startThreads, type Thread } from '../util/threads.ts';
@@ -16,7 +16,7 @@ import { startThreads, type Thread } from '../util/threads.ts';
 const fourCC = (s: string): number => s.charCodeAt(0) | s.charCodeAt(1) << 8 | s.charCodeAt(2) << 16 | s.charCodeAt(3) << 24;
 const RIFF = fourCC('RIFF'), WEBP = fourCC('WEBP');
 const VP8 = fourCC('VP8 '), VP8L = fourCC('VP8L'), VP8X = fourCC('VP8X');
-const ALPH = fourCC('ALPH'), ANIM = fourCC('ANIM'), ANMF = fourCC('ANMF'), EXIF = fourCC('EXIF'), ICCP = fourCC('ICCP');
+const ALPH = fourCC('ALPH'), ANIM = fourCC('ANIM'), ANMF = fourCC('ANMF'), EXIF = fourCC('EXIF'), ICCP = fourCC('ICCP'), XMP = fourCC('XMP ');
 
 export interface WebPFrame {
     x: number;
@@ -166,9 +166,7 @@ export function decode(data: Uint8Array, maxPixels = MAX_PIXELS): { width: numbe
     if (!list.length) throw new Error('WebP: no image data');
     const icc = list.find(c => c.type === ICCP)?.data;
 
-    let orientation = 1;
-    const exif = list.find(c => c.type === EXIF);
-    if (exif) orientation = exifOrientation(exif.data);
+    const orientation = orientationOf(list);
 
     if (list.some(c => c.type === ANMF)) {
         const animation = decodeAnimation(data, true, maxPixels);
@@ -234,10 +232,9 @@ export function decodeAnimation(data: Uint8Array, firstFrameOnly = false, maxPix
     return { width, height, loopCount, background, frames: frames(), icc: list.find(c => c.type === ICCP)?.data, orientation: orientationOf(list) };
 }
 
-// the Exif orientation of a WebP's chunks, 1 without one
+// the orientation of a WebP's chunks: the EXIF chunk's, or without an orientation tag there the XMP chunk's, 1 without one
 function orientationOf(list: Chunk[]): number {
-    const exif = list.find(c => c.type === EXIF);
-    return exif ? exifOrientation(exif.data) : 1;
+    return metadataOrientation(list.find(c => c.type === EXIF)?.data, list.find(c => c.type === XMP)?.data);
 }
 
 /**
