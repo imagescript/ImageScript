@@ -1,5 +1,5 @@
 import { concat } from '../util/mem.ts';
-import { encode as utf8 } from '../util/utf8.ts';
+import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
 
 /**
  * Reads the orientation tag (0x0112) from the first IFD of Exif data
@@ -7,16 +7,25 @@ import { encode as utf8 } from '../util/utf8.ts';
  * @return the orientation (1-8), 1 if it is missing or invalid
  */
 export function orientation(data: Uint8Array): number {
+    return orientationTag(data) ?? 1;
+}
+
+/**
+ * Reads the orientation tag (0x0112) from the first IFD of Exif data, telling a missing tag from an explicit 1
+ * @param data a TIFF header and IFDs, optionally preceded by "Exif\0\0" (as in JPEG's APP1)
+ * @return the orientation (1-8; 1 if the tag holds an invalid value), undefined if there's no tag
+ */
+export function orientationTag(data: Uint8Array): number | undefined {
     if (data.length >= 6 && data[0] === 0x45 && data[1] === 0x78 && data[2] === 0x69 && data[3] === 0x66 && data[4] === 0 && data[5] === 0)
         data = data.subarray(6);
-    if (data.length < 8) return 1;
+    if (data.length < 8) return undefined;
 
     const tiff = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const little = tiff.getUint16(0) === 0x4949;
-    if (!little && tiff.getUint16(0) !== 0x4d4d) return 1;
+    if (!little && tiff.getUint16(0) !== 0x4d4d) return undefined;
 
     const ifd = tiff.getUint32(4, little);
-    if (ifd + 2 > tiff.byteLength) return 1;
+    if (ifd + 2 > tiff.byteLength) return undefined;
 
     for (let i = 0, count = tiff.getUint16(ifd, little); i < count; i++) {
         const entry = ifd + 2 + i * 12;
@@ -28,7 +37,21 @@ export function orientation(data: Uint8Array): number {
         return value >= 1 && value <= 8 ? value : 1;
     }
 
-    return 1;
+    return undefined;
+}
+
+/**
+ * The orientation of an image from its Exif data and XMP packet: an Exif orientation tag wins, even when it says 1 (a
+ * tool that turned the pixels resets it and may leave the XMP as it was); XMP's counts only without one
+ * @param exif the Exif data (TIFF header and IFDs, optionally after "Exif\0\0"), if any
+ * @param xmp the XMP packet, if any
+ * @return the orientation (1-8), 1 if neither holds one
+ */
+export function metadataOrientation(exif: Uint8Array | undefined, xmp: Uint8Array | string | undefined): number {
+    const tag = exif ? orientationTag(exif) : undefined;
+    if (tag !== undefined) return tag;
+    if (xmp === undefined) return 1;
+    return xmpOrientation(typeof xmp === 'string' ? xmp : utf8Decode(xmp));
 }
 
 /**

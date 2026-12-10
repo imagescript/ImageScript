@@ -3008,7 +3008,8 @@ export class Image {
      * ```
      * @param input The binary data to decode
      * @param options See {@link DecodeOptions}. JPEGs, TIFFs, PNGs, WebPs and JPEG XLs are rotated/mirrored as their orientation
-     *     (Exif, for PNGs also XMP) says by default: photos taken with a rotated camera are stored sideways
+     *     says by default: photos taken with a rotated camera are stored sideways. The Exif orientation tag counts (for
+     *     JPEGs, the first Exif block's), even when it is 1; without one, JPEGs, PNGs and WebPs use their XMP's
      * @return The decoded image
      * @throws {@link LimitError} if the image has more than `options.maxPixels` pixels (checked before its pixels are
      *     allocated)
