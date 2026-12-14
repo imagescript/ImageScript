@@ -8,6 +8,12 @@
 - `Image.decode`, `Animation.decode` and `decode` take `sizeHint: { width, height }`, the size the image is needed at: a JPEG decodes straight to 1/2, 1/4 or 1/8 of its size, the smallest of those that is still at least that large, for thumbnails and previews. The pixels are the same as libjpeg-turbo's `djpeg -scale` writes. A 400 px wide thumbnail of a 12 or 18 megapixel photo (decoded with the hint, then resized) takes 114 to 119 instead of 393 to 530 ms, with 79 to 98 instead of 213 to 232 MB of memory at the peak. Other formats decode at their full size
 - JPEGs, WebPs and PNGs whose Exif data has no orientation tag (or that have no Exif data) are rotated as the `tiff:Orientation` of their XMP packet says. An Exif orientation tag still wins, even when it is 1. AVIF keeps using its `irot` and `imir` properties only (#93)
 
+### Performance
+
+- `encodePNG` is about 19% faster under Node.js, Bun and Deno: node:zlib writes the compressed data in chunks of up to 1 MiB instead of 16 KiB that it copies together afterwards (a 1920x1080 photo: 64.6 to 52.9 ms). PNG and TIFF decoding inflate straight into a buffer of the expected size (about 3-4% faster). The bytes are unchanged
+- AVIF decoding is 14-24% faster for images that use loop restoration (a 1920x1080 10-bit photo: 254 to 194 ms): the Wiener filter uses its symmetry, the self-guided filter's box sums slide along the rows and columns instead of being added up anew for every sample, the buffers are reused between restoration units, and CDEF skips blocks whose samples are all the same. The pixels are unchanged
+- Photos with an Exif orientation that turns them (5-8) decode up to 8% faster, and `rotate(90)`/`rotate(270)` are up to 10% faster: the pixels are turned in tiles that stay in the CPU cache, without a branch per pixel. The pixels are unchanged
+
 ### Fixes
 
 - A JPEG's orientation comes from its first Exif block only: a later one no longer overrides an orientation of 1, or a first block without the tag (#94)

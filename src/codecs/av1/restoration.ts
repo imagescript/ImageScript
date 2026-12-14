@@ -72,27 +72,38 @@ export function loopRestoration(f: Frame, pre: Uint16Array[], cdef: Uint16Array[
             // the unit row of the stripe's (first) 4x4 block row
             const lumaRow = Math.max(0, stripe * 64 - 8) >> 2;
             const unitRow = Math.min(unitRows - 1, Math.floor(((lumaRow * 4 + 8) >> subY) / unitSize));
-            // samples: clamped to the plane, outside the stripe from the frame before CDEF (at most 2 rows away)
-            const sample = (x: number, y: number): number => {
-                x = Math.max(0, Math.min(planeW - 1, x));
-                y = Math.max(0, Math.min(planeH - 1, y));
-                if (y < stripeStart) return cur[Math.max(stripeStart - 2, y) * stride + x];
-                if (y > stripeEnd) return cur[Math.min(stripeEnd + 2, y) * stride + x];
-                return cd[y * stride + x];
-            };
-
             for (let unitCol = 0; unitCol < unitCols; unitCol++) {
                 const x0 = unitCol * unitSize, x1 = unitCol === unitCols - 1 ? planeW : Math.min(planeW, x0 + unitSize);
                 const unit = f.lr[p][unitRow * unitCols + unitCol];
+                if (unit.type === RESTORATION_NONE) continue;
                 const w = x1 - x0, h = y1 - y0;
-                // the samples around the block, 3 on each side
-                const ww = w + 6, win = new Int32Array(ww * (h + 6));
-                for (let y = 0; y < h + 6; y++) for (let x = 0; x < ww; x++) win[y * ww + x] = sample(x0 + x - 3, y0 + y - 3);
+                // the samples around the block, 3 on each side: clamped to the plane, outside the stripe from the frame
+                // before CDEF (at most 2 rows away); a row at a time, clamping only the columns past the plane's edges
+                const ww = w + 6, win = scratch(0, ww * (h + 6));
+                for (let y = 0; y < h + 6; y++) {
+                    const sy = Math.max(0, Math.min(planeH - 1, y0 + y - 3));
+                    const source = sy < stripeStart || sy > stripeEnd ? cur : cd;
+                    const row = (sy < stripeStart ? Math.max(stripeStart - 2, sy) : sy > stripeEnd ? Math.min(stripeEnd + 2, sy) : sy) * stride;
+                    const o = y * ww;
+                    for (let x = 0; x < ww; x++) {
+                        const sx = x0 + x - 3;
+                        win[o + x] = source[row + (sx < 0 ? 0 : sx >= planeW ? planeW - 1 : sx)];
+                    }
+                }
                 if (unit.type === RESTORATION_WIENER) wiener(win, ww, w, h, unit.filterV, unit.filterH, bitdepth, dst, y0 * stride + x0, stride);
                 else if (unit.type !== RESTORATION_NONE) selfGuided(win, ww, w, h, unit.type - 3, unit.sgrWeights, bitdepth, cd, dst, y0 * stride + x0, stride, max);
             }
         }
     }
+}
+
+let squares = new Float64Array(0);
+// buffers reused between the units (the largest unit's size; restoration runs on one thread at a time)
+const buffers: Int32Array[] = [];
+function scratch(slot: number, length: number): Int32Array {
+    let b = buffers[slot];
+    if (!b || b.length < length) b = buffers[slot] = new Int32Array(Math.max(length, b ? b.length * 2 : 0));
+    return b;
 }
 
 function wienerFilter(coeff: number[]): number[] {
@@ -106,21 +117,27 @@ function wiener(win: Int32Array, ww: number, w: number, h: number, v: number[], 
     const vfilter = wienerFilter(v), hfilter = wienerFilter(hf);
     const offset = 1 << (bitdepth + 7 - round0 - 1), limit = (1 << (bitdepth + 1 + 7 - round0)) - 1;
     const max = (1 << bitdepth) - 1;
-    const inter = new Int32Array(w * (h + 6));
+    const inter = scratch(1, w * (h + 6));
+    // the filters are symmetric: 4 multiplications a sample instead of 7
+    const h0 = hfilter[0], h1 = hfilter[1], h2 = hfilter[2], h3 = hfilter[3];
+    const v0 = vfilter[0], v1 = vfilter[1], v2 = vfilter[2], v3 = vfilter[3];
+    const rnd0 = 1 << (round0 - 1), rnd1 = 1 << (round1 - 1), low = -offset, high = limit - offset;
     for (let r = 0; r < h + 6; r++) {
+        const o = r * ww, io = r * w;
         for (let c = 0; c < w; c++) {
-            let s = 0;
-            for (let t = 0; t < 7; t++) s += hfilter[t] * win[r * ww + c + t];
-            const x = (s + (1 << (round0 - 1))) >> round0;
-            inter[r * w + c] = x < -offset ? -offset : x > limit - offset ? limit - offset : x;
+            const i = o + c;
+            const s = h0 * (win[i] + win[i + 6]) + h1 * (win[i + 1] + win[i + 5]) + h2 * (win[i + 2] + win[i + 4]) + h3 * win[i + 3];
+            const x = (s + rnd0) >> round0;
+            inter[io + c] = x < low ? low : x > high ? high : x;
         }
     }
     for (let r = 0; r < h; r++) {
+        const o = d + r * stride;
         for (let c = 0; c < w; c++) {
-            let s = 0;
-            for (let t = 0; t < 7; t++) s += vfilter[t] * inter[(r + t) * w + c];
-            const x = (s + (1 << (round1 - 1))) >> round1;
-            dst[d + r * stride + c] = x < 0 ? 0 : x > max ? max : x;
+            const i = r * w + c;
+            const s = v0 * (inter[i] + inter[i + 6 * w]) + v1 * (inter[i + w] + inter[i + 5 * w]) + v2 * (inter[i + 2 * w] + inter[i + 4 * w]) + v3 * inter[i + 3 * w];
+            const x = (s + rnd1) >> round1;
+            dst[o + c] = x < 0 ? 0 : x > max ? max : x;
         }
     }
 }
@@ -131,38 +148,54 @@ function boxFilter(win: Int32Array, ww: number, w: number, h: number, r: number,
     const s = Math.floor(((1 << 20) + Math.floor(n2e / 2)) / n2e);
     const oneOverN = Math.floor(((1 << 12) + (n >> 1)) / n);
     const shiftA = 2 * (bitdepth - 8), shiftB = bitdepth - 8;
-    const aw = w + 2, A = new Int32Array(aw * (h + 2)), B = new Int32Array(aw * (h + 2));
-    // the sums of the samples and of their squares over the box around each position: rows first, then columns
-    const rowSum = new Int32Array(ww), rowSq = new Float64Array(ww);
+    const aw = w + 2, A = scratch(2 + pass * 2, aw * (h + 2)), B = scratch(3 + pass * 2, aw * (h + 2));
+    // the sums of the samples and of their squares over the box around each position: per column over the rows of the
+    // box (moved down a row by taking the row that leaves out and adding the one that comes in), then along the row
+    // (a sliding sum); all sums are exact integers, so the order doesn't change them
+    const rowSum = scratch(6, ww), rowSq = squares.length >= ww ? squares : squares = new Float64Array(ww * 2);
+    let center = -1;
+    rowSum.fill(0, 0, ww);
+    rowSq.fill(0, 0, ww);
+    for (let dy = -r; dy <= r; dy++) {
+        const o = (center + dy + 3) * ww;
+        for (let x = 0; x < ww; x++) {
+            const c = win[o + x];
+            rowSum[x] += c;
+            rowSq[x] += c * c;
+        }
+    }
     for (let i = -1; i < h + 1; i++) {
         // the first pass only uses the odd rows
         if (pass === 0 && !(i & 1)) continue;
-        rowSum.fill(0);
-        rowSq.fill(0);
-        for (let dy = -r; dy <= r; dy++) {
-            const o = (i + dy + 3) * ww;
+        for (; center < i; center++) {
+            const out = (center - r + 3) * ww, into = (center + r + 4) * ww;
             for (let x = 0; x < ww; x++) {
-                const c = win[o + x];
-                rowSum[x] += c;
-                rowSq[x] += c * c;
+                const o = win[out + x], n = win[into + x];
+                rowSum[x] += n - o;
+                rowSq[x] += n * n - o * o;
             }
         }
+        let a = 0, b = 0;
+        for (let x = 0; x < 2 * r; x++) {
+            a += rowSq[x + 2 - r];
+            b += rowSum[x + 2 - r];
+        }
         for (let j = -1; j < w + 1; j++) {
-            let a = 0, b = 0;
-            for (let dx = -r; dx <= r; dx++) {
-                a += rowSq[j + dx + 3];
-                b += rowSum[j + dx + 3];
-            }
-            a = shiftA ? (a + (1 << (shiftA - 1))) >> shiftA : a;
+            // (the box of j: from j - r to j + r, in the window's columns + 3)
+            a += rowSq[j + r + 3];
+            b += rowSum[j + r + 3];
+            const sumSq = shiftA ? (a + (1 << (shiftA - 1))) >> shiftA : a;
             const dd = shiftB ? (b + (1 << (shiftB - 1))) >> shiftB : b;
-            const p = Math.max(0, a * n - dd * dd);
+            const p = Math.max(0, sumSq * n - dd * dd);
             const z = Math.floor((p * s + (1 << 19)) / (1 << 20));
             const a2 = z >= 255 ? 256 : z === 0 ? 1 : Math.floor(((z << 8) + (z >> 1)) / (z + 1));
             A[(i + 1) * aw + j + 1] = a2;
             B[(i + 1) * aw + j + 1] = Math.floor(((256 - a2) * b * oneOverN + 2048) / 4096);
+            a -= rowSq[j - r + 3];
+            b -= rowSum[j - r + 3];
         }
     }
-    const F = new Int32Array(w * h);
+    const F = scratch(7 + pass, w * h);
     for (let i = 0; i < h; i++) {
         const shift = (pass === 0 && i & 1 ? 4 : 5) + 4, rnd = 1 << (shift - 1);
         const up = i * aw, mid = (i + 1) * aw, down = (i + 2) * aw;

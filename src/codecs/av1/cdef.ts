@@ -146,6 +146,14 @@ function filterBlock(f: Frame, src: Uint16Array[], plane: number, r: number, c: 
     }
     // the taps reach 2 samples around: blocks that far inside the frame need no checks
     if (x0 >= 2 && y0 >= 2 && x0 + w + 2 <= maxX && y0 + h + 2 <= maxY) {
+        // a flat block whose taps are all the same sample stays as it is (every difference is 0): the frame already
+        // holds those samples (flat areas such as alpha planes and backgrounds)
+        flat: {
+            const v = s[y0 * stride + x0];
+            for (let y = y0 - 2; y < y0 + h + 2; y++)
+                for (let o = y * stride + x0 - 2, end = o + w + 4; o < end; o++) if (s[o] !== v) break flat;
+            return;
+        }
         const p0 = offsets[0], p1 = offsets[1], s0 = offsets[2], s1 = offsets[3], s2 = offsets[4], s3 = offsets[5];
         const t0 = priTaps[0], t1 = priTaps[1];
         // constrain by the difference (offset by the largest one)
