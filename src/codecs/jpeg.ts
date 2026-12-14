@@ -80,6 +80,47 @@ export interface DecodeOptions {
     maxPixels?: number;
 }
 
+/**
+ * The frame header's size and the orientation (the first Exif block's, or the first XMP packet's), as decode reads
+ * them: the markers up to the first scan, without decoding anything
+ */
+export function header(data: Uint8Array): { width: number, height: number, orientation: number } {
+    if (data[0] !== 0xff || data[1] !== 0xd8) throw new Error('JPEG: invalid signature');
+    const u16 = (offset: number): number => data[offset] << 8 | data[offset + 1];
+    let pos = 2, width = 0, height = 0;
+    let exif: Uint8Array | undefined, xmp: Uint8Array | undefined;
+    while (pos < data.length) {
+        if (data[pos] !== 0xff) {
+            pos++;
+            continue;
+        }
+        const marker = data[pos + 1];
+        if (marker === 0xff || marker === 0x00 || marker === undefined) {
+            pos++;
+            continue;
+        }
+        pos += 2;
+        if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
+        if (marker === 0xd9 || marker === 0xda) break;
+        const length = u16(pos), start = pos + 2, end = pos + length;
+        if (end > data.length) throw new Error('JPEG: unexpected end of data');
+        // (every SOF but DHT, JPG and DAC; the decoder refuses the lossless, hierarchical and arithmetic ones)
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+            if (width) throw new Error('JPEG: multiple frames are not supported');
+            if (end - start < 6) throw new Error('JPEG: truncated frame header');
+            height = u16(start + 1);
+            width = u16(start + 3);
+        } else if (marker === 0xe1) {
+            if (isExif(data, start, end)) exif ??= data.subarray(start, end);
+            else if (isXMP(data, start, end)) xmp ??= data.subarray(start + XMP_NAMESPACE.length, end);
+        }
+        pos = end;
+    }
+    if (!width) throw new Error('JPEG: missing frame header');
+    if (!height) throw new Error('JPEG: DNL markers are not supported');
+    return { width, height, orientation: metadataOrientation(exif, xmp) };
+}
+
 function clamp8(v: number): number {
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
@@ -199,10 +240,8 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
                 break;
 
             case 0xe1: // APP1: "Exif\0" and the Exif data, or the XMP namespace URI, a zero byte and the XMP packet
-                if (end - start >= 6 && data[start] === 0x45 && data[start + 1] === 0x78 && data[start + 2] === 0x69 && data[start + 3] === 0x66 && data[start + 4] === 0)
-                    exif ??= data.subarray(start, end);
-                else if (end - start > XMP_NAMESPACE.length && XMP_NAMESPACE.every((c, i) => data[start + i] === c))
-                    xmp ??= data.subarray(start + XMP_NAMESPACE.length, end);
+                if (isExif(data, start, end)) exif ??= data.subarray(start, end);
+                else if (isXMP(data, start, end)) xmp ??= data.subarray(start + XMP_NAMESPACE.length, end);
                 break;
 
             case 0xe2: // APP2, "ICC_PROFILE\0", sequence number (from 1), count, data
@@ -263,6 +302,16 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
 
 // the start of an APP1 segment with an XMP packet: its namespace URI and a zero byte
 const XMP_NAMESPACE = Array.from('http://ns.adobe.com/xap/1.0/\0', c => c.charCodeAt(0));
+
+// whether an APP1 segment's data is Exif ("Exif\0" and the Exif data)
+function isExif(data: Uint8Array, start: number, end: number): boolean {
+    return end - start >= 6 && data[start] === 0x45 && data[start + 1] === 0x78 && data[start + 2] === 0x69 && data[start + 3] === 0x66 && data[start + 4] === 0;
+}
+
+// whether an APP1 segment's data is an XMP packet (after the namespace URI and a zero byte)
+function isXMP(data: Uint8Array, start: number, end: number): boolean {
+    return end - start > XMP_NAMESPACE.length && XMP_NAMESPACE.every((c, i) => data[start + i] === c);
+}
 
 function createFrame(progressive: boolean, height: number, width: number, componentData: Uint8Array, available: number): Frame {
     const count = componentData[0];

@@ -788,3 +788,42 @@ async function decodeSequence(d: Uint8Array, moov: Box, maxPixels: number, toneM
     const color = frame(colorTrack);
     return { width: color.width, height: color.height, pixels: await toRgba(color, alphaTrack ? frame(alphaTrack) : null, toneMapping), cicp: [color.primaries, color.transfer] };
 }
+
+/**
+ * The size of the image decode returns, from the boxes: the primary item's ispe after its crop and rotation, or the
+ * first sequence track's sample size (sequences decode as their first frame)
+ */
+export function info(d: Uint8Array): { width: number, height: number } {
+    if (!isAVIF(d)) throw new Error('AVIF: invalid header');
+    let meta: Box | undefined, moov: Box | undefined;
+    for (const box of boxes(d, 0, d.length)) {
+        if (box.type === 'meta') meta = box;
+        else if (box.type === 'moov') moov = box;
+    }
+    const view = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    if (meta) {
+        const { items, primary } = parseMeta(d, meta);
+        const it = items.get(primary);
+        const ispe = it && property(it, 'ispe');
+        if (it && ispe && ispe.end - ispe.start >= 12) {
+            let width = view.getUint32(ispe.start + 4), height = view.getUint32(ispe.start + 8);
+            for (const { box } of it.props) {
+                if (box.type === 'clap') {
+                    const [wN, wD, hN, hD] = [0, 1, 2, 3].map(i => view.getInt32(box.start + i * 4));
+                    if (wD > 0 && hD > 0) [width, height] = [wN / wD, hN / hD];
+                } else if (box.type === 'irot' && d[box.start] & 1) [width, height] = [height, width];
+            }
+            return { width, height };
+        }
+    }
+    if (moov) {
+        for (const trak of boxes(d, moov.start, moov.end)) {
+            if (trak.type !== 'trak') continue;
+            let stsd: Box | undefined = trak;
+            for (const type of ['mdia', 'minf', 'stbl', 'stsd']) stsd = stsd && child(d, stsd, type);
+            const entry = stsd && [...boxes(d, stsd.start + 8, stsd.end)][0];
+            if (entry && entry.type === 'av01') return { width: view.getUint16(entry.start + 24), height: view.getUint16(entry.start + 26) };
+        }
+    }
+    throw new Error('AVIF: no image');
+}

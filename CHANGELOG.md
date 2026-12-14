@@ -4,6 +4,7 @@
 
 ### New
 
+- `ImageType.info(data)` reads an image's format, size and frame count from its headers, without decoding its pixels (microseconds instead of the milliseconds to seconds of a decode): to check an upload's size before decoding it, or to lay out images before they're loaded. The size is the one `Image.decode` returns, with the saved orientation applied, and `frameCount` is the number of frames `Animation.decode` returns. It's `null` for data that isn't an image ImageScript reads, like `ImageType.getType`
 - JPEGs, WebPs and PNGs whose Exif data has no orientation tag (or that have no Exif data) are rotated as the `tiff:Orientation` of their XMP packet says. An Exif orientation tag still wins, even when it is 1. AVIF keeps using its `irot` and `imir` properties only (#93)
 
 ### Fixes

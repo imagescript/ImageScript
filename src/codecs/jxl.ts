@@ -11,7 +11,7 @@ import {
     CS_GRAY, CS_RGB, decodeICC, imageHeader, PRI_BT2100, PRI_CUSTOM, PRI_P3, readICC, TF_DCI, TF_HLG, TF_LINEAR, TF_PQ,
     WP_CUSTOM, WP_DCI, WP_E, type ColourEncoding, type ImageHeader
 } from './jxl/headers.ts';
-import { frameHeader, toc } from './jxl/frame-header.ts';
+import { frameHeader, toc, FRAME_REGULAR, FRAME_SKIP_PROGRESSIVE } from './jxl/frame-header.ts';
 import { decodeFrame, DecoderState, type FrameThreads } from './jxl/frame.ts';
 import { ColorOutput } from './jxl/color.ts';
 import { ToneMapping } from './hdr.ts';
@@ -216,4 +216,32 @@ export async function decodeGainMap(data: Uint8Array, maxPixels: number): Promis
         for await (const { width, height, pixels } of frames(c.subarray(o), maxPixels, 'clamp', 1)) return { width, height, pixels, params };
     }
     return undefined;
+}
+
+/**
+ * The image header's size and orientation, and the number of frames shown (counted like frames() does, from the frame
+ * headers and their tables of contents, skipping the frames' data)
+ */
+export function info(data: Uint8Array): { width: number, height: number, orientation: number, frames: number } {
+    const d = codestream(data);
+    const r = new BitReader(d);
+    const image = imageHeader(r);
+    if (image.colour.wantICC) readICC(r);
+    r.zeroPadToByte();
+    let at = r.bytePosition;
+    if (image.preview) {
+        const pr = new BitReader(d, at);
+        at = toc(pr, frameHeader(pr, { ...image, ...image.preview })).end;
+    }
+    // (regular frames that last, or the last one)
+    let frames = 0;
+    while (at < d.length) {
+        const fr = new BitReader(d, at);
+        const f = frameHeader(fr, image);
+        at = toc(fr, f).end;
+        if ((f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE) && (f.isLast || f.duration !== 0)) frames++;
+        if (f.isLast) break;
+    }
+    if (!frames) throw new Error('JPEG XL: no frame shown');
+    return { width: image.width, height: image.height, orientation: image.orientation, frames };
 }

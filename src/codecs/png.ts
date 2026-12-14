@@ -798,7 +798,7 @@ export async function decode(array: Uint8Array, maxPixels = MAX_PIXELS): Promise
     const { width, height } = p.header;
     checkPixels(width, height, maxPixels);
     const pixels = await decodeImageData(p, p.idat, width, height);
-    return { width, height, pixels, orientation: await orientationOf(p), icc: await profile(p.iccp) };
+    return { width, height, pixels, orientation: orientationOf(p), icc: await profile(p.iccp) };
 }
 
 // an iCCP chunk's profile (a name, the compression method 0, the deflated profile), undefined if it's damaged
@@ -856,7 +856,7 @@ export function isAnimated(array: Uint8Array): boolean {
 export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false, maxPixels = MAX_PIXELS): Promise<{ width: number, height: number, plays: number, frames: AsyncIterable<APNGFrame>, icc?: Uint8Array, orientation: number }> {
     const p = parse(array);
     const { width, height } = p.header;
-    const orientation = await orientationOf(p);
+    const orientation = orientationOf(p);
     // every frame is composited onto a canvas of its own
     checkPixels(width, height, maxPixels, !p.animation || p.animationError || firstFrameOnly ? 1 : Math.max(1, p.frames.length));
 
@@ -950,14 +950,14 @@ const RAW_EXIF = /^Raw profile type (exif|APP1)$/;
 const XMP = 'XML:com.adobe.xmp';
 
 // a PNG's orientation: the eXIf chunk's tag (even when it says 1), or without one the text chunks'
-async function orientationOf(p: { exif: Uint8Array | null, text: Array<{ type: number, chunk: Uint8Array }> }): Promise<number> {
-    return (p.exif ? orientationTag(p.exif) : undefined) ?? await textOrientation(p.text);
+function orientationOf(p: { exif: Uint8Array | null, text: Array<{ type: number, chunk: Uint8Array }> }): number {
+    return (p.exif ? orientationTag(p.exif) : undefined) ?? textOrientation(p.text);
 }
 
 /**
  * Finds the orientation in Exif or XMP text chunks
  */
-async function textOrientation(chunks: Array<{ type: number, chunk: Uint8Array }>): Promise<number> {
+function textOrientation(chunks: Array<{ type: number, chunk: Uint8Array }>): number {
     for (const { type, chunk } of chunks) {
         const separator = chunk.indexOf(0);
         if (separator < 1) continue;
@@ -967,13 +967,13 @@ async function textOrientation(chunks: Array<{ type: number, chunk: Uint8Array }
         let body: Uint8Array;
         try {
             if (type === tEXt) body = chunk.subarray(separator + 1);
-            else if (type === zTXt) body = await decompressAsync(chunk.subarray(separator + 2), 1 << 20);
+            else if (type === zTXt) body = decompress(chunk.subarray(separator + 2), 1 << 20);
             else {
                 // compression flag and method, then language and translated keyword (both null terminated)
                 const language = chunk.indexOf(0, separator + 3);
                 const translated = language < 0 ? -1 : chunk.indexOf(0, language + 1);
                 if (translated < 0) continue;
-                body = chunk[separator + 1] ? await decompressAsync(chunk.subarray(translated + 1), 1 << 20) : chunk.subarray(translated + 1);
+                body = chunk[separator + 1] ? decompress(chunk.subarray(translated + 1), 1 << 20) : chunk.subarray(translated + 1);
             }
         } catch {
             continue;
@@ -1290,3 +1290,14 @@ function createConverter(colorType: number, depth: number, palette: Uint8Array |
     };
 }
 
+/**
+ * The size, the orientation (as decode reads it) and the number of frames (an APNG's, 1 for other PNGs) from the
+ * chunks, without inflating the image data
+ */
+export function info(array: Uint8Array): { width: number, height: number, orientation: number, frames: number } {
+    const p = parse(array);
+    return {
+        width: p.header.width, height: p.header.height, orientation: orientationOf(p),
+        frames: p.animation && !p.animationError ? p.frames.length : 1
+    };
+}

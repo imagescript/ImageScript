@@ -543,3 +543,30 @@ class GIFWriter extends ByteWriter {
     }
 }
 
+/**
+ * The canvas size (the logical screen) and the number of frames (image descriptors), walking the blocks by their
+ * lengths without decompressing anything
+ */
+export function info(data: Uint8Array): { width: number, height: number, frames: number } {
+    if (data.length < 13) throw new Error('GIF: truncated header');
+    const table = (flags: number): number => flags & 0x80 ? 3 << (flags & 7) + 1 : 0;
+    let pos = 13 + table(data[10]), frames = 0;
+    // data sub-blocks: a length byte, then that many bytes, up to a length of 0
+    const skipBlocks = (): void => {
+        while (pos < data.length && data[pos]) pos += data[pos] + 1;
+        pos++;
+    };
+    while (pos < data.length) {
+        if (data[pos] === 0x2c) {
+            frames++;
+            // the image descriptor, its color table, the LZW code size, the data
+            pos += 10 + table(data[pos + 9]) + 1;
+            skipBlocks();
+        } else if (data[pos] === 0x21) {
+            pos += 2;
+            skipBlocks();
+        } else break;
+    }
+    if (!frames) throw new Error('GIF: no frames');
+    return { width: data[6] | data[7] << 8, height: data[8] | data[9] << 8, frames };
+}

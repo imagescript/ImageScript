@@ -705,3 +705,18 @@ export function animationFile(frames: Uint8Array[], width: number, height: numbe
     if (exif) chunks.push(riffChunk('EXIF', exif));
     return riff(chunks);
 }
+
+/** The canvas size, the orientation and the number of frames (ANMF chunks), from the chunks: nothing is decoded */
+export function info(data: Uint8Array): { width: number, height: number, orientation: number, frames: number } {
+    const list = container(data);
+    if (!list.length) throw new Error('WebP: no image data');
+    const orientation = orientationOf(list);
+    const first = list[0];
+    if (first.type === VP8X && first.data.length >= 10)
+        return { width: u24(first.data, 4) + 1, height: u24(first.data, 7) + 1, orientation, frames: (first.data[0] & 2) !== 0 ? Math.max(1, list.filter(c => c.type === ANMF).length) : 1 };
+    if (first.type === VP8L) return { ...vp8l.readHeader(first.data), orientation, frames: 1 };
+    // VP8: a 3-byte frame tag, the start code 9d 01 2a, then 14-bit width and height
+    if (first.type === VP8 && first.data.length >= 10 && first.data[3] === 0x9d && first.data[4] === 0x01 && first.data[5] === 0x2a)
+        return { width: (first.data[6] | first.data[7] << 8) & 0x3fff, height: (first.data[8] | first.data[9] << 8) & 0x3fff, orientation, frames: 1 };
+    throw new Error('WebP: no image data');
+}

@@ -725,3 +725,30 @@ function cmykToRGB(c: number, k: number): number {
     return v < 0 ? 0 : v;
 }
 
+/** The first IFD's ImageWidth, ImageLength and Orientation, as decode reads them */
+export function info(data: Uint8Array): { width: number, height: number, orientation: number } {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let little: boolean;
+    if (data[0] === 0x49 && data[1] === 0x49) little = true;
+    else if (data[0] === 0x4d && data[1] === 0x4d) little = false;
+    else throw new Error('TIFF: invalid byte order');
+    const version = view.getUint16(2, little);
+    if (version !== 42 && version !== 43) throw new Error('TIFF: invalid version');
+    const big = version === 43;
+    const u64 = (offset: number): number => Number(view.getBigUint64(offset, little));
+    const ifd = big ? u64(8) : view.getUint32(4, little);
+    if (ifd + 2 > data.length) throw new Error('TIFF: invalid IFD offset');
+    const count = big ? u64(ifd) : view.getUint16(ifd, little), size = big ? 20 : 12;
+    const tags = new Map<number, number>();
+    for (let i = 0; i < count; i++) {
+        const entry = ifd + (big ? 8 : 2) + i * size;
+        if (entry + size > data.length) break;
+        const type = view.getUint16(entry + 2, little), value = entry + (big ? 12 : 8);
+        // (SHORT, LONG or LONG8, inline: the fields read here have one value)
+        const v = type === 3 ? view.getUint16(value, little) : type === 4 ? view.getUint32(value, little) : type === 16 ? u64(value) : undefined;
+        if (v !== undefined) tags.set(view.getUint16(entry, little), v);
+    }
+    const width = tags.get(256), height = tags.get(257), orientation = tags.get(274) ?? 1;
+    if (!width || !height) throw new Error('TIFF: missing image size');
+    return { width, height, orientation: orientation >= 1 && orientation <= 8 ? orientation : 1 };
+}

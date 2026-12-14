@@ -119,3 +119,12 @@ export function encode(rgba: Uint8Array, width: number, height: number): Uint8Ar
     out[o + 7] = 1;
     return out.slice(0, o + 8);
 }
+
+/** The size from the header */
+export function info(d: Uint8Array): { width: number, height: number } {
+    if (!isQOI(d)) throw new Error('QOI: invalid header');
+    const view = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    const width = view.getUint32(4), height = view.getUint32(8);
+    if (!width || !height) throw new Error(`QOI: invalid dimensions ${width}x${height}`);
+    return { width, height };
+}

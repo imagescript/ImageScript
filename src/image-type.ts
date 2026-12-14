@@ -7,6 +7,7 @@ import { isNetpbm } from './codecs/netpbm.ts';
 import { isHDR } from './codecs/hdr.ts';
 import { isAVIF } from './codecs/avif.ts';
 import { isJXL } from './codecs/jxl.ts';
+import { readHeader, toInfo, type ImageInfo } from './info.ts';
 
 /** Image formats recognized by {@link ImageType.getType} */
 export type ImageTypeName = 'png' | 'jpeg' | 'tiff' | 'gif' | 'webp' | 'avif' | 'jxl' | 'bmp' | 'ico' | 'cur' | 'qoi' | 'pnm' | 'hdr' | 'tga';
@@ -61,6 +62,33 @@ export class ImageType {
         // TGAs have no magic number, they are recognized by a consistent header (or the TGA 2.0 footer)
         if (this.isTGA(view)) return 'tga';
         return null;
+    }
+
+    /**
+     * Reads an image's format, size and frame count from its headers, without decoding its pixels: microseconds
+     * instead of the milliseconds to seconds of a decode, to check an upload's size or plan a layout before decoding
+     * @example
+     * ```ts
+     * const info = ImageType.info(bytes);
+     * if (!info) throw new Error('not an image');
+     * if (info.width * info.height > 50_000_000) throw new Error('too large');
+     * ```
+     * @remarks Only the headers are read: an image whose pixel data is damaged or cut off can have info, and fail to
+     * decode. GIFs, PNGs and WebPs are read to their end for their frame count and orientation (by their block and chunk
+     * lengths, nothing is decompressed but the text chunks of a PNG that can hold its orientation)
+     * @param data The image's data
+     * @return The {@link ImageInfo}, or `null` if the data isn't a format ImageScript reads (like {@link ImageType.getType})
+     * @throws `Error` if the headers are damaged or cut off (the underlying error is its `cause`)
+     */
+    static info(data: BinaryData): ImageInfo | null {
+        const d = bytes(data);
+        const format = ImageType.getType(d);
+        if (!format) return null;
+        try {
+            return toInfo(format, readHeader(format, d));
+        } catch (cause) {
+            throw new Error('ImageType.info: damaged or truncated image header', { cause });
+        }
     }
 
     /**

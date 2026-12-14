@@ -341,3 +341,20 @@ export function encode(rgba: Uint8Array, width: number, height: number): Uint8Ar
     }
     return out;
 }
+
+/**
+ * A bitmap's size from its header, or the JPEG or PNG it holds (whose own size decode returns)
+ * @param ico whether the header is an icon's (its height counts the AND mask too)
+ */
+export function info(d: Uint8Array, o = 14, ico = false): { width: number, height: number } | { embedded: 'jpeg' | 'png', data: Uint8Array } {
+    if (!ico && !isBMP(d)) throw new Error('BMP: invalid header');
+    const header = readInfo(d, o);
+    if (header.compression === BI_JPEG || header.compression === BI_PNG) {
+        const offset = u32(d, 10);
+        const start = !ico && offset >= 26 && offset < d.length ? offset : header.headerEnd;
+        return { embedded: header.compression === BI_JPEG ? 'jpeg' : 'png', data: d.subarray(start) };
+    }
+    const height = ico ? header.height >> 1 : header.height;
+    if (!header.width || !height) throw new Error('BMP: invalid dimensions');
+    return { width: header.width, height };
+}

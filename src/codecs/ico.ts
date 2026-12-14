@@ -1,5 +1,5 @@
 import { MAX_PIXELS } from '../util/limits.ts';
-import { decodeDIB, Decoded } from './bmp.ts';
+import { decodeDIB, Decoded, info as bmpInfo } from './bmp.ts';
 
 // Windows icons and cursors: a directory of images (bitmaps with an AND mask, or PNGs), of which the largest is decoded
 
@@ -19,8 +19,8 @@ export function iconType(d: Uint8Array): 'ico' | 'cur' | null {
     return isPNG(d, offset) || [12, 40, 52, 56, 108, 124].includes(u32(d, offset)) ? u16(d, 2) === 1 ? 'ico' : 'cur' : null;
 }
 
-/** Decodes the largest image of an icon or cursor (of those as large, the one with the most bits per pixel) */
-export function decode(d: Uint8Array, maxPixels = MAX_PIXELS): Decoded {
+/** The largest image of an icon or cursor (of those as large, the one with the most bits per pixel) */
+function largest(d: Uint8Array): Uint8Array {
     if (!iconType(d)) throw new Error('ICO: invalid header');
 
     // the size of every entry inside the data, from its image's header (the directory's can be wrong, 0 is 256)
@@ -43,8 +43,21 @@ export function decode(d: Uint8Array, maxPixels = MAX_PIXELS): Decoded {
         if (!best || area > best.area || area === best.area && bits > best.bits) best = { offset, size, area, bits };
     }
     if (!best) throw new Error('ICO: no image inside the data');
+    return d.subarray(best.offset, best.offset + best.size);
+}
 
-    const data = d.subarray(best.offset, best.offset + best.size);
+/** Decodes the largest image of an icon or cursor (see largest) */
+export function decode(d: Uint8Array, maxPixels = MAX_PIXELS): Decoded {
+    const data = largest(d);
     if (isPNG(data, 0)) return { embedded: 'png', data };
     return decodeDIB(data, 0, null, maxPixels, true);
+}
+
+/** The size of the image decode decodes, or the PNG it is */
+export function info(d: Uint8Array): { width: number, height: number } | { embedded: 'png', data: Uint8Array } {
+    const data = largest(d);
+    if (isPNG(data, 0)) return { embedded: 'png', data };
+    const size = bmpInfo(data, 0, true);
+    if ('embedded' in size) throw new Error('ICO: invalid image');
+    return size;
 }

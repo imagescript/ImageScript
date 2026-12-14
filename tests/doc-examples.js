@@ -1,7 +1,7 @@
 // the @example blocks of the doc comments run: each one against the names the docs use for its inputs (a decoded photo
 // as `image`, an overlay, the bytes of a JPEG, a GIF, a font and a PNG)
 const fs = require('fs');
-const {Image, Frame, Animation, Colors, GainMap} = require('..');
+const {Image, Frame, Animation, Colors, GainMap, ImageType} = require('..');
 
 const panic = msg => {
     console.error(msg);
@@ -44,9 +44,9 @@ function examples(file) {
     for (const example of all) {
         // a fresh image and overlay for each example, which runs in a block of its own (so it can declare its own names)
         const image = small.clone(), overlay = new Image(80, 60).fill((x, y) => Colors.fromRGBA(255, x * 3, y * 4, 200));
-        const names = ['Image', 'Frame', 'Animation', 'Colors', 'GainMap', 'image', 'overlay', ...Object.keys(inputs)];
+        const names = ['Image', 'Frame', 'Animation', 'Colors', 'GainMap', 'ImageType', 'image', 'overlay', ...Object.keys(inputs)];
         try {
-            await new AsyncFunction(...names, `{\n${example.code}\n}`)(Image, Frame, Animation, Colors, GainMap, image, overlay, ...Object.values(inputs));
+            await new AsyncFunction(...names, `{\n${example.code}\n}`)(Image, Frame, Animation, Colors, GainMap, ImageType, image, overlay, ...Object.values(inputs));
         } catch (error) {
             panic(`doc example ${example.file}:${example.line} failed: ${error.stack ?? error}\n${example.code}`);
         }

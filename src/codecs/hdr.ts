@@ -110,11 +110,10 @@ const XYZ_TO_RGB = ((): number[] => {
     return inverse(primaries.map((v, i) => v * scale[i % 3]));
 })();
 
-/** Decodes a Radiance HDR into RGBA */
-export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard'): { width: number, height: number, pixels: Uint8Array } {
+// the header lines up to an empty one, then the resolution: the scan lines along the second axis (the standard
+// -Y height +X width is from the top, left to right); o is where the pixels start
+function readHeader(d: Uint8Array): { o: number, xyz: boolean, sign1: string, axis1: string, sign2: string, lines: number, length: number, width: number, height: number } {
     if (!isHDR(d)) throw new Error('HDR: invalid header');
-
-    // header lines up to an empty one, then the resolution
     let o = 0, xyz = false;
     for (;;) {
         let end = o;
@@ -135,12 +134,24 @@ export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneM
     if (!resolution || resolution[2] === resolution[5]) throw new Error('HDR: invalid resolution');
     o = end + 1;
 
-    // scan lines along the second axis; the standard -Y height +X width is from the top, left to right
     const [, sign1, axis1, n1, sign2, , n2] = resolution;
     const lines = +n1, length = +n2;
-    const columns = axis1 === 'X';
-    const width = columns ? lines : length, height = columns ? length : lines;
+    const width = axis1 === 'X' ? lines : length, height = axis1 === 'X' ? length : lines;
     if (!width || !height) throw new Error(`HDR: invalid dimensions ${width}x${height}`);
+    return { o, xyz, sign1, axis1, sign2, lines, length, width, height };
+}
+
+/** The size from the header */
+export function info(d: Uint8Array): { width: number, height: number } {
+    const { width, height } = readHeader(d);
+    return { width, height };
+}
+
+/** Decodes a Radiance HDR into RGBA */
+export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard'): { width: number, height: number, pixels: Uint8Array } {
+    const { o: start, xyz, sign1, axis1, sign2, lines, length, width, height } = readHeader(d);
+    let o = start;
+    const columns = axis1 === 'X';
     checkPixels(width, height, maxPixels);
 
     const rgb = new Float32Array(width * height * 3);

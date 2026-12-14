@@ -268,3 +268,10 @@ export function encode(rgba: Uint8Array, width: number, height: number, extensio
     for (let i = 0; i < SIGNATURE.length; i++) out[o++] = SIGNATURE.charCodeAt(i);
     return out.slice(0, o);
 }
+
+/** The size from the header */
+export function info(d: Uint8Array): { width: number, height: number } {
+    const h = readHeader(d);
+    if (!h || !isTGA(d)) throw new Error('TGA: invalid header');
+    return { width: h.width, height: h.height };
+}

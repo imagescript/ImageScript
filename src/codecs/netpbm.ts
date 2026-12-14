@@ -69,16 +69,12 @@ function pamHeader(d: Uint8Array): Header {
     return { width: number('WIDTH'), height: number('HEIGHT'), depth: number('DEPTH'), maxval: number('MAXVAL'), tupleType: types.join(' '), data: o };
 }
 
-/** Decodes a Netpbm image into RGBA */
-export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard'): { width: number, height: number, pixels: Uint8Array } {
-    if (!isNetpbm(d)) throw new Error('Netpbm: invalid header');
-    const kind = String.fromCharCode(d[1]);
-    if (kind === 'F' || kind === 'f') return decodePFM(d, kind === 'F' ? 3 : 1, maxPixels, toneMapping);
-
+// the header of a PBM, PGM, PPM (plain and raw) or PAM
+function readHeader(d: Uint8Array, kind: string): Header {
     let header: Header;
-    const reader = new Reader(d, 2);
     if (kind === '7') header = pamHeader(d);
     else {
+        const reader = new Reader(d, 2);
         const width = reader.integer('width'), height = reader.integer('height');
         const bitmap = kind === '1' || kind === '4';
         const maxval = bitmap ? 1 : reader.integer('maxval');
@@ -86,11 +82,33 @@ export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneM
         if (kind >= '4' && reader.o >= d.length) throw new Error('Netpbm: truncated header');
         header = { width, height, depth: kind === '3' || kind === '6' ? 3 : 1, maxval, tupleType: bitmap ? 'PBM' : '', data: reader.o + 1 };
     }
-
     const { width, height, depth, maxval } = header;
     if (!width || !height) throw new Error(`Netpbm: invalid dimensions ${width}x${height}`);
     if (!maxval || maxval > 65535) throw new Error(`Netpbm: invalid maxval ${maxval}`);
     if (depth < 1 || depth > 4) throw new Error(`PAM: unsupported depth ${depth}`);
+    return header;
+}
+
+/** The size from the header */
+export function info(d: Uint8Array): { width: number, height: number } {
+    if (!isNetpbm(d)) throw new Error('Netpbm: invalid header');
+    const kind = String.fromCharCode(d[1]);
+    if (kind === 'F' || kind === 'f') {
+        const { width, height } = pfmHeader(d);
+        return { width, height };
+    }
+    const { width, height } = readHeader(d, kind);
+    return { width, height };
+}
+
+/** Decodes a Netpbm image into RGBA */
+export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard'): { width: number, height: number, pixels: Uint8Array } {
+    if (!isNetpbm(d)) throw new Error('Netpbm: invalid header');
+    const kind = String.fromCharCode(d[1]);
+    if (kind === 'F' || kind === 'f') return decodePFM(d, kind === 'F' ? 3 : 1, maxPixels, toneMapping);
+
+    const header = readHeader(d, kind);
+    const { width, height, depth, maxval } = header;
     checkPixels(width, height, maxPixels);
 
     // the samples, scaled to 8 bits
@@ -142,14 +160,19 @@ export function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneM
 }
 
 // PFM: 32 bit floats, little endian if the scale is negative, rows from the bottom up
-function decodePFM(d: Uint8Array, channels: number, maxPixels: number, toneMapping: ToneMapping): { width: number, height: number, pixels: Uint8Array } {
+// a PFM's size, scale (its sign is the byte order) and where its samples start
+function pfmHeader(d: Uint8Array): { width: number, height: number, scale: number, start: number } {
     const reader = new Reader(d, 2);
     const width = reader.integer('width'), height = reader.integer('height');
     const scale = +reader.token();
     if (!width || !height) throw new Error(`PFM: invalid dimensions ${width}x${height}`);
     if (!Number.isFinite(scale) || !scale) throw new Error('PFM: invalid scale');
+    return { width, height, scale, start: reader.o + 1 };
+}
+
+function decodePFM(d: Uint8Array, channels: number, maxPixels: number, toneMapping: ToneMapping): { width: number, height: number, pixels: Uint8Array } {
+    const { width, height, scale, start } = pfmHeader(d);
     checkPixels(width, height, maxPixels);
-    const start = reader.o + 1;
     if (start + width * height * channels * 4 > d.length) throw new Error('PFM: truncated image data');
 
     const view = new DataView(d.buffer, d.byteOffset + start);
