@@ -12,7 +12,7 @@ import { ImageType } from './image-type.ts';
 import { optimize, OptimizeOptions, OptimizedFrame, Compositor } from './util/optimize.ts';
 import { paletteOptions } from './codecs/quantize.ts';
 import { resolveMetadata, pngText, exifData, gifComments } from './metadata.ts';
-import { shown, scaleFactor, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, boolean, color as checkColor } from './util/options.ts';
+import { shown, scaleFactor, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, sizeHint, boolean, color as checkColor } from './util/options.ts';
 import { MAX_PIXELS, decoding, checkPixels, checkFormatSize } from './util/limits.ts';
 import { AnimationEncoder, webpFrame } from './animation-encoder.ts';
 import { describe } from './util/inspect.ts';
@@ -753,6 +753,7 @@ export class Animation {
         pixelLimit(maxPixels);
         const { toneMapping = 'reinhard' } = options;
         oneOf(toneMapping, TONE_MAPPINGS, 'toneMapping');
+        sizeHint(options.sizeHint);
         return decoding(() => Animation.__decode__(input, options));
     }
 
@@ -851,7 +852,8 @@ export class Animation {
         }
 
         if (type) {
-            const image = await Image.decode(data, { maxPixels, applyOrientation, applyColorProfile, toneMapping, gainMap, threads });
+            // (a JPEG decodes scaled down by the size hint, like with Image.decode)
+            const image = await Image.decode(data, { maxPixels, applyOrientation, applyColorProfile, toneMapping, gainMap, threads, sizeHint: options.sizeHint });
             return new Animation([new Frame(image)], { width: image.width, height: image.height });
         }
         throw new Error('Unsupported image type');

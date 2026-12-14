@@ -60,6 +60,11 @@ interface Component {
     dcTable?: HuffmanTable;
     acTable?: HuffmanTable;
     quantization?: Int32Array;
+    /** the IDCT's output size (8, or 4/2/1 when decoding scaled down, see createFrame) */
+    size: number;
+    /** how much upsampling the component's samples need to reach the output (libjpeg's h/v_expand) */
+    expandH: number;
+    expandV: number;
 }
 
 interface Frame {
@@ -71,6 +76,8 @@ interface Frame {
     vmax: number;
     mcusPerLine: number;
     mcusPerColumn: number;
+    /** whether the chroma upsampling is libjpeg's fancy one (it isn't for 1/8 scale, as in libjpeg) */
+    fancy: boolean;
 }
 
 export interface DecodeOptions {
@@ -78,6 +85,8 @@ export interface DecodeOptions {
     transform?: 'ycc' | 'rgb' | 'cmyk' | null;
     /** the most pixels to decode */
     maxPixels?: number;
+    /** decode at 1/scale of the size (1, 2, 4 or 8), with libjpeg's reduced-size IDCTs */
+    scale?: number;
 }
 
 /**
@@ -138,7 +147,7 @@ function clamp8(v: number): number {
  * @param {{transform?: 'ycc'|'rgb'|'cmyk'}} [options] overrides the color transform detected from JFIF/Adobe markers (used by TIFF)
  * @return {{width: number, height: number, pixels: Uint8Array}}
  */
-export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: DecodeOptions = {}): { width: number, height: number, pixels: Uint8Array, orientation: number, icc?: Uint8Array } {
+export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS, scale = 1 }: DecodeOptions = {}): { width: number, height: number, pixels: Uint8Array, orientation: number, icc?: Uint8Array } {
     if (data[0] !== 0xff || data[1] !== 0xd8) throw new Error('JPEG: invalid signature');
 
     const quantizationTables: Int32Array[] = [];
@@ -225,7 +234,7 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
                 if (end - start < 6) throw new Error('JPEG: truncated frame header');
                 if (data[start] !== 8) throw new Error(`JPEG: ${data[start]}-bit precision is not supported`);
                 checkPixels(u16(start + 3), u16(start + 1), maxPixels);
-                frame = createFrame(marker === 0xc2, u16(start + 1), u16(start + 3), data.subarray(start + 5, end), data.length - end);
+                frame = createFrame(marker === 0xc2, u16(start + 1), u16(start + 3), data.subarray(start + 5, end), data.length - end, scale);
                 break;
             }
 
@@ -297,6 +306,15 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS }: 
     if (!scans) throw new Error('JPEG: no image data (the file is truncated)');
     // (the profile only if no part is missing)
     const icc = profile.length && Array.from(profile).every(Boolean) ? concat(profile) : undefined;
+    if (scale > 1) {
+        // the output size and each component's sample size after scaling (libjpeg's jdiv_round_up)
+        for (const c of frame.components) {
+            c.width = Math.ceil(frame.width * c.h * c.size / (frame.hmax * 8));
+            c.height = Math.ceil(frame.height * c.v * c.size / (frame.vmax * 8));
+        }
+        frame.width = Math.ceil(frame.width / scale);
+        frame.height = Math.ceil(frame.height / scale);
+    }
     return { width: frame.width, height: frame.height, pixels: output(frame, adobe, jfif, transform), orientation: metadataOrientation(exif, xmp), icc };
 }
 
@@ -313,7 +331,7 @@ function isXMP(data: Uint8Array, start: number, end: number): boolean {
     return end - start > XMP_NAMESPACE.length && XMP_NAMESPACE.every((c, i) => data[start + i] === c);
 }
 
-function createFrame(progressive: boolean, height: number, width: number, componentData: Uint8Array, available: number): Frame {
+function createFrame(progressive: boolean, height: number, width: number, componentData: Uint8Array, available: number, scale = 1): Frame {
     const count = componentData[0];
     const sampling: Array<{ id: number, h: number, v: number, tq: number }> = [];
 
@@ -339,11 +357,20 @@ function createFrame(progressive: boolean, height: number, width: number, compon
         if (blocks * 2 > available * 8) throw new Error('JPEG: the scan data is truncated');
     }
 
+    // the smallest IDCT size (libjpeg's min_DCT_scaled_size), and per component the size libjpeg-turbo picks
+    // (jdmaster.c): subsampled chroma gets a larger IDCT instead of upsampling where the factors allow
+    const min = 8 / scale;
+    const sizeOf = (c: { h: number, v: number }): number => {
+        let size = min;
+        while (size < 8 && (hmax * min) % (c.h * size * 2) === 0 && (vmax * min) % (c.v * size * 2) === 0) size *= 2;
+        return size;
+    };
     const components = sampling.map((c): Component => {
         const componentWidth = Math.ceil(width * c.h / hmax);
         const componentHeight = Math.ceil(height * c.v / vmax);
         const blocksPerLineForMcu = mcusPerLine * c.h;
         const blocksPerColumnForMcu = mcusPerColumn * c.v;
+        const size = sizeOf(c);
 
         return {
             ...c,
@@ -356,13 +383,16 @@ function createFrame(progressive: boolean, height: number, width: number, compon
             // progressive scans refine all coefficients, sequential ones are done with a row of MCUs at a time
             coefficients: new Int16Array(blocksPerLineForMcu * (progressive ? blocksPerColumnForMcu : c.v) * 64),
             last: progressive ? new Uint8Array(blocksPerLineForMcu * blocksPerColumnForMcu) : undefined,
-            plane: progressive ? undefined : new Uint8Array(blocksPerLineForMcu * 8 * blocksPerColumnForMcu * 8),
+            plane: progressive ? undefined : new Uint8Array(blocksPerLineForMcu * size * blocksPerColumnForMcu * size),
             done: progressive ? undefined : new Uint8Array(blocksPerColumnForMcu),
-            pred: 0
+            pred: 0,
+            size,
+            expandH: hmax * min / (c.h * size),
+            expandV: vmax * min / (c.v * size)
         };
     });
 
-    return { progressive, width, height, components, hmax, vmax, mcusPerLine, mcusPerColumn };
+    return { progressive, width, height, components, hmax, vmax, mcusPerLine, mcusPerColumn, fancy: min > 1 };
 }
 
 function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array): HuffmanTable {
@@ -1090,16 +1120,16 @@ function decodeProgressive(data: Uint8Array, reader: BitReader, component: Compo
 // a sequential scan's decoded block rows (`count` of them, in the coefficient buffer from its first row) into the
 // component's samples, emptying the buffer for the next ones (blocks only get their nonzero coefficients)
 function render(component: Component, row: number, count: number): void {
-    const { plane, done, coefficients, blocksPerLineForMcu: line } = component;
+    const { plane, done, coefficients, blocksPerLineForMcu: line, size } = component;
     if (!plane || !done) return;
-    const stride = line * 8, workspace = new Int32Array(64);
+    const stride = line * size, workspace = new Int32Array(64), transform = IDCTS[size];
     const quantization = component.quantization || new Int32Array(64);
     for (let r = 0; r < count; r++) {
         const blockRow = row + r;
         // (like rendering all blocks at the end: the ones of the image, not the padding of the last MCUs)
         if (blockRow < component.blocksPerColumn) {
             for (let column = 0; column < component.blocksPerLine; column++)
-                idct(coefficients, (r * line + column) * 64, quantization, workspace, plane, blockRow * 8 * stride + column * 8, stride);
+                transform(coefficients, (r * line + column) * 64, quantization, workspace, plane, blockRow * size * stride + column * size, stride);
             done[blockRow] = 1;
         }
     }
@@ -1239,24 +1269,110 @@ function idct(coefficients: Int16Array, offset: number, quantization: Int32Array
     }
 }
 
+// libjpeg-turbo's reduced-size IDCTs (jidctred.c: jpeg_idct_4x4, 2x2, 1x1): a block straight to 4x4, 2x2 or 1x1
+// samples, for decoding at 1/2, 1/4 and 1/8 of the size. Same constants and rounding, so the output matches djpeg -scale
+const R_0_211164243 = 1730, R_0_509795579 = 4176, R_0_601344887 = 4926, R_0_720959822 = 5906, R_0_765366865 = 6270;
+const R_0_850430095 = 6967, R_0_899976223 = 7373, R_1_061594337 = 8697, R_1_272758580 = 10426, R_1_451774981 = 11893;
+const R_1_847759065 = 15137, R_2_172734803 = 17799, R_2_562915447 = 20995, R_3_624509785 = 29692;
+
+function idct4(coefficients: Int16Array, offset: number, quantization: Int32Array, workspace: Int32Array, out: Uint8Array, outOffset: number, stride: number): void {
+    for (let column = 0; column < 8; column++) {
+        if (column === 4) continue;
+        const c = offset + column;
+        if (coefficients[c + 8] === 0 && coefficients[c + 16] === 0 && coefficients[c + 24] === 0
+            && coefficients[c + 40] === 0 && coefficients[c + 48] === 0 && coefficients[c + 56] === 0) {
+            const dc = coefficients[c] * quantization[column] << PASS1_BITS;
+            workspace[column] = workspace[column + 8] = workspace[column + 16] = workspace[column + 24] = dc;
+            continue;
+        }
+        let tmp0 = coefficients[c] * quantization[column] << CONST_BITS + 1;
+        let tmp2 = coefficients[c + 16] * quantization[column + 16] * R_1_847759065 - coefficients[c + 48] * quantization[column + 48] * R_0_765366865;
+        const tmp10 = tmp0 + tmp2, tmp12 = tmp0 - tmp2;
+        const z1 = coefficients[c + 56] * quantization[column + 56], z2 = coefficients[c + 40] * quantization[column + 40];
+        const z3 = coefficients[c + 24] * quantization[column + 24], z4 = coefficients[c + 8] * quantization[column + 8];
+        tmp0 = -z1 * R_0_211164243 + z2 * R_1_451774981 - z3 * R_2_172734803 + z4 * R_1_061594337;
+        tmp2 = -z1 * R_0_509795579 - z2 * R_0_601344887 + z3 * R_0_899976223 + z4 * R_2_562915447;
+        const n = CONST_BITS - PASS1_BITS + 1, r = 1 << n - 1;
+        workspace[column] = tmp10 + tmp2 + r >> n;
+        workspace[column + 24] = tmp10 - tmp2 + r >> n;
+        workspace[column + 8] = tmp12 + tmp0 + r >> n;
+        workspace[column + 16] = tmp12 - tmp0 + r >> n;
+    }
+    for (let row = 0; row < 4; row++) {
+        const w = row * 8, o = outOffset + row * stride;
+        if (workspace[w + 1] === 0 && workspace[w + 2] === 0 && workspace[w + 3] === 0 && workspace[w + 5] === 0 && workspace[w + 6] === 0 && workspace[w + 7] === 0) {
+            out[o] = out[o + 1] = out[o + 2] = out[o + 3] = clamp8((workspace[w] + (1 << PASS1_BITS + 2) >> PASS1_BITS + 3) + 128);
+            continue;
+        }
+        const tmp0 = workspace[w] << CONST_BITS + 1;
+        const tmp2 = workspace[w + 2] * R_1_847759065 - workspace[w + 6] * R_0_765366865;
+        const tmp10 = tmp0 + tmp2, tmp12 = tmp0 - tmp2;
+        const z1 = workspace[w + 7], z2 = workspace[w + 5], z3 = workspace[w + 3], z4 = workspace[w + 1];
+        const odd0 = -z1 * R_0_211164243 + z2 * R_1_451774981 - z3 * R_2_172734803 + z4 * R_1_061594337;
+        const odd2 = -z1 * R_0_509795579 - z2 * R_0_601344887 + z3 * R_0_899976223 + z4 * R_2_562915447;
+        const n = CONST_BITS + PASS1_BITS + 3 + 1, r = 1 << n - 1;
+        out[o] = clamp8((tmp10 + odd2 + r >> n) + 128);
+        out[o + 3] = clamp8((tmp10 - odd2 + r >> n) + 128);
+        out[o + 1] = clamp8((tmp12 + odd0 + r >> n) + 128);
+        out[o + 2] = clamp8((tmp12 - odd0 + r >> n) + 128);
+    }
+}
+
+function idct2(coefficients: Int16Array, offset: number, quantization: Int32Array, workspace: Int32Array, out: Uint8Array, outOffset: number, stride: number): void {
+    for (let column = 0; column < 8; column++) {
+        if (column === 2 || column === 4 || column === 6) continue;
+        const c = offset + column;
+        if (coefficients[c + 8] === 0 && coefficients[c + 24] === 0 && coefficients[c + 40] === 0 && coefficients[c + 56] === 0) {
+            workspace[column] = workspace[column + 8] = coefficients[c] * quantization[column] << PASS1_BITS;
+            continue;
+        }
+        const tmp10 = coefficients[c] * quantization[column] << CONST_BITS + 2;
+        const tmp0 = -coefficients[c + 56] * quantization[column + 56] * R_0_720959822 + coefficients[c + 40] * quantization[column + 40] * R_0_850430095
+            - coefficients[c + 24] * quantization[column + 24] * R_1_272758580 + coefficients[c + 8] * quantization[column + 8] * R_3_624509785;
+        const n = CONST_BITS - PASS1_BITS + 2, r = 1 << n - 1;
+        workspace[column] = tmp10 + tmp0 + r >> n;
+        workspace[column + 8] = tmp10 - tmp0 + r >> n;
+    }
+    for (let row = 0; row < 2; row++) {
+        const w = row * 8, o = outOffset + row * stride;
+        if (workspace[w + 1] === 0 && workspace[w + 3] === 0 && workspace[w + 5] === 0 && workspace[w + 7] === 0) {
+            out[o] = out[o + 1] = clamp8((workspace[w] + (1 << PASS1_BITS + 2) >> PASS1_BITS + 3) + 128);
+            continue;
+        }
+        const tmp10 = workspace[w] << CONST_BITS + 2;
+        const tmp0 = -workspace[w + 7] * R_0_720959822 + workspace[w + 5] * R_0_850430095 - workspace[w + 3] * R_1_272758580 + workspace[w + 1] * R_3_624509785;
+        const n = CONST_BITS + PASS1_BITS + 3 + 2, r = 1 << n - 1;
+        out[o] = clamp8((tmp10 + tmp0 + r >> n) + 128);
+        out[o + 1] = clamp8((tmp10 - tmp0 + r >> n) + 128);
+    }
+}
+
+function idct1(coefficients: Int16Array, offset: number, quantization: Int32Array, _workspace: Int32Array, out: Uint8Array, outOffset: number): void {
+    out[outOffset] = clamp8((coefficients[offset] * quantization[0] + 4 >> 3) + 128);
+}
+
+type IDCT = typeof idct;
+const IDCTS: Record<number, IDCT> = { 8: idct, 4: idct4, 2: idct2, 1: idct1 };
+
 // runs the IDCT over every block, producing the component's sample plane
 function buildPlane(component: Component): { plane: Uint8Array, stride: number } {
-    const stride = component.blocksPerLineForMcu * 8;
+    const size = component.size, transform = IDCTS[size];
+    const stride = component.blocksPerLineForMcu * size;
     // sequential: already rendered, the rows no scan reached are mid gray (what blocks without coefficients render to)
     if (component.plane && component.done) {
         const { plane, done } = component;
         for (let row = 0; row < component.blocksPerColumn; row++)
-            if (!done[row]) for (let y = row * 8; y < row * 8 + 8; y++) plane.fill(128, y * stride, y * stride + component.blocksPerLine * 8);
+            if (!done[row]) for (let y = row * size; y < row * size + size; y++) plane.fill(128, y * stride, y * stride + component.blocksPerLine * size);
         return { plane, stride };
     }
-    const plane = new Uint8Array(stride * component.blocksPerColumnForMcu * 8);
+    const plane = new Uint8Array(stride * component.blocksPerColumnForMcu * size);
     const workspace = new Int32Array(64);
     // components without any scan data decode to mid gray
     const quantization = component.quantization || new Int32Array(64);
 
     for (let row = 0; row < component.blocksPerColumn; row++)
         for (let column = 0; column < component.blocksPerLine; column++)
-            idct(component.coefficients, (row * component.blocksPerLineForMcu + column) * 64, quantization, workspace, plane, row * 8 * stride + column * 8, stride);
+            transform(component.coefficients, (row * component.blocksPerLineForMcu + column) * 64, quantization, workspace, plane, row * size * stride + column * size, stride);
 
     return { plane, stride };
 }
@@ -1271,12 +1387,12 @@ interface Samples {
 
 function upsample(component: Component, frame: Frame): Samples {
     const { plane, stride } = buildPlane(component);
-    const hf = frame.hmax / component.h;
-    const vf = frame.vmax / component.v;
+    const hf = component.expandH;
+    const vf = component.expandV;
     const w = component.width, h = component.height;
     const W = Math.ceil(w * hf);
     const out = new Uint8Array(W);
-    const fancy = w > 2;
+    const fancy = frame.fancy && w > 2;
 
     if (hf === 1 && vf === 1) return { samples: plane, stride };
 
@@ -1343,9 +1459,9 @@ function upsample(component: Component, frame: Frame): Samples {
 }
 
 /** Whether the luma is at full resolution and both chroma planes have half its width, and its height or half of it */
-function subsampledChroma({ components, hmax, vmax }: Frame): boolean {
+function subsampledChroma({ components, fancy }: Frame): boolean {
     const [y, cb, cr] = components;
-    return y.h === hmax && y.v === vmax && cb.h === cr.h && cb.v === cr.v && hmax === 2 * cb.h && (vmax === cb.v || vmax === 2 * cb.v)
+    return fancy && y.expandH === 1 && y.expandV === 1 && cb.expandH === cr.expandH && cb.expandV === cr.expandV && cb.expandH === 2 && (cb.expandV === 1 || cb.expandV === 2)
         // (narrower chroma is replicated, see upsample)
         && cb.width > 2 && cr.width > 2;
 }
@@ -1359,7 +1475,7 @@ function convertSubsampled(frame: Frame, pixels: Uint8Array): void {
     const luma = buildPlane(components[0]), blue = buildPlane(components[1]), red = buildPlane(components[2]);
     const Y = luma.plane, B = blue.plane, R = red.plane;
     const cw = components[1].width, ch = components[1].height, stride = blue.stride;
-    const vertical = frame.vmax === 2 * components[1].v;
+    const vertical = components[1].expandV === 2;
     const words = new Uint32Array(pixels.buffer, pixels.byteOffset, width * height);
 
     const pixel = (a: number, b: number, c: number): number =>

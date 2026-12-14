@@ -29,7 +29,7 @@ import { encode as utf8 } from './util/utf8.ts';
 import { resample, BOX, TRIANGLE, CUBIC, type Region } from './util/resample.ts';
 import { gaussianBlur, boxBlurRGBA, premultiply, unpremultiply } from './util/blur.ts';
 import { Colors, wrapHue, hue2rgb } from './colors.ts';
-import { allocate, scaleFactor, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
+import { allocate, scaleFactor, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
 import { MAX_PIXELS, LimitError, decoding, checkGrowth, checkFormatSize } from './util/limits.ts';
 import { GainMap } from './gainmap.ts';
 import * as gain from './util/gain.ts';
@@ -706,6 +706,31 @@ export interface DecodeOptions {
      * @defaultValue The available processors, up to 8 (one in runtimes that cannot share memory between workers)
      */
     threads?: number;
+    /**
+     * The size the image is needed at, so a decoder that can decode at a smaller size does, which takes a fraction of the
+     * time and memory: for thumbnails and previews. A JPEG decodes straight to 1/2, 1/4 or 1/8 of its size, the smallest
+     * of those that is still at least `width` wide and `height` high; {@link Image.resize} the result to the exact size.
+     * A side that is left out doesn't limit the size (without either, nothing is scaled). Other formats, and JPEGs that
+     * aren't large enough, decode at their full size. The size is the one the image shows at, with the orientation
+     * applied, like {@link Image.resize}'s
+     * @example
+     * ```ts
+     * const image = await Image.decode(bytes, { sizeHint: { width: 400 } });
+     * const thumbnail = image.resize({ width: 400 }); // exactly 400 wide
+     * ```
+     * @remarks The pixels are the same as libjpeg's at that scale (`djpeg -scale 1/2`, `1/4` or `1/8`).
+     * {@link DecodeOptions.maxPixels} still counts the full size, and a gain map is scaled down with the image
+     * @defaultValue None: the full size
+     */
+    sizeHint?: SizeHint;
+}
+
+/** The size of {@link DecodeOptions.sizeHint}: a decoded image that can be smaller is at least this large */
+export interface SizeHint {
+    /** The width the image is needed at, at least 1. Without it, the width doesn't limit the size */
+    width?: number;
+    /** The height the image is needed at, at least 1. Without it, the height doesn't limit the size */
+    height?: number;
 }
 
 /** Options of {@link Image.encodeJXL} */
@@ -3018,6 +3043,7 @@ export class Image {
     static async decode(input: BinaryData, options: DecodeOptions = {}): Promise<Image> {
         checkOptions(options, 'Image.decode(data, { maxPixels: 1e8 })');
         const { applyOrientation = true, applyColorProfile = true, maxPixels = MAX_PIXELS, toneMapping = 'reinhard', threads = defaultThreads(), gainMap = true } = options;
+        const hint = sizeHint(options.sizeHint);
         checkThreads(threads);
         pixelLimit(maxPixels);
         oneOf(toneMapping, TONE_MAPPINGS, 'toneMapping');
@@ -3027,9 +3053,16 @@ export class Image {
         const data = view(input);
         const dataView = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
+        // (a JPEG decoded scaled down: its full size, to scale its gain map alike)
+        let fullSize = null as { width: number, height: number } | null;
         const decoded: { width: number, height: number, pixels: Uint8Array, orientation?: number, icc?: Uint8Array, cicp?: [number, number], colorSpace?: jxl.ColorSpace, gainMap?: avif.DecodedGainMap } = await decoding(() => {
             if (ImageType.isPNG(dataView)) return png.decode(data, maxPixels);
-            if (ImageType.isJPEG(dataView)) return jpeg.decode(data, { maxPixels });
+            if (ImageType.isJPEG(dataView)) {
+                const scale = hint ? jpegScale(data, applyOrientation, hint) : 1;
+                const result = jpeg.decode(data, { maxPixels, scale });
+                if (scale > 1) fullSize = jpeg.header(data);
+                return result;
+            }
             if (ImageType.isTIFF(dataView)) return tiff.decode(data, maxPixels);
             if (ImageType.isWebP(dataView)) {
                 if (!webp.isAnimated(data)) return webp.decode(data, maxPixels);
@@ -3079,6 +3112,8 @@ export class Image {
                 const found = gainMapCodec.find(data);
                 const size = found && gainMapCodec.dimensions(found.map);
                 if (found && size && size.width * size.height <= maxPixels) image.__gain_map__ = GainMap.__from_jpeg__(found.map, found.params, found.apple, maxPixels);
+                // (scaled down like the image, as resize does)
+                if (fullSize && image.__gain_map__) image.__gain_map__.__rescale__(fullSize.width, fullSize.height, image.width, image.height);
             } catch {
                 image.__gain_map__ = null;
             }
@@ -3565,3 +3600,12 @@ function distanceTransform(f: Float64Array, n: number, d: Float64Array, v: Int32
 }
 
 describe(Image, image => ({ width: image.width, height: image.height }));
+
+// the largest JPEG scale-down (2, 4 or 8) whose size is still at least the hint's, in the orientation the image shows in
+function jpegScale(data: Uint8Array, applyOrientation: boolean, hint: SizeHint): number {
+    const { width: stored, height: storedHeight, orientation } = jpeg.header(data);
+    const swap = applyOrientation && orientation >= 5;
+    const width = swap ? storedHeight : stored, height = swap ? stored : storedHeight;
+    for (const scale of [8, 4, 2]) if (Math.ceil(width / scale) >= (hint.width ?? 1) && Math.ceil(height / scale) >= (hint.height ?? 1)) return scale;
+    return 1;
+}

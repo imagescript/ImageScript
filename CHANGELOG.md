@@ -5,6 +5,7 @@
 ### New
 
 - `ImageType.info(data)` reads an image's format, size and frame count from its headers, without decoding its pixels (microseconds instead of the milliseconds to seconds of a decode): to check an upload's size before decoding it, or to lay out images before they're loaded. The size is the one `Image.decode` returns, with the saved orientation applied, and `frameCount` is the number of frames `Animation.decode` returns. It's `null` for data that isn't an image ImageScript reads, like `ImageType.getType`
+- `Image.decode`, `Animation.decode` and `decode` take `sizeHint: { width, height }`, the size the image is needed at: a JPEG decodes straight to 1/2, 1/4 or 1/8 of its size, the smallest of those that is still at least that large, for thumbnails and previews. The pixels are the same as libjpeg-turbo's `djpeg -scale` writes. A 400 px wide thumbnail of a 12 or 18 megapixel photo (decoded with the hint, then resized) takes 114 to 119 instead of 393 to 530 ms, with 79 to 98 instead of 213 to 232 MB of memory at the peak. Other formats decode at their full size
 - JPEGs, WebPs and PNGs whose Exif data has no orientation tag (or that have no Exif data) are rotated as the `tiff:Orientation` of their XMP packet says. An Exif orientation tag still wins, even when it is 1. AVIF keeps using its `irot` and `imir` properties only (#93)
 
 ### Fixes

@@ -285,3 +285,21 @@ export function color(value: number, name = 'color'): number {
     if (!Number.isInteger(number) || number < -0x80000000 || number > 0xffffffff) throw new RangeError(`${name} must be an integer from -2147483648 to 4294967295, like 0xrrggbbaa, not ${value}`);
     return number >>> 0;
 }
+
+/**
+ * The decode option sizeHint: undefined, or an object with a width and/or height in pixels (the whole part), else a
+ * TypeError or RangeError naming the option; null without a size
+ */
+export function sizeHint(value: unknown): { width?: number, height?: number } | null {
+    if (value === undefined) return null;
+    if (!isOptions(value)) throw new TypeError(`sizeHint must be an object like { width: 400 }, not ${shown(value)}`);
+    const { width, height } = value as { width?: unknown, height?: unknown };
+    const side = (v: unknown, name: string): number | undefined => {
+        if (v === undefined) return undefined;
+        checkNumber(v, name);
+        return pixels(v as number, name);
+    };
+    const hint = { width: side(width, 'sizeHint.width'), height: side(height, 'sizeHint.height') };
+    // (without either side, nothing to decode at: the full size)
+    return hint.width === undefined && hint.height === undefined ? null : hint;
+}
