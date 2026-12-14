@@ -807,7 +807,7 @@ async function profile(chunk: Uint8Array | null): Promise<Uint8Array | undefined
     const separator = chunk.indexOf(0);
     if (separator < 1 || separator > 79 || chunk[separator + 1] !== 0) return undefined;
     try {
-        return await decompressAsync(chunk.subarray(separator + 2), 1 << 26);
+        return await decompressAsync(chunk.subarray(separator + 2), 1 << 26, false);
     } catch {
         return undefined;
     }

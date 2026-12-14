@@ -655,11 +655,11 @@ export function gunzip(data: Uint8Array, limit: number): Uint8Array {
 type NodeCallback = (error: Error | null, result: Uint8Array) => void;
 
 interface NodeZlib {
-    deflateSync(data: Uint8Array, options: { level: number }): Uint8Array;
-    deflate?(data: Uint8Array, options: { level: number }, callback: NodeCallback): void;
-    deflateRaw?(data: Uint8Array, options: { level: number, dictionary?: Uint8Array, finishFlush: number }, callback: NodeCallback): void;
+    deflateSync(data: Uint8Array, options: { level: number, chunkSize: number }): Uint8Array;
+    deflate?(data: Uint8Array, options: { level: number, chunkSize: number }, callback: NodeCallback): void;
+    deflateRaw?(data: Uint8Array, options: { level: number, chunkSize: number, dictionary?: Uint8Array, finishFlush: number }, callback: NodeCallback): void;
     crc32?(data: Uint8Array): number;
-    inflateSync(data: Uint8Array, options: { maxOutputLength: number, finishFlush: number }): Uint8Array;
+    inflateSync(data: Uint8Array, options: { maxOutputLength: number, finishFlush: number, chunkSize: number }): Uint8Array;
     constants: { Z_SYNC_FLUSH: number, Z_FINISH: number };
 }
 
@@ -688,13 +688,17 @@ export const nodeZlib = ((): NodeZlib | null => {
 // plain Uint8Array view of a node Buffer
 const plain = (buffer: Uint8Array): Uint8Array => new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 
+// node:zlib's output chunk size for deflating `length` bytes: its default of 16 KiB makes a large output out of many
+// chunks it then copies together, so larger data gets larger chunks (a quarter of the data, up to 1 MiB)
+const deflateChunk = (length: number): number => Math.min(1 << 20, Math.max(1 << 14, length >>> 2));
+
 /**
  * Compresses data into a zlib stream, with the runtime's native zlib when available
  * @param level compression level 0-9
  */
 export async function compressAsync(data: Uint8Array, level: number): Promise<Uint8Array> {
     level = Math.min(9, Math.max(0, level | 0));
-    if (nodeZlib) return plain(nodeZlib.deflateSync(data, { level }));
+    if (nodeZlib) return plain(nodeZlib.deflateSync(data, { level, chunkSize: deflateChunk(data.length) }));
     // CompressionStream has a fixed level (zlib's default 6): used for levels 1-6, where it is faster than the JS
     // deflate; storing (0) and the higher levels stay with the JS one
     if (NativeCompression && NativeBlob && level >= 1 && level <= 6) {
@@ -749,7 +753,7 @@ export async function compressParallel(data: Uint8Array, level: number, threads 
 
     if (data.length < 2 * PIECE) {
         fill?.(0, data.length);
-        return new Promise((resolve, reject) => zlib.deflate?.(data, { level }, done(resolve, reject)));
+        return new Promise((resolve, reject) => zlib.deflate?.(data, { level, chunkSize: deflateChunk(data.length) }, done(resolve, reject)));
     }
 
     const count = Math.ceil(data.length / PIECE);
@@ -764,7 +768,7 @@ export async function compressParallel(data: Uint8Array, level: number, threads 
     const pieces = await limited(count, threads, i => {
         const start = i * PIECE;
         make(Math.min(data.length, start + PIECE));
-        const options: { level: number, dictionary?: Uint8Array, finishFlush: number } = { level, finishFlush: i === count - 1 ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH };
+        const options: { level: number, chunkSize: number, dictionary?: Uint8Array, finishFlush: number } = { level, chunkSize: deflateChunk(PIECE), finishFlush: i === count - 1 ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH };
         if (i) options.dictionary = data.subarray(start - WINDOW, start);
         return new Promise<Uint8Array>((resolve, reject) => zlib.deflateRaw?.(data.subarray(start, start + PIECE), options, done(resolve, reject)));
     });
@@ -790,12 +794,15 @@ export async function compressParallel(data: Uint8Array, level: number, threads 
 
 /**
  * Decompresses a zlib stream into at most limit bytes, using the runtime's native zlib when available
+ * @param expected whether the data is expected to inflate to `limit` bytes (image data of a known size): node:zlib
+ * then inflates into one buffer of that size instead of 16 KiB chunks it copies together
  */
-export async function decompressAsync(data: Uint8Array, limit: number): Promise<Uint8Array> {
+export async function decompressAsync(data: Uint8Array, limit: number, expected = true): Promise<Uint8Array> {
     if (nodeZlib) {
         try {
             // a sync flush tolerates truncated streams, the output limit protects against zip bombs
-            return plain(nodeZlib.inflateSync(data, { maxOutputLength: limit, finishFlush: nodeZlib.constants.Z_SYNC_FLUSH }));
+            const chunkSize = expected ? Math.max(1 << 14, Math.min(limit + 1, 1 << 30)) : 1 << 14;
+            return plain(nodeZlib.inflateSync(data, { maxOutputLength: limit, finishFlush: nodeZlib.constants.Z_SYNC_FLUSH, chunkSize }));
         } catch {
             // e.g. more data than expected, handled below
         }
