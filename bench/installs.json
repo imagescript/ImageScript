@@ -5,18 +5,18 @@
     "packages": 1
   },
   "Jimp": {
-    "package": "jimp@2.2.2",
-    "bytes": 35863555,
-    "packages": 72
+    "package": "jimp@2.3.1",
+    "bytes": 17951645,
+    "packages": 60
   },
   "image-js": {
     "package": "image-js@1.7.1",
-    "bytes": 47902840,
+    "bytes": 47903062,
     "packages": 55
   },
   "PureJsImage": {
-    "package": "purejsimage@0.19.0",
-    "bytes": 9559364,
+    "package": "purejsimage@0.23.0",
+    "bytes": 11553863,
     "packages": 1
   },
   "Photon": {
