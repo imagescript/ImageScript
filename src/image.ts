@@ -30,6 +30,7 @@ import { resample, BOX, TRIANGLE, CUBIC, type Region } from './util/resample.ts'
 import { gaussianBlur, boxBlurRGBA, premultiply, unpremultiply } from './util/blur.ts';
 import { Colors, wrapHue, hue2rgb } from './colors.ts';
 import { allocate, scaleFactor, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
+import { orientPixels } from './util/orient.ts';
 import { MAX_PIXELS, LimitError, decoding, checkGrowth, checkFormatSize } from './util/limits.ts';
 import { GainMap } from './gainmap.ts';
 import * as gain from './util/gain.ts';
@@ -2523,15 +2524,8 @@ export class Image {
         // right angles are exact pixel permutations
         if (angle === 90 || angle === 180 || angle === 270) {
             const out = new Image(angle === 180 ? width : height, angle === 180 ? height : width);
-            const dst = out.__u32__;
-
-            for (let y = 0; y < height; y++)
-                for (let x = 0; x < width; x++) {
-                    const i = src[y * width + x];
-                    if (angle === 90) dst[(width - 1 - x) * height + y] = i;
-                    else if (angle === 180) dst[(height - 1 - y) * width + width - 1 - x] = i;
-                    else dst[x * height + height - 1 - y] = i;
-                }
+            // (as the orientations that turn: 8 counterclockwise, 3 half a turn, 6 clockwise)
+            orientPixels(src, width, height, angle === 90 ? 8 : angle === 180 ? 3 : 6, out.__u32__);
 
             if (!expand && out.width !== width) {
                 // (without `expand` the image keeps its size: the turned image is centered in it, what doesn't fit is cut off)
@@ -3149,25 +3143,7 @@ export class Image {
         const w = this.width, h = this.height;
         const swap = orientation >= 5;
         const out = new Image(swap ? h : w, swap ? w : h);
-        const src = this.__u32__, dst = out.__u32__;
-        const ow = out.width, oh = out.height;
-
-        // source pixel of every output pixel (X, Y)
-        for (let Y = 0; Y < oh; Y++) {
-            for (let X = 0; X < ow; X++) {
-                let x: number, y: number;
-                switch (orientation) {
-                    case 2: x = w - 1 - X; y = Y; break; // mirrored horizontally
-                    case 3: x = w - 1 - X; y = h - 1 - Y; break; // rotated 180
-                    case 4: x = X; y = h - 1 - Y; break; // mirrored vertically
-                    case 5: x = Y; y = X; break; // transposed
-                    case 6: x = Y; y = h - 1 - X; break; // needs a 90 degree clockwise rotation
-                    case 7: x = w - 1 - Y; y = h - 1 - X; break; // transversed
-                    default: x = w - 1 - Y; y = X; break; // 8, needs a 90 degree counterclockwise rotation
-                }
-                dst[Y * ow + X] = src[y * w + x];
-            }
-        }
+        orientPixels(this.__u32__, w, h, orientation, out.__u32__);
 
         return this.__apply__(out);
     }
