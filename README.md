@@ -96,6 +96,11 @@ lookup-table profiles are left unchanged.
 
 Supported image operations preserve gain maps; editing pixels directly with `image.bitmap` or `setPixelAt()` does not.
 
+[`ImageType.info()`](https://imagescript.dev/classes/ImageType.html#info) reads an image's format, size and frame count
+from its headers, without decoding it. For thumbnails, the
+[`sizeHint`](https://imagescript.dev/interfaces/DecodeOptions.html#sizehint) decode option decodes a large JPEG
+straight to 1/2, 1/4 or 1/8 of its size, in a fraction of the time and memory.
+
 - [Text rendering](https://imagescript.dev/classes/Image.html#rendertext) with TrueType, OpenType and WOFF fonts
   (not WOFF2; some OpenType outline formats are unsupported): right-to-left text and scripts where letters connect or
   combine, plus color emoji and variable TrueType fonts

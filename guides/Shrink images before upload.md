@@ -17,11 +17,16 @@ below is all it takes:
 <img id="preview" alt="" style="max-width: 100%">
 
 <script type="module">
-import { Image, LimitError } from 'https://cdn.jsdelivr.net/npm/imagescript@4/+esm';
+import { Image, ImageType, LimitError } from 'https://cdn.jsdelivr.net/npm/imagescript@4/+esm';
 
 // the image's longest side becomes at most `maxSize` pixels; the result is a WebP file
 async function shrink(file, { maxSize = 1600, quality = 80 } = {}) {
-  const image = await Image.decode(await file.arrayBuffer()); // turns the picture upright, as the Exif data says
+  const bytes = await file.arrayBuffer();
+  // the size the picture shows at, from its headers (null if it isn't an image: decode() then says why), so a large
+  // JPEG can be decoded straight to 1/2, 1/4 or 1/8 of its size, with its longest side still at least `maxSize`
+  const info = ImageType.info(bytes);
+  const sizeHint = !info || info.width >= info.height ? { width: maxSize } : { height: maxSize };
+  const image = await Image.decode(bytes, { sizeHint }); // turns the picture upright, as the Exif data says
   if (Math.max(image.width, image.height) > maxSize) {
     image.resize({ width: maxSize, height: maxSize, fit: 'inside' });
   }
@@ -62,6 +67,9 @@ photo shows the size before and after and the result; the commented `fetch()` is
   as WebP and JPEG, though AVIF takes several seconds for a photo, so it suits a worker or a server better.
 - **Metadata that stays out.** The result carries none of the photo's Exif data (location, camera, time). The only
   metadata is the name of the software, `ImageScript`, which `metadata: { software: null }` leaves out.
+- **Less work for large photos.** With the `sizeHint`, a 12-megapixel JPEG decodes at half its size (a 48-megapixel
+  one at a quarter), which takes a fraction of the time and memory of decoding it whole; `resize()` then brings it to
+  the exact size. Other formats decode at their full size.
 - **Limits that protect the page.** A file whose pixels would not fit in memory throws a `LimitError` before it is
   decoded (`maxPixels`, 16383 × 16383 by default), so an enormous image can't freeze the tab.
 
@@ -69,7 +77,7 @@ photo shows the size before and after and the result; the commented `fetch()` is
 
 Decoding, resizing and encoding a 12-megapixel photo takes about a second of CPU time on a desktop (longer on a phone),
 and the page above does it on the main thread, so it stops reacting for that long. For anything beyond a demo, run the
-work in a worker, as below. The script is about 1.05 MB (438 kB compressed) and the browser keeps it after the first visit.
+work in a worker, as below. The script is about 1.2 MB (about 400 kB as jsDelivr sends it, compressed) and the browser keeps it after the first visit.
 
 ## In a worker
 
@@ -77,10 +85,12 @@ With a bundler (Vite, webpack, esbuild), the work moves off the main thread:
 
 ```js
 // shrink.worker.js
-import { Image } from 'imagescript';
+import { Image, ImageType } from 'imagescript';
 
 self.onmessage = async ({ data: { buffer, maxSize, quality } }) => {
-  const image = await Image.decode(buffer);
+  const info = ImageType.info(buffer);
+  const sizeHint = !info || info.width >= info.height ? { width: maxSize } : { height: maxSize };
+  const image = await Image.decode(buffer, { sizeHint });
   if (Math.max(image.width, image.height) > maxSize) {
     image.resize({ width: maxSize, height: maxSize, fit: 'inside' });
   }

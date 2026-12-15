@@ -13,19 +13,19 @@ results aren't identical, the difference is described.
 
 ## Why switch
 
-From the [benchmark](https://github.com/imagescript/ImageScript/blob/master/bench/README.md) (ImageScript 4.2.1 and
-Jimp 2.2.2 on a GitHub Actions runner, a 1920×1080 photo):
+From the [benchmark](https://github.com/imagescript/ImageScript/blob/master/bench/README.md) (ImageScript 4.3.0 and
+Jimp 2.3.1 on a GitHub Actions runner, a 1920×1080 photo):
 
 | | ImageScript | Jimp |
 |---|--:|--:|
-| decode JPEG | 53 ms | 64 ms |
-| encode JPEG (quality 80) | 69 ms | 291 ms |
-| encode PNG | 113 ms | 202 ms |
-| resize to half, bicubic | 48 ms | 85 ms |
-| rotate by 30° | 42 ms | 419 ms |
-| gaussian blur (radius 5) | 73 ms | 643 ms |
-| brightness and contrast | 13 ms | 314 ms |
-| install size | 2.7 MB, 1 package | 35.8 MB, 72 packages |
+| decode JPEG | 43 ms | 50 ms |
+| encode JPEG (quality 80) | 51 ms | 244 ms |
+| encode PNG | 94 ms | 157 ms |
+| resize to half, bicubic | 40 ms | 68 ms |
+| rotate by 30° | 33 ms | 338 ms |
+| gaussian blur (radius 5) | 63 ms | 508 ms |
+| brightness and contrast | 10 ms | 252 ms |
+| install size | 2.7 MB, 1 package | 18.0 MB, 60 packages |
 
 Apart from speed:
 
@@ -73,7 +73,7 @@ await writeFile('output.png', await image.resize({ width: 256 }).encodePNG());
 
 {@link Image.decode} gives the first frame of an animation; the global
 {@link decode} gives an `Animation` for animated files and an `Image` otherwise. Both apply the
-Exif orientation and convert embedded color profiles to sRGB by default.
+saved orientation (Exif, or XMP without an Exif tag) and convert embedded color profiles to sRGB by default.
 
 ## Resizing and cropping
 
@@ -127,7 +127,7 @@ Jimp's `rotate()` turns counterclockwise, ImageScript's turns clockwise (like CS
 | `fisheye()` | `fisheye()` (the option is `strength`, not `radius`) |
 
 `blur(r)` is a gaussian blur with `r` as its standard deviation, like CSS' `blur()`, and takes about as long at any
-radius. Its result is close to Jimp's `blur(r)`, which is about 10 times slower on a 1920×1080 photo; Jimp's
+radius. Its result is close to Jimp's `blur(r)`, which is about 8 times slower on a 1920×1080 photo; Jimp's
 `gaussian(r)` looks similar again and slows down with the square of the radius.
 
 ImageScript's other adjustments: {@link Image.saturation | saturation},

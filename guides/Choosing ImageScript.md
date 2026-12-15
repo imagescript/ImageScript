@@ -22,7 +22,7 @@ when you depend on it.
 ## When something else fits better
 
 - **A busy Node.js server that only resizes photos:** [sharp](https://sharp.pixelplumbing.com) (libvips) is faster,
-  3.5 to 4.5 times for JPEG decoding and encoding and for bicubic resizing in the
+  3.4 to 4.3 times for JPEG decoding and encoding and for bicubic resizing in the
   [benchmark](https://github.com/imagescript/ImageScript/blob/master/bench/README.md), and it processes large images
   in pieces instead of holding them in memory. Use it where native modules install without trouble and throughput matters most.
 - **Code written for the Canvas API:** [@napi-rs/canvas](https://github.com/Brooooooklyn/canvas) or the browser's own

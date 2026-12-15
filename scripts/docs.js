@@ -16,7 +16,7 @@ fs.rmSync(out, { recursive: true, force: true });
 execFileSync(process.execPath, [typedoc, ...process.argv.slice(2)], { cwd: root, stdio: 'inherit' });
 
 const site = 'https://imagescript.dev/';
-const description = 'Decode, resize, edit and encode PNG, JPEG, WebP, AVIF and GIF in pure TypeScript. No dependencies; runs on Node.js, Deno, Bun, browsers and edge runtimes.';
+const description = 'Decode, resize, edit and encode PNG, JPEG, WebP, AVIF, JPEG XL and GIF in pure TypeScript. No dependencies; runs on Node.js, Deno, Bun, browsers and edge runtimes.';
 for (const file of ['favicon.ico', 'apple-touch-icon.png', 'social-preview.png'])
     fs.copyFileSync(path.join(root, 'media', file), path.join(out, file));
 
