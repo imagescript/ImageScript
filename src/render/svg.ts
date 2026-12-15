@@ -48,6 +48,8 @@ const SVG_ELEMENTS = new Set(['a', 'altGlyph', 'altGlyphDef', 'altGlyphItem', 'a
     'missing-glyph', 'mpath', 'path', 'pattern', 'polygon', 'polyline', 'radialGradient', 'rect', 'script', 'set', 'stop', 'style', 'svg', 'switch',
     'symbol', 'text', 'textPath', 'title', 'tref', 'tspan', 'use', 'view', 'vkern']);
 
+// elements that are only rendered where they are referenced
+const NOT_RENDERED = new Set(['defs', 'symbol', 'clipPath', 'mask', 'marker', 'pattern', 'linearGradient', 'radialGradient', 'filter', 'style', 'title', 'desc', 'metadata']);
 const SWITCHABLE = new Set(['svg', 'g', 'a', 'switch', 'use', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'foreignObject']);
 
 const PROPERTIES = new Set([...INHERITED, 'opacity', 'display', 'clip-path', 'mask', 'stop-color', 'stop-opacity', 'transform', 'transform-origin', 'filter', 'flood-color',
@@ -2506,7 +2508,35 @@ class Document {
 
     groupBoundingBox(node: XNode, viewport: Viewport, matrix: Matrix = [1, 0, 0, 1, 0, 0]): BBox | null {
         let box: BBox | null = null;
-        const visit = (n: XNode, matrix: Matrix): void => {
+        let depth = 0;
+        const visit = (n: XNode, matrix: Matrix, viewport: Viewport): void => {
+            // (a use counts with the content it references, placed as it is rendered)
+            if (n.name === 'use') {
+                const target = this.reference(this.href(n));
+                if (!target || depth > 24) return;
+                for (let p: XNode | undefined = n; p; p = p.parent) if (p === target) return;
+                if (target.name !== 'symbol' && target.name !== 'svg' && this.styleOf(target).display === 'none') return;
+                const at = multiply(matrix, [1, 0, 0, 1, parseLength(n.attrs.x, viewport, 16, 'x'), parseLength(n.attrs.y, viewport, 16, 'y')]);
+                depth++;
+                if (target.name === 'symbol' || target.name === 'svg') {
+                    if (this.styleOf(target).display !== 'none') {
+                        const width = n.attrs.width !== undefined ? parseLength(n.attrs.width, viewport, 16, 'x')
+                            : target.attrs.width !== undefined ? parseLength(target.attrs.width, viewport, 16, 'x') : viewport.width;
+                        const height = n.attrs.height !== undefined ? parseLength(n.attrs.height, viewport, 16, 'y')
+                            : target.attrs.height !== undefined ? parseLength(target.attrs.height, viewport, 16, 'y') : viewport.height;
+                        if (width > 0 && height > 0) {
+                            const viewBox = parseViewBox(target.attrs.viewBox);
+                            let inner = target.name === 'svg' ? multiply(at, [1, 0, 0, 1, parseLength(target.attrs.x, viewport, 16, 'x'), parseLength(target.attrs.y, viewport, 16, 'y')]) : at;
+                            if (viewBox) inner = multiply(inner, viewBoxTransform(viewBox, width, height, target.attrs.preserveAspectRatio));
+                            const innerViewport = viewBox ? { width: viewBox[2], height: viewBox[3] } : { width, height };
+                            for (const child of target.children) if (child.svg && this.styleOf(child).display !== 'none')
+                                visit(child, child.attrs.transform ? multiply(inner, originTransform(child.attrs.transform, child.attrs['transform-origin'], innerViewport)) : inner, innerViewport);
+                        }
+                    }
+                } else visit(target, target.attrs.transform ? multiply(at, originTransform(target.attrs.transform, target.attrs['transform-origin'], viewport)) : at, viewport);
+                depth--;
+                return;
+            }
             // (an image's bounding box is its rectangle)
             const image = n.name === 'image' ? this.imageOf(n, viewport, false) : null;
             const path = image ? [['M', image.x, image.y], ['L', image.x + image.width, image.y], ['L', image.x + image.width, image.y + image.height],
@@ -2516,11 +2546,11 @@ class Document {
                 const b = boundingBox(points.map(p => ({ points: p })));
                 if (b) box = box ? union(box, b) : b;
             }
-            // (elements that aren't displayed don't count)
-            for (const child of n.children) if (child.svg && this.styleOf(child).display !== 'none')
-                visit(child, child.attrs.transform ? multiply(matrix, originTransform(child.attrs.transform, child.attrs['transform-origin'], viewport)) : matrix);
+            // (elements that aren't displayed don't count, nor do definitions that are only rendered where they are used)
+            for (const child of n.children) if (child.svg && !NOT_RENDERED.has(child.name) && this.styleOf(child).display !== 'none')
+                visit(child, child.attrs.transform ? multiply(matrix, originTransform(child.attrs.transform, child.attrs['transform-origin'], viewport)) : matrix, viewport);
         };
-        visit(node, matrix);
+        visit(node, matrix, viewport);
         return box;
     }
 

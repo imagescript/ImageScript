@@ -74,4 +74,35 @@ const panic = message => {
         const image = await Image.renderSVG(svg);
         if (image.width !== 192 || image.height !== 38) panic('units: unexpected size');
     }
+
+    // the bounding box of a group (the default region of its mask or filter, objectBoundingBox units) counts the content
+    // of its uses, placed as they are rendered, and not its definitions: as if that content were drawn in the group
+    {
+        const svg = body => `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><defs>
+            <symbol id="s" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></symbol>
+            <rect id="r" width="10" height="8" fill="blue"/><g id="g"><use href="#r" x="2"/></g>
+            <mask id="m"><rect x="-100" y="-100" width="300" height="300" fill="white"/></mask>
+            <mask id="half" maskContentUnits="objectBoundingBox"><rect width=".5" height="1" fill="white"/></mask>
+            <clipPath id="c" clipPathUnits="objectBoundingBox"><rect width=".5" height=".5"/></clipPath>
+            <filter id="f"><feGaussianBlur stdDeviation="1"/></filter></defs>${body}</svg>`;
+        const cases = [
+            ['mask, use of a symbol', '<g mask="url(#m)"><use href="#s" x="4" y="4" width="20" height="20"/></g>',
+                '<g mask="url(#m)"><rect x="4" y="4" width="20" height="20" fill="red"/></g>'],
+            ['mask, use of a use', '<g mask="url(#m)"><use href="#g" x="20" y="20"/></g>',
+                '<g mask="url(#m)"><rect x="22" y="20" width="10" height="8" fill="blue"/></g>'],
+            ['mask content in objectBoundingBox units', '<g mask="url(#half)"><use href="#s" x="4" y="4" width="20" height="20"/><use href="#r" x="40" y="10"/></g>',
+                '<g mask="url(#half)"><rect x="4" y="4" width="20" height="20" fill="red"/><rect x="40" y="10" width="10" height="8" fill="blue"/></g>'],
+            ['clip path in objectBoundingBox units', '<g clip-path="url(#c)"><use href="#s" x="4" y="4" width="20" height="20"/></g>',
+                '<g clip-path="url(#c)"><rect x="4" y="4" width="20" height="20" fill="red"/></g>'],
+            ['filter region', '<g filter="url(#f)"><use href="#s" x="10" y="6" width="16" height="16"/></g>',
+                '<g filter="url(#f)"><rect x="10" y="6" width="16" height="16" fill="red"/></g>'],
+            ['definitions in the group', '<g mask="url(#half)"><defs><rect id="far" width="64" height="32"/></defs><rect x="10" y="10" width="20" height="10" fill="green"/></g>',
+                '<g mask="url(#half)"><rect x="10" y="10" width="20" height="10" fill="green"/></g>']
+        ];
+        for (const [name, used, drawn] of cases) {
+            const a = await Image.renderSVG(svg(used)), b = await Image.renderSVG(svg(drawn));
+            if (!b.bitmap.some(v => v)) panic(`group bounding box, ${name}: the reference is empty`);
+            if (!Buffer.from(a.bitmap).equals(Buffer.from(b.bitmap))) panic(`group bounding box, ${name}: the pixels differ from drawing the content in the group`);
+        }
+    }
 })();

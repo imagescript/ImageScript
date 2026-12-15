@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.4.1
+
+### Fixes
+
+- SVG: a group whose content is drawn with `<use>` was hidden completely by a mask with its default region, and clipped or masked wrongly with `objectBoundingBox` units: its bounding box left out the content of its uses (and counted definitions inside it, like a `<defs>`)
+
 ## 4.4.0
 
 ### New
