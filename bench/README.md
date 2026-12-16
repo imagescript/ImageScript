@@ -21,37 +21,37 @@ Time per operation (less is faster), measured 2026-12-16 with Node.js v26.13.1 o
 
 | | **ImageScript** | **Jimp** | **image-js** | **PureJsImage** | **Photon** | **sharp** | **jsquash** | **@napi-rs/canvas** |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| decode JPEG | **51 ms** | 64 ms | 181 ms | 91 ms | 47 ms | 16 ms | – | 21 ms |
-| decode PNG | **25 ms** | 41 ms | 135 ms | 61 ms | 28 ms | 24 ms | – | 23 ms |
-| decode WebP (lossy) | **74 ms** | – | – | 81 ms | 89 ms | 31 ms | – | 18 ms |
-| decode AVIF | **220 ms** | – | – | 306 ms | – | 90 ms | 228 ms | 67 ms |
-| decode JPEG XL | **398 ms** | – | – | 1.7 s | – | – | 453 ms | 67 ms |
-| decode animated GIF | **71 ms** | – | – | – | – | 75 ms | – | – |
-| decode animated WebP | **271 ms** | – | – | – | – | 342 ms | – | – |
-| encode JPEG (quality 80) | **67 ms** | 266 ms | 121 ms | 102 ms | 116 ms | 20 ms | – | 29 ms |
-| encode PNG | **110 ms** | 206 ms | 329 ms | 505 ms | 103 ms | 146 ms | – | 513 ms |
-| encode WebP (quality 80) | **197 ms** | – | – | 167 ms | – | 194 ms | – | 179 ms |
-| encode WebP (lossless) | **1.3 s** | – | – | 2.6 s | 44 ms | 1.5 s | – | 486 ms |
-| encode AVIF (quality 60) | **5.0 s** | – | – | 894 ms | – | 2.6 s | 2.4 s | – |
+| decode JPEG | **54 ms** | 65 ms | 170 ms | 90 ms | 50 ms | 17 ms | – | 22 ms |
+| decode PNG | **32 ms** | 42 ms | 139 ms | 62 ms | 29 ms | 25 ms | – | 24 ms |
+| decode WebP (lossy) | **80 ms** | – | – | 82 ms | 91 ms | 32 ms | – | 19 ms |
+| decode AVIF | **259 ms** | – | – | 312 ms | – | 91 ms | 235 ms | 69 ms |
+| decode JPEG XL | **433 ms** | – | – | 1.7 s | – | – | 454 ms | 69 ms |
+| decode animated GIF | **74 ms** | – | – | – | – | 80 ms | – | – |
+| decode animated WebP | **272 ms** | – | – | – | – | 350 ms | – | – |
+| encode JPEG (quality 80) | **71 ms** | 264 ms | 118 ms | 101 ms | 118 ms | 21 ms | – | 30 ms |
+| encode PNG | **117 ms** | 215 ms | 333 ms | 508 ms | 105 ms | 146 ms | – | 515 ms |
+| encode WebP (quality 80) | **205 ms** | – | – | 169 ms | – | 193 ms | – | 181 ms |
+| encode WebP (lossless) | **1.3 s** | – | – | 3.0 s | 45 ms | 1.5 s | – | 492 ms |
+| encode AVIF (quality 60) | **5.3 s** | – | – | 866 ms | – | 2.7 s | 2.4 s | – |
 | encode JPEG XL (quality 90) | **2.2 s** | – | – | – | – | – | 2.3 s | – |
-| encode JPEG XL (lossless) | **795 ms** | – | – | – | – | – | 459 ms | – |
-| encode animated GIF | **199 ms** | – | – | – | – | 1.1 s | – | – |
-| encode animated WebP (q 80) | **1.1 s** | – | – | – | – | 806 ms | – | – |
-| resize to half | **13 ms** | 22 ms | 70 ms | 70 ms | 60 ms | 9.7 ms | – | 2.6 ms |
-| resize to half, bicubic | **43 ms** | 93 ms | 291 ms | – | 83 ms | 11 ms | – | – |
-| thumbnail (cover 400×400) | **15 ms** | 30 ms | – | 41 ms | – | 6.0 ms | – | 1.1 ms |
-| crop | **1.9 ms** | 3.4 ms | 20 ms | 21 ms | 5.7 ms | 1.0 ms | – | 0.48 ms |
-| rotate by 30° | **53 ms** | 396 ms | 722 ms | 298 ms | 253 ms | 44 ms | – | 19 ms |
-| rotate by 90° | **13 ms** | 47 ms | 22 ms | 106 ms | 178 ms | 5.2 ms | – | 14 ms |
-| flip | **3.1 ms** | 93 ms | 12 ms | 108 ms | 25 ms | 4.6 ms | – | 7.8 ms |
-| blur (radius 5) | **65 ms** | 710 ms | 693 ms | – | 187 ms | 17 ms | – | 20 ms |
-| sharpen | **274 ms** | – | – | – | 132 ms | 197 ms | – | – |
-| composite an overlay | **2.6 ms** | 24 ms | 12 ms | – | 7.3 ms | 5.4 ms | – | 1.6 ms |
-| greyscale | **7.3 ms** | 108 ms | 16 ms | – | 7.1 ms | 25 ms | – | 5.2 ms |
-| brightness and contrast | **14 ms** | 282 ms | – | – | 30 ms | 14 ms | – | 19 ms |
-| render text | **0.70 ms** | – | – | – | – | 0.50 ms | – | 0.24 ms |
-| render SVG | **173 ms** | – | – | – | – | 40 ms | – | 9.7 ms |
-| thumbnail, keeping HDR | **180 ms** | – | – | – | – | 157 ms | – | – |
+| encode JPEG XL (lossless) | **885 ms** | – | – | – | – | – | 464 ms | – |
+| encode animated GIF | **206 ms** | – | – | – | – | 1.2 s | – | – |
+| encode animated WebP (q 80) | **1.2 s** | – | – | – | – | 863 ms | – | – |
+| resize to half | **15 ms** | 23 ms | 70 ms | 71 ms | 67 ms | 10 ms | – | 2.9 ms |
+| resize to half, bicubic | **49 ms** | 93 ms | 292 ms | – | 92 ms | 12 ms | – | – |
+| thumbnail (cover 400×400) | **20 ms** | 32 ms | – | 41 ms | – | 6.6 ms | – | 1.3 ms |
+| crop | **2.0 ms** | 2.3 ms | 20 ms | 21 ms | 6.4 ms | 1.1 ms | – | 0.79 ms |
+| rotate by 30° | **58 ms** | 427 ms | 736 ms | 301 ms | 253 ms | 45 ms | – | 26 ms |
+| rotate by 90° | **13 ms** | 51 ms | 24 ms | 109 ms | 181 ms | 5.3 ms | – | 15 ms |
+| flip | **3.3 ms** | 100 ms | 12 ms | 108 ms | 26 ms | 4.7 ms | – | 8.9 ms |
+| blur (radius 5) | **81 ms** | 837 ms | 701 ms | – | 193 ms | 18 ms | – | 29 ms |
+| sharpen | **286 ms** | – | – | – | 133 ms | 202 ms | – | – |
+| composite an overlay | **2.7 ms** | 23 ms | 12 ms | – | 8.7 ms | 5.7 ms | – | 3.0 ms |
+| greyscale | **9.0 ms** | 110 ms | 17 ms | – | 8.6 ms | 25 ms | – | 7.1 ms |
+| brightness and contrast | **17 ms** | 284 ms | – | – | 31 ms | 15 ms | – | 21 ms |
+| render text | **0.76 ms** | – | – | – | – | 0.66 ms | – | 0.37 ms |
+| render SVG | **185 ms** | – | – | – | – | 46 ms | – | 15 ms |
+| thumbnail, keeping HDR | **186 ms** | – | – | – | – | 161 ms | – | – |
 
 Encoded sizes:
 
@@ -64,9 +64,9 @@ Encoded sizes:
 | graphic JPEG | 275 kB, 37.3 dB | 275 kB, 37.3 dB | 315 kB, 37.4 dB | 286 kB, 37.3 dB | 314 kB, 37.4 dB | 275 kB, 37.3 dB | – | 276 kB, 37.3 dB |
 | graphic WebP | 277 kB | – | – | 507 kB | 856 kB | 239 kB | – | 631 kB |
 | animation GIF | 825 kB, identical pixels | – | – | – | – | 720 kB, 45.6 dB | – | – |
-| photo AVIF | 93 kB, 40.9 dB | – | – | 94 kB, 39.5 dB | – | 91 kB, 40.6 dB | 80 kB, 40.2 dB | – |
+| photo AVIF | 93 kB, 40.9 dB | – | – | 71 kB, 38 dB | – | 91 kB, 40.6 dB | 80 kB, 40.2 dB | – |
 | photo JPEG XL | 245 kB, 44.5 dB | – | – | – | – | – | 227 kB, 44 dB | – |
-| graphic AVIF | 147 kB, 41 dB | – | – | 123 kB, 37.8 dB | – | 114 kB, 38.7 dB | 136 kB, 40.5 dB | – |
+| graphic AVIF | 147 kB, 41 dB | – | – | 94 kB, 35.9 dB | – | 114 kB, 38.7 dB | 136 kB, 40.5 dB | – |
 | graphic JPEG XL | 230 kB, 43.4 dB | – | – | – | – | – | 193 kB, 41.8 dB | – |
 | photo WebP lossy | 123 kB, 40 dB | – | – | 136 kB, 40 dB | – | 118 kB, 40.4 dB | – | 118 kB, 40.4 dB |
 | photo JPEG XL lossless | 1.2 MB | – | – | – | – | – | 1.2 MB | – |
