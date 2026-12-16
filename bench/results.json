@@ -1,7 +1,7 @@
 {
-  "date": "2026-12-15",
+  "date": "2026-12-16",
   "node": "v26.13.1",
-  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "cpu": "AMD EPYC 7763 64-Core Processor",
   "versions": {
     "ImageScript": "4.4.1",
     "Jimp": "2.3.1",
@@ -9,654 +9,654 @@
     "Photon": "0.3.4",
     "sharp": "0.35.6",
     "@napi-rs/canvas": "1.2.1",
-    "PureJsImage": "0.23.0",
+    "PureJsImage": "0.24.0",
     "jsquash": "2.1.1"
   },
   "speed": {
     "decode JPEG": {
       "ImageScript": {
-        "opsPerSecond": 23.6,
-        "ms": 42.38
+        "opsPerSecond": 19.26,
+        "ms": 51.92
       },
       "Jimp": {
-        "opsPerSecond": 19.45,
-        "ms": 51.42
+        "opsPerSecond": 15.75,
+        "ms": 63.49
       },
       "image-js": {
-        "opsPerSecond": 7.71,
-        "ms": 129.68
+        "opsPerSecond": 5.98,
+        "ms": 167.25
       },
       "PureJsImage": {
-        "opsPerSecond": 13.53,
-        "ms": 73.89
+        "opsPerSecond": 11.38,
+        "ms": 87.88
       },
       "Photon": {
-        "opsPerSecond": 27.14,
-        "ms": 36.84
+        "opsPerSecond": 21.2,
+        "ms": 47.17
       },
       "sharp": {
-        "opsPerSecond": 75.99,
-        "ms": 13.16
+        "opsPerSecond": 68.43,
+        "ms": 14.61
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 63.16,
-        "ms": 15.83
+        "opsPerSecond": 46.37,
+        "ms": 21.57
       }
     },
     "decode PNG": {
       "ImageScript": {
-        "opsPerSecond": 45.99,
-        "ms": 21.74
+        "opsPerSecond": 39.46,
+        "ms": 25.34
       },
       "Jimp": {
-        "opsPerSecond": 31.02,
-        "ms": 32.24
+        "opsPerSecond": 28.14,
+        "ms": 35.53
       },
       "image-js": {
-        "opsPerSecond": 9.82,
-        "ms": 101.88
+        "opsPerSecond": 8.62,
+        "ms": 115.99
       },
       "PureJsImage": {
-        "opsPerSecond": 19.97,
-        "ms": 50.07
+        "opsPerSecond": 16.96,
+        "ms": 58.97
       },
       "Photon": {
-        "opsPerSecond": 44.96,
-        "ms": 22.24
+        "opsPerSecond": 40.96,
+        "ms": 24.42
       },
       "sharp": {
         "opsPerSecond": 51.51,
         "ms": 19.41
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 58.05,
-        "ms": 17.23
+        "opsPerSecond": 54.53,
+        "ms": 18.34
       }
     },
     "decode WebP": {
       "ImageScript": {
-        "opsPerSecond": 15.44,
-        "ms": 64.79
+        "opsPerSecond": 12.91,
+        "ms": 77.45
       },
       "PureJsImage": {
-        "opsPerSecond": 14.77,
-        "ms": 67.71
+        "opsPerSecond": 12.73,
+        "ms": 78.53
       },
       "Photon": {
-        "opsPerSecond": 13.82,
-        "ms": 72.36
+        "opsPerSecond": 11.23,
+        "ms": 89.02
       },
       "sharp": {
-        "opsPerSecond": 39.16,
-        "ms": 25.53
+        "opsPerSecond": 31.3,
+        "ms": 31.95
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 70.18,
-        "ms": 14.25
+        "opsPerSecond": 59.92,
+        "ms": 16.69
       }
     },
     "encode PNG": {
       "ImageScript": {
-        "opsPerSecond": 11.42,
-        "ms": 87.57
+        "opsPerSecond": 10.13,
+        "ms": 98.7
       },
       "Jimp": {
-        "opsPerSecond": 5.81,
-        "ms": 172.05
+        "opsPerSecond": 5.01,
+        "ms": 199.47
       },
       "image-js": {
-        "opsPerSecond": 3.9,
-        "ms": 256.61
+        "opsPerSecond": 2.97,
+        "ms": 336.49
       },
       "PureJsImage": {
-        "opsPerSecond": 2.51,
-        "ms": 398.23
+        "opsPerSecond": 2.27,
+        "ms": 440.13
       },
       "Photon": {
-        "opsPerSecond": 11.85,
-        "ms": 84.37
+        "opsPerSecond": 9.84,
+        "ms": 101.6
       },
       "sharp": {
-        "opsPerSecond": 8.3,
-        "ms": 120.55
+        "opsPerSecond": 7.29,
+        "ms": 137.19
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 2.35,
-        "ms": 425.84
+        "opsPerSecond": 2.13,
+        "ms": 469.38
       }
     },
     "encode JPEG": {
       "ImageScript": {
-        "opsPerSecond": 18.96,
-        "ms": 52.75
+        "opsPerSecond": 15.68,
+        "ms": 63.78
       },
       "Jimp": {
-        "opsPerSecond": 4.71,
-        "ms": 212.48
+        "opsPerSecond": 3.43,
+        "ms": 291.59
       },
       "image-js": {
-        "opsPerSecond": 10.2,
-        "ms": 98
+        "opsPerSecond": 9.31,
+        "ms": 107.42
       },
       "PureJsImage": {
-        "opsPerSecond": 11.82,
-        "ms": 84.58
+        "opsPerSecond": 9.16,
+        "ms": 109.16
       },
       "Photon": {
-        "opsPerSecond": 10.45,
-        "ms": 95.73
+        "opsPerSecond": 8.81,
+        "ms": 113.49
       },
       "sharp": {
-        "opsPerSecond": 60.49,
-        "ms": 16.53
+        "opsPerSecond": 55.51,
+        "ms": 18.02
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 42.12,
-        "ms": 23.74
+        "opsPerSecond": 30.57,
+        "ms": 32.71
       }
     },
     "encode WebP": {
       "ImageScript": {
-        "opsPerSecond": 0.93,
-        "ms": 1073.12
+        "opsPerSecond": 0.76,
+        "ms": 1322.76
       },
       "PureJsImage": {
-        "opsPerSecond": 0.47,
-        "ms": 2139.44
+        "opsPerSecond": 0.41,
+        "ms": 2452.6
       },
       "Photon": {
-        "opsPerSecond": 28.91,
-        "ms": 34.59
+        "opsPerSecond": 23.73,
+        "ms": 42.14
       },
       "sharp": {
-        "opsPerSecond": 0.8,
-        "ms": 1243.3
+        "opsPerSecond": 0.63,
+        "ms": 1578.49
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 2.46,
-        "ms": 407
+        "opsPerSecond": 2.03,
+        "ms": 493.37
       }
     },
     "resize": {
       "ImageScript": {
-        "opsPerSecond": 96.2,
-        "ms": 10.39
+        "opsPerSecond": 79.44,
+        "ms": 12.59
       },
       "Jimp": {
-        "opsPerSecond": 57.3,
-        "ms": 17.45
+        "opsPerSecond": 45.28,
+        "ms": 22.08
       },
       "image-js": {
-        "opsPerSecond": 18.11,
-        "ms": 55.21
+        "opsPerSecond": 14.83,
+        "ms": 67.42
       },
       "PureJsImage": {
-        "opsPerSecond": 17.17,
-        "ms": 58.24
+        "opsPerSecond": 14.64,
+        "ms": 68.29
       },
       "Photon": {
-        "opsPerSecond": 22.96,
-        "ms": 43.55
+        "opsPerSecond": 15.03,
+        "ms": 66.53
       },
       "sharp": {
-        "opsPerSecond": 129.28,
-        "ms": 7.74
+        "opsPerSecond": 105.4,
+        "ms": 9.49
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 480.41,
-        "ms": 2.08
+        "opsPerSecond": 474.83,
+        "ms": 2.11
       }
     },
     "rotate": {
       "ImageScript": {
-        "opsPerSecond": 25.16,
-        "ms": 39.75
+        "opsPerSecond": 27.71,
+        "ms": 36.09
       },
       "Jimp": {
-        "opsPerSecond": 3.1,
-        "ms": 323
+        "opsPerSecond": 2.34,
+        "ms": 427.86
       },
       "image-js": {
-        "opsPerSecond": 1.6,
-        "ms": 623.4
+        "opsPerSecond": 1.26,
+        "ms": 793.89
       },
       "PureJsImage": {
-        "opsPerSecond": 3.97,
-        "ms": 252.04
+        "opsPerSecond": 3.16,
+        "ms": 316.24
       },
       "Photon": {
-        "opsPerSecond": 4.94,
-        "ms": 202.46
+        "opsPerSecond": 4.64,
+        "ms": 215.61
       },
       "sharp": {
-        "opsPerSecond": 29.11,
-        "ms": 34.35
+        "opsPerSecond": 24.15,
+        "ms": 41.41
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 79.95,
-        "ms": 12.51
+        "opsPerSecond": 77.99,
+        "ms": 12.82
       }
     },
     "blur": {
       "ImageScript": {
-        "opsPerSecond": 17.45,
-        "ms": 57.31
+        "opsPerSecond": 13.56,
+        "ms": 73.73
       },
       "Jimp": {
-        "opsPerSecond": 1.68,
-        "ms": 595.33
+        "opsPerSecond": 1.29,
+        "ms": 777.17
       },
       "image-js": {
-        "opsPerSecond": 1.79,
-        "ms": 557.63
+        "opsPerSecond": 1.16,
+        "ms": 861.96
       },
       "Photon": {
-        "opsPerSecond": 7.01,
-        "ms": 142.74
+        "opsPerSecond": 6.33,
+        "ms": 157.91
       },
       "sharp": {
-        "opsPerSecond": 71.52,
-        "ms": 13.98
+        "opsPerSecond": 53.9,
+        "ms": 18.55
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 63.4,
-        "ms": 15.77
+        "opsPerSecond": 72.88,
+        "ms": 13.72
       }
     },
     "composite": {
       "ImageScript": {
-        "opsPerSecond": 522.35,
-        "ms": 1.91
+        "opsPerSecond": 445.21,
+        "ms": 2.25
       },
       "Jimp": {
-        "opsPerSecond": 53.55,
-        "ms": 18.67
+        "opsPerSecond": 39.75,
+        "ms": 25.16
       },
       "image-js": {
-        "opsPerSecond": 127.21,
-        "ms": 7.86
+        "opsPerSecond": 104.35,
+        "ms": 9.58
       },
       "Photon": {
-        "opsPerSecond": 191.52,
-        "ms": 5.22
+        "opsPerSecond": 121.03,
+        "ms": 8.26
       },
       "sharp": {
-        "opsPerSecond": 231.17,
-        "ms": 4.33
+        "opsPerSecond": 184.85,
+        "ms": 5.41
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 866.06,
-        "ms": 1.15
+        "opsPerSecond": 703.27,
+        "ms": 1.42
       }
     },
     "crop": {
       "ImageScript": {
-        "opsPerSecond": 744.18,
-        "ms": 1.34
+        "opsPerSecond": 675.68,
+        "ms": 1.48
       },
       "Jimp": {
-        "opsPerSecond": 715.01,
-        "ms": 1.4
+        "opsPerSecond": 785.58,
+        "ms": 1.27
       },
       "image-js": {
-        "opsPerSecond": 85.3,
-        "ms": 11.72
+        "opsPerSecond": 66.21,
+        "ms": 15.1
       },
       "PureJsImage": {
-        "opsPerSecond": 58.76,
-        "ms": 17.02
+        "opsPerSecond": 45.12,
+        "ms": 22.16
       },
       "Photon": {
-        "opsPerSecond": 241.42,
-        "ms": 4.14
+        "opsPerSecond": 179.01,
+        "ms": 5.59
       },
       "sharp": {
-        "opsPerSecond": 1292.98,
-        "ms": 0.77
+        "opsPerSecond": 1038.43,
+        "ms": 0.96
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 2877.64,
-        "ms": 0.35
+        "opsPerSecond": 1964.21,
+        "ms": 0.51
       }
     },
     "text": {
       "ImageScript": {
-        "opsPerSecond": 1847.85,
-        "ms": 0.54
+        "opsPerSecond": 1556.93,
+        "ms": 0.64
       },
       "sharp": {
-        "opsPerSecond": 2375.34,
-        "ms": 0.42
+        "opsPerSecond": 1718.5,
+        "ms": 0.58
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 4641.41,
-        "ms": 0.22
+        "opsPerSecond": 3687.6,
+        "ms": 0.27
       }
     },
     "svg": {
       "ImageScript": {
-        "opsPerSecond": 6.63,
-        "ms": 150.75
+        "opsPerSecond": 6.19,
+        "ms": 161.52
       },
       "sharp": {
-        "opsPerSecond": 30.71,
-        "ms": 32.57
+        "opsPerSecond": 25.92,
+        "ms": 38.58
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 126.88,
-        "ms": 7.88
+        "opsPerSecond": 104.45,
+        "ms": 9.57
       }
     },
     "decode GIF": {
       "ImageScript": {
-        "opsPerSecond": 16.9,
-        "ms": 59.18
+        "opsPerSecond": 15.25,
+        "ms": 65.57
       },
       "sharp": {
-        "opsPerSecond": 16.21,
-        "ms": 61.68
+        "opsPerSecond": 14.14,
+        "ms": 70.74
       }
     },
     "encode GIF": {
       "ImageScript": {
-        "opsPerSecond": 5.87,
-        "ms": 170.25
+        "opsPerSecond": 5.19,
+        "ms": 192.61
       },
       "sharp": {
-        "opsPerSecond": 1.04,
-        "ms": 964.27
+        "opsPerSecond": 0.83,
+        "ms": 1202.27
       }
     },
     "decode AVIF": {
       "ImageScript": {
-        "opsPerSecond": 5.32,
-        "ms": 187.91
+        "opsPerSecond": 4.26,
+        "ms": 234.89
       },
       "PureJsImage": {
-        "opsPerSecond": 3.98,
-        "ms": 251.55
+        "opsPerSecond": 3.16,
+        "ms": 315.96
       },
       "sharp": {
-        "opsPerSecond": 13.59,
-        "ms": 73.57
+        "opsPerSecond": 12.33,
+        "ms": 81.07
       },
       "jsquash": {
-        "opsPerSecond": 5.37,
-        "ms": 186.12
+        "opsPerSecond": 4.45,
+        "ms": 224.66
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 18.34,
-        "ms": 54.51
+        "opsPerSecond": 16.29,
+        "ms": 61.4
       }
     },
     "decode JPEG XL": {
       "ImageScript": {
-        "opsPerSecond": 2.9,
-        "ms": 344.88
+        "opsPerSecond": 2.53,
+        "ms": 395
       },
       "PureJsImage": {
-        "opsPerSecond": 0.72,
-        "ms": 1392
+        "opsPerSecond": 0.59,
+        "ms": 1686.39
       },
       "jsquash": {
-        "opsPerSecond": 2.53,
-        "ms": 395.09
+        "opsPerSecond": 2.17,
+        "ms": 460.63
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 16.72,
-        "ms": 59.82
+        "opsPerSecond": 15.32,
+        "ms": 65.28
       }
     },
     "encode AVIF": {
       "ImageScript": {
-        "opsPerSecond": 0.24,
-        "ms": 4217.51
+        "opsPerSecond": 0.19,
+        "ms": 5151.72
       },
       "PureJsImage": {
-        "opsPerSecond": 1.34,
-        "ms": 747.82
+        "opsPerSecond": 1.09,
+        "ms": 917.62
       },
       "sharp": {
-        "opsPerSecond": 0.46,
-        "ms": 2175.24
+        "opsPerSecond": 0.39,
+        "ms": 2592.85
       },
       "jsquash": {
-        "opsPerSecond": 0.5,
-        "ms": 1982.92
+        "opsPerSecond": 0.41,
+        "ms": 2412.04
       }
     },
     "encode JPEG XL": {
       "ImageScript": {
-        "opsPerSecond": 0.52,
-        "ms": 1930.6
+        "opsPerSecond": 0.45,
+        "ms": 2244.23
       },
       "jsquash": {
-        "opsPerSecond": 0.51,
-        "ms": 1966.74
+        "opsPerSecond": 0.4,
+        "ms": 2498.75
       }
     },
     "encode WebP lossy": {
       "ImageScript": {
-        "opsPerSecond": 5.89,
-        "ms": 169.69
+        "opsPerSecond": 4.96,
+        "ms": 201.52
       },
       "PureJsImage": {
-        "opsPerSecond": 7.1,
-        "ms": 140.91
+        "opsPerSecond": 6.1,
+        "ms": 163.84
       },
       "sharp": {
-        "opsPerSecond": 6.25,
-        "ms": 160.01
+        "opsPerSecond": 5.25,
+        "ms": 190.39
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 6.74,
-        "ms": 148.4
+        "opsPerSecond": 6.26,
+        "ms": 159.85
       }
     },
     "encode JPEG XL lossless": {
       "ImageScript": {
-        "opsPerSecond": 1.4,
-        "ms": 716.06
+        "opsPerSecond": 1.25,
+        "ms": 798.85
       },
       "jsquash": {
-        "opsPerSecond": 2.67,
-        "ms": 373.87
+        "opsPerSecond": 2.21,
+        "ms": 452.18
       }
     },
     "resizeBicubic": {
       "ImageScript": {
-        "opsPerSecond": 29.58,
-        "ms": 33.81
+        "opsPerSecond": 21.82,
+        "ms": 45.83
       },
       "Jimp": {
-        "opsPerSecond": 13.07,
-        "ms": 76.49
+        "opsPerSecond": 11.71,
+        "ms": 85.43
       },
       "image-js": {
-        "opsPerSecond": 3.99,
-        "ms": 250.88
+        "opsPerSecond": 3.16,
+        "ms": 316.22
       },
       "Photon": {
-        "opsPerSecond": 15.28,
-        "ms": 65.46
+        "opsPerSecond": 9.72,
+        "ms": 102.92
       },
       "sharp": {
-        "opsPerSecond": 116.17,
-        "ms": 8.61
+        "opsPerSecond": 93.22,
+        "ms": 10.73
       }
     },
     "cover": {
       "ImageScript": {
-        "opsPerSecond": 69.91,
-        "ms": 14.3
+        "opsPerSecond": 70.95,
+        "ms": 14.09
       },
       "Jimp": {
-        "opsPerSecond": 40.86,
-        "ms": 24.48
+        "opsPerSecond": 34,
+        "ms": 29.42
       },
       "PureJsImage": {
-        "opsPerSecond": 29.5,
-        "ms": 33.9
+        "opsPerSecond": 26.17,
+        "ms": 38.22
       },
       "sharp": {
-        "opsPerSecond": 222.97,
-        "ms": 4.48
+        "opsPerSecond": 175.1,
+        "ms": 5.71
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 1158.71,
-        "ms": 0.86
+        "opsPerSecond": 1049.41,
+        "ms": 0.95
       }
     },
     "rotate90": {
       "ImageScript": {
-        "opsPerSecond": 92.56,
-        "ms": 10.8
+        "opsPerSecond": 87.26,
+        "ms": 11.46
       },
       "Jimp": {
-        "opsPerSecond": 29.32,
-        "ms": 34.11
+        "opsPerSecond": 21.91,
+        "ms": 45.64
       },
       "image-js": {
-        "opsPerSecond": 56.99,
-        "ms": 17.55
+        "opsPerSecond": 46.76,
+        "ms": 21.39
       },
       "PureJsImage": {
-        "opsPerSecond": 11.17,
-        "ms": 89.51
+        "opsPerSecond": 9.09,
+        "ms": 109.99
       },
       "Photon": {
-        "opsPerSecond": 7.42,
-        "ms": 134.83
+        "opsPerSecond": 6.69,
+        "ms": 149.59
       },
       "sharp": {
-        "opsPerSecond": 241.77,
-        "ms": 4.14
+        "opsPerSecond": 204.55,
+        "ms": 4.89
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 94.24,
-        "ms": 10.61
+        "opsPerSecond": 77.72,
+        "ms": 12.87
       }
     },
     "flip": {
       "ImageScript": {
-        "opsPerSecond": 498.02,
-        "ms": 2.01
+        "opsPerSecond": 452.38,
+        "ms": 2.21
       },
       "Jimp": {
-        "opsPerSecond": 14.29,
-        "ms": 69.98
+        "opsPerSecond": 10.17,
+        "ms": 98.37
       },
       "image-js": {
-        "opsPerSecond": 109.89,
-        "ms": 9.1
+        "opsPerSecond": 80.79,
+        "ms": 12.38
       },
       "PureJsImage": {
-        "opsPerSecond": 11.06,
-        "ms": 90.45
+        "opsPerSecond": 9.23,
+        "ms": 108.38
       },
       "Photon": {
-        "opsPerSecond": 62.5,
-        "ms": 16
+        "opsPerSecond": 51.6,
+        "ms": 19.38
       },
       "sharp": {
-        "opsPerSecond": 277.12,
-        "ms": 3.61
+        "opsPerSecond": 229.19,
+        "ms": 4.36
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 166.29,
-        "ms": 6.01
+        "opsPerSecond": 151.95,
+        "ms": 6.58
       }
     },
     "sharpen": {
       "ImageScript": {
-        "opsPerSecond": 1.41,
-        "ms": 707.38
+        "opsPerSecond": 4.12,
+        "ms": 242.57
       },
       "Photon": {
-        "opsPerSecond": 9.26,
-        "ms": 107.98
+        "opsPerSecond": 9.44,
+        "ms": 105.93
       },
       "sharp": {
-        "opsPerSecond": 6.07,
-        "ms": 164.64
+        "opsPerSecond": 4.67,
+        "ms": 214.05
       }
     },
     "greyscale": {
       "ImageScript": {
-        "opsPerSecond": 172.95,
-        "ms": 5.78
+        "opsPerSecond": 143.15,
+        "ms": 6.99
       },
       "Jimp": {
-        "opsPerSecond": 11.09,
-        "ms": 90.18
+        "opsPerSecond": 8.15,
+        "ms": 122.73
       },
       "image-js": {
-        "opsPerSecond": 76.03,
-        "ms": 13.15
+        "opsPerSecond": 56.04,
+        "ms": 17.84
       },
       "Photon": {
-        "opsPerSecond": 178.23,
-        "ms": 5.61
+        "opsPerSecond": 142.73,
+        "ms": 7.01
       },
       "sharp": {
-        "opsPerSecond": 48.87,
-        "ms": 20.46
+        "opsPerSecond": 38.1,
+        "ms": 26.25
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 246.9,
-        "ms": 4.05
+        "opsPerSecond": 157.16,
+        "ms": 6.36
       }
     },
     "adjust": {
       "ImageScript": {
-        "opsPerSecond": 89.17,
-        "ms": 11.21
+        "opsPerSecond": 79.83,
+        "ms": 12.53
       },
       "Jimp": {
-        "opsPerSecond": 4.31,
-        "ms": 231.91
+        "opsPerSecond": 3.24,
+        "ms": 308.9
       },
       "Photon": {
-        "opsPerSecond": 46.18,
-        "ms": 21.65
+        "opsPerSecond": 34.37,
+        "ms": 29.1
       },
       "sharp": {
-        "opsPerSecond": 83.81,
-        "ms": 11.93
+        "opsPerSecond": 65.57,
+        "ms": 15.25
       },
       "@napi-rs/canvas": {
-        "opsPerSecond": 63.71,
-        "ms": 15.69
+        "opsPerSecond": 59.81,
+        "ms": 16.72
       }
     },
     "decode animated WebP": {
       "ImageScript": {
-        "opsPerSecond": 4.59,
-        "ms": 217.98
+        "opsPerSecond": 4.01,
+        "ms": 249.65
       },
       "sharp": {
-        "opsPerSecond": 3.46,
-        "ms": 289.09
+        "opsPerSecond": 3.37,
+        "ms": 296.68
       }
     },
     "encode animated WebP": {
       "ImageScript": {
-        "opsPerSecond": 1.06,
-        "ms": 945.3
+        "opsPerSecond": 0.87,
+        "ms": 1152.4
       },
       "sharp": {
-        "opsPerSecond": 1.49,
-        "ms": 671.65
+        "opsPerSecond": 1.25,
+        "ms": 798.06
       }
     },
     "hdr thumbnail": {
       "ImageScript": {
-        "opsPerSecond": 6.61,
-        "ms": 151.39
+        "opsPerSecond": 5.38,
+        "ms": 185.77
       },
       "sharp": {
-        "opsPerSecond": 7.78,
-        "ms": 128.59
+        "opsPerSecond": 6.21,
+        "ms": 161.15
       }
     }
   },
@@ -822,42 +822,42 @@
   },
   "startup": {
     "ImageScript": {
-      "importMs": 93.8,
-      "jobMB": 23,
-      "firstImageMs": 235.1
+      "importMs": 124.8,
+      "jobMB": 22.5,
+      "firstImageMs": 297.9
     },
     "Jimp": {
-      "importMs": 124.8,
-      "jobMB": 39.6,
-      "firstImageMs": 351.6
+      "importMs": 174.1,
+      "jobMB": 39.5,
+      "firstImageMs": 466.3
     },
     "image-js": {
-      "importMs": 135.5,
-      "jobMB": 92,
-      "firstImageMs": 424
+      "importMs": 222,
+      "jobMB": 99.1,
+      "firstImageMs": 566
     },
     "PureJsImage": {
-      "importMs": 38.8,
-      "jobMB": 23.3,
-      "firstImageMs": 166
+      "importMs": 54.6,
+      "jobMB": 22.5,
+      "firstImageMs": 213.3
     },
     "Photon": {
-      "importMs": 6.8,
-      "jobMB": 53.4,
-      "firstImageMs": 185.2
+      "importMs": 8.6,
+      "jobMB": 53,
+      "firstImageMs": 231.5
     },
     "sharp": {
-      "importMs": 42.9,
-      "jobMB": 13.7,
-      "firstImageMs": 69.5
+      "importMs": 56.5,
+      "jobMB": 13.9,
+      "firstImageMs": 87.8
     },
     "jsquash": {
-      "importMs": 40.5
+      "importMs": 50.6
     },
     "@napi-rs/canvas": {
-      "importMs": 10.4,
+      "importMs": 14.3,
       "jobMB": 23.2,
-      "firstImageMs": 49.7
+      "firstImageMs": 61.7
     }
   }
 }
