@@ -96,6 +96,13 @@ const panic = message => {
             if (ImageType.info(data) !== null) panic(`${file}: info() of data that isn't an image should be null`);
             continue;
         }
+        // (under coverage, not the images of a megapixel or more: decoding them three times there took most of the two
+        // minutes a test may take, and other tests cover their decoders; info() still reads them)
+        if (process.env.NODE_V8_COVERAGE) {
+            let size = null;
+            try { size = ImageType.info(data); } catch { /* checked below, against decode() */ }
+            if (size && size.width * size.height >= 1 << 20) continue;
+        }
         let image;
         try {
             image = await Image.decode(data, {maxPixels: Infinity});
