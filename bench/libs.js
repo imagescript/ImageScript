@@ -152,8 +152,7 @@ export const libraries = [
             jpeg: async image => (await pureJsImage.open(image)).jpeg({ quality: 80 }).toUint8Array(),
             webp: async image => (await pureJsImage.open(image)).webp({ lossless: true }).toUint8Array(),
             webpLossy: async image => (await pureJsImage.open(image)).webp({ quality: WEBP_QUALITY }).toUint8Array(),
-            // (it has no quality option)
-            avif: async image => (await pureJsImage.open(image)).avif().toUint8Array()
+            avif: async image => (await pureJsImage.open(image)).avif({ quality: AVIF_QUALITY }).toUint8Array()
         },
         resize: async image => toBmp((await pureJsImage.open(image)).resize({ width: RESIZE[0], height: RESIZE[1], kernel: 'bilinear', fit: 'fill' })),
         cover: async image => toBmp((await pureJsImage.open(image)).resize({ width: THUMB, height: THUMB, kernel: 'bilinear', fit: 'cover' })),

@@ -123,11 +123,11 @@ ${body}
 `);
 }
 
-// (PureJsImage's AVIF encoder has no quality option: its speed comes with much larger files of lower quality)
+// (PureJsImage's AVIF encoder searches far less: its speed comes with larger files at the same quality)
 function avifNote() {
     const size = results.sizes['photo AVIF'], db = quality['photo AVIF'];
     if (!size?.PureJsImage || !size[HIGHLIGHT]) return undefined;
-    return `encode AVIF: PureJsImage's encoder has no quality setting, its file is ${bytes(size.PureJsImage)} at ${db.PureJsImage} dB (ImageScript: ${bytes(size[HIGHLIGHT])} at ${db[HIGHLIGHT]} dB)`;
+    return `encode AVIF at quality ${AVIF_QUALITY}: PureJsImage's photo is ${bytes(size.PureJsImage)} at ${db.PureJsImage} dB, ImageScript's ${bytes(size[HIGHLIGHT])} at ${db[HIGHLIGHT]} dB`;
 }
 
 // speed: each cell the time of one operation, by how far it is from the fastest of its row (log scale-like steps)
@@ -276,8 +276,7 @@ ${Object.keys(startup).length ? [['import, until usable', 'importMs', duration],
 - Lossy WebP, AVIF and JPEG XL are encoded at the same nominal quality (${WEBP_QUALITY}, ${AVIF_QUALITY} and ${JXL_QUALITY}); as the libraries'
   scales differ, the file sizes come with their PSNR (of the color over black, decoded by libwebp, libavif and
   libjxl). jsquash's libjxl runs at the effort ImageScript's default matches (cjxl's 5 lossy, 3 lossless; its own
-  default is 7). PureJsImage's AVIF
-  encoder has no quality option, and its JPEG XL decoder doesn't support everything libjxl's files use, which shows as
+  default is 7). PureJsImage's JPEG XL decoder doesn't support everything libjxl's files use, which shows as
   failing. jsquash only encodes and decodes AVIF and JPEG XL (it gets the other inputs as pixels); @napi-rs/canvas
   decodes both with Skia's codecs, but doesn't encode them.
 - Rendering: "${TEXT}" in Source Sans 3 at ${TEXT_SIZE}px, and \`tests/svgs/features.svg\` (gradients, clipping,

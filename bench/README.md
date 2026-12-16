@@ -90,8 +90,7 @@ Encoded sizes:
 - Lossy WebP, AVIF and JPEG XL are encoded at the same nominal quality (80, 60 and 90); as the libraries'
   scales differ, the file sizes come with their PSNR (of the color over black, decoded by libwebp, libavif and
   libjxl). jsquash's libjxl runs at the effort ImageScript's default matches (cjxl's 5 lossy, 3 lossless; its own
-  default is 7). PureJsImage's AVIF
-  encoder has no quality option, and its JPEG XL decoder doesn't support everything libjxl's files use, which shows as
+  default is 7). PureJsImage's JPEG XL decoder doesn't support everything libjxl's files use, which shows as
   failing. jsquash only encodes and decodes AVIF and JPEG XL (it gets the other inputs as pixels); @napi-rs/canvas
   decodes both with Skia's codecs, but doesn't encode them.
 - Rendering: "The quick brown fox jumps over the lazy dog, 0123456789" in Source Sans 3 at 64px, and `tests/svgs/features.svg` (gradients, clipping,
