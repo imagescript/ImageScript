@@ -1859,14 +1859,14 @@ class Document {
         if (!inverse) return null;
 
         const spread = attrs.spreadMethod === 'reflect' ? 1 : attrs.spreadMethod === 'repeat' ? 2 : 0;
-        const lookup = gradientLookup(stops, opacity);
-        const color = (t: number): Color => {
+        const color = gradientColors(stops, opacity);
+        const spreadColor = !spread ? color : (t: number): Color => {
             if (spread === 2) t -= Math.floor(t);
             else if (spread === 1) {
                 t = Math.abs(t) % 2;
                 if (t > 1) t = 2 - t;
             }
-            return lookup[Math.round(clamp01(t) * 1023)];
+            return color(t);
         };
 
         if (node.name === 'linearGradient') {
@@ -1879,7 +1879,7 @@ class Document {
             return (px, py) => {
                 const x = inverse[0] * px + inverse[2] * py + inverse[4];
                 const y = inverse[1] * px + inverse[3] * py + inverse[5];
-                return color(((x - x1) * dx + (y - y1) * dy) / length);
+                return spreadColor(((x - x1) * dx + (y - y1) * dy) / length);
             };
         }
 
@@ -1917,7 +1917,7 @@ class Document {
                 if (fr + t * dr < 0) t = Math.min(t1, t2);
             }
             if (!isFinite(t) || fr + t * dr < 0) return TRANSPARENT;
-            return color(t);
+            return spreadColor(t);
         };
     }
 
@@ -2918,26 +2918,50 @@ function solidPaint(color: Color): Paint {
     return paint;
 }
 
-function gradientLookup(stops: Stop[], opacity: number): Color[] {
-    const table = new Array<Color>(1024);
-    for (let i = 0; i < 1024; i++) {
-        const t = i / 1023;
-        let k = 0;
-        while (k < stops.length - 1 && stops[k + 1].offset < t) k++;
-
-        let c;
-        if (t <= stops[0].offset) c = stops[0].color;
-        else if (k >= stops.length - 1) c = stops[stops.length - 1].color;
-        else {
-            const a = stops[k], b = stops[k + 1];
-            const span = b.offset - a.offset;
-            const f = span > 0 ? (t - a.offset) / span : 1;
-            c = [0, 1, 2, 3].map(j => a.color[j] + (b.color[j] - a.color[j]) * f);
+// the color of a gradient at t, its stops evaluated exactly (a table of samples misses stripes narrower than a sample
+// and widens others by up to one); the color returned is reused by the next call
+function gradientColors(stops: Stop[], opacity: number): (t: number) => Color {
+    const n = stops.length;
+    const first = stops[0].color, last = stops[n - 1].color;
+    const before: Color = [first[0], first[1], first[2], first[3] * opacity], after: Color = [last[0], last[1], last[2], last[3] * opacity];
+    const start = stops[0].offset, end = stops[n - 1].offset;
+    // per span: its start, its start color and the change of the color per unit of t (alpha with the opacity)
+    const offsets = new Float64Array(n), base = new Float64Array(4 * n), slope = new Float64Array(4 * n);
+    for (let k = 0; k < n; k++) offsets[k] = stops[k].offset;
+    for (let k = 0; k < n - 1; k++) {
+        const a = stops[k].color, b = stops[k + 1].color;
+        const span = offsets[k + 1] - offsets[k];
+        for (let j = 0; j < 4; j++) {
+            const scale = j === 3 ? opacity : 1;
+            // (a span between two stops at the same offset is the later stop's color)
+            base[4 * k + j] = (span > 0 ? a[j] : b[j]) * scale;
+            slope[4 * k + j] = span > 0 ? (b[j] - a[j]) * scale / span : 0;
         }
-
-        table[i] = [c[0], c[1], c[2], c[3] * opacity];
     }
-    return table;
+    // the first span that ends at or after the start of each of 1024 buckets of t, where the search for t starts
+    const BUCKETS = 1024;
+    const bucket = new Int32Array(BUCKETS + 1);
+    for (let i = 0, k = 0; i <= BUCKETS; i++) {
+        while (k < n - 2 && offsets[k + 1] < i / BUCKETS) k++;
+        bucket[i] = k;
+    }
+    const color: Color = [0, 0, 0, 0];
+    return t => {
+        if (!(t > start)) return before;
+        if (t > end) return after;
+        // the first span that ends at or after t
+        let k = 0;
+        if (n > 2) {
+            k = bucket[t * BUCKETS | 0];
+            while (k < n - 2 && offsets[k + 1] < t) k++;
+        }
+        const f = t - offsets[k], i = 4 * k;
+        color[0] = base[i] + slope[i] * f;
+        color[1] = base[i + 1] + slope[i + 1] * f;
+        color[2] = base[i + 2] + slope[i + 2] * f;
+        color[3] = base[i + 3] + slope[i + 3] * f;
+        return color;
+    };
 }
 
 // premultiplied float RGBA surface
