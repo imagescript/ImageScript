@@ -35,6 +35,19 @@ const panic = message => {
         if (!await samePixels(target, encoded)) panic('features don\'t match');
     }
 
+    // a gradient's stops are evaluated exactly: a stripe between two hard edges is as wide as its offsets say, however
+    // long the gradient vector (with a table of 1024 samples, the first one was lost and the second one 4 pixels wide) (#97)
+    for (const [end, start, stop] of [[10000, 10, 10.03], [2000, 50, 50.15]]) {
+        const image = await Image.renderSVG(`<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="1"><defs>
+            <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="${end}" y1=".5" y2=".5">
+            <stop offset="${start}%" stop-color="red"/><stop offset="${start}%" stop-color="blue"/>
+            <stop offset="${stop}%" stop-color="blue"/><stop offset="${stop}%" stop-color="red"/></linearGradient></defs>
+            <rect width="10000" height="1" fill="url(#g)"/></svg>`);
+        const blue = [];
+        for (let x = 0; x < image.width; x++) if (image.bitmap[x * 4 + 2] === 255) blue.push(x);
+        if (blue.join() !== '1000,1001,1002') panic(`gradient stripe over ${end}: blue at ${blue.join() || 'no pixel'}, not 1000-1002`);
+    }
+
     // resvg's test cases (but the filters and text, see svg-filters.js and svg-text.js): XML entities, style sheets, switch, nested svg and
     // aspect ratios, gradients, patterns, clip paths, masks, markers, images, colors, lines, arcs, caps, symbols
     await require('./util/resvg')(file => !file.startsWith('filters/') && !file.startsWith('text/'), panic);

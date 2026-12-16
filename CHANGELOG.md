@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.4.2
+
+### Fixes
+
+- SVG: gradients evaluate their stops exactly instead of from 1024 samples, so a stripe between two hard color stops is as wide as its offsets say on long gradients: one narrower than a sample was lost, others were up to a pixel too wide. Other gradients change by at most one level (#97)
+
 ## 4.4.1
 
 ### Fixes
