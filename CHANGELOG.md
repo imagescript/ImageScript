@@ -9,6 +9,7 @@
   - SVGs: selectors, namespaces, style sheets, gradients and patterns with many entries, and compressed SVGs embedded in them
   - Fonts, in `renderText` and in SVGs: subroutines, composite glyphs, color glyphs, variation data and damaged tables
   - JPEG XL: frames larger than the pixel limit, frames that aren't shown, splines and patches
+  - TIFF: many strips or tiles that point to the same data, which was decoded again for each of them
 
   An SVG that embeds a compressed SVG over the limit fails as a whole; the embedded one was left out before. SVGs with very many masks, clip paths or reused texts can still take long, 4.x has limits for those
 
