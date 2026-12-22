@@ -9,6 +9,7 @@ import { EntropyDecoder, readClusters, readPermutation } from './entropy.ts';
 import { ModularImage, MAConfig, channel, decodeModular } from './modular.ts';
 import { FrameHeader, FLAG_SKIP_ADAPTIVE_LF_SMOOTHING } from './frame-header.ts';
 import { readDequantMatrices, DequantMatrices, MATRIX_INDEX } from './quant.ts';
+import type { WorkBudget } from './limits.ts';
 import { Block, dct2d, inverseTransform, scaleF } from './dct.ts';
 
 interface BlockContext {
@@ -196,14 +197,14 @@ export class VarDCT {
     }
 
     /** the LF coefficients of LF group g */
-    readLfCoefficients(r: BitReader, g: number, tree: MAConfig | null): void {
+    readLfCoefficients(r: BitReader, g: number, tree: MAConfig | null, work: WorkBudget): void {
         const extraPrecision = r.bits(2);
         const [x0, y0, w, h] = this.lfGroupBlocks(g);
         const size = (c: number): [number, number] => [this.hs[c] ? Math.ceil(w / 2) : w, this.vs[c] ? Math.ceil(h / 2) : h];
         // (Y, X, B)
         const order = [1, 0, 2];
         const image = new ModularImage(order.map(c => channel(...size(c), this.hs[c], this.vs[c])), this.bitDepth);
-        decodeModular(r, image, 1 + g, tree, Infinity, true);
+        decodeModular(r, image, 1 + g, tree, Infinity, true, work);
         const scale = 2 ** (9 - extraPrecision) / (this.g.globalScale * this.g.quantLf);
         order.forEach((c, i) => {
             const src = image.channels[i], q = this.lfQuant[c], lf = this.lf[c], stride = this.bw >> this.hs[c];
@@ -220,12 +221,12 @@ export class VarDCT {
     }
 
     /** the HF metadata of LF group g */
-    readHfMetadata(r: BitReader, g: number, tree: MAConfig | null): void {
+    readHfMetadata(r: BitReader, g: number, tree: MAConfig | null, work: WorkBudget): void {
         const [x0, y0, w, h] = this.lfGroupBlocks(g);
         const nbBlocks = 1 + r.bits(ceilLog2(w * h));
         const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
         const image = new ModularImage([channel(tw, th), channel(tw, th), channel(nbBlocks, 2), channel(w, h)], this.bitDepth);
-        decodeModular(r, image, 1 + 2 * this.f.numLfGroups + g, tree, Infinity, true);
+        decodeModular(r, image, 1 + 2 * this.f.numLfGroups + g, tree, Infinity, true, work);
         const [xFromY, bFromY, info, sharpness] = image.channels;
         for (let y = 0; y < th; y++) {
             for (let x = 0; x < tw; x++) {
@@ -266,8 +267,8 @@ export class VarDCT {
     }
 
     /** HfGlobal: the dequantization matrices, the HF presets and passes (their orders and distributions) */
-    readHfGlobal(r: BitReader, tree: MAConfig | null): void {
-        this.matrices = readDequantMatrices(r, this.bitDepth, 1 + 3 * this.f.numLfGroups, tree);
+    readHfGlobal(r: BitReader, tree: MAConfig | null, work: WorkBudget): void {
+        this.matrices = readDequantMatrices(r, this.bitDepth, 1 + 3 * this.f.numLfGroups, tree, work);
         this.numPresets = r.bits(ceilLog2(this.f.numGroups)) + 1;
         for (let p = 0; p < this.f.numPasses; p++) {
             let used = r.u32(0x5f, 0x13, 0, [0, 13]);
@@ -281,6 +282,8 @@ export class VarDCT {
                     continue;
                 }
                 const [bw, bh] = ORDER_SIZES[id], size = bw * bh;
+                // (up to 65536 coefficients per channel, whatever the frame's size)
+                work.charge(24 * size);
                 const perChannel: Uint16Array[] = [];
                 for (let c = 0; c < 3; c++) {
                     const perm = readPermutation(r, dec, size, size / 64), o = new Uint16Array(2 * size);
@@ -293,7 +296,10 @@ export class VarDCT {
                 orders.push(perChannel);
             }
             dec?.finish();
-            this.passes.push({ orders, dist: new EntropyDecoder(r, 495 * this.numPresets * this.g.ctx.numClusters) });
+            // (contexts by the number of groups: up to 500 million)
+            const contexts = 495 * this.numPresets * this.g.ctx.numClusters;
+            work.charge(2 * contexts);
+            this.passes.push({ orders, dist: new EntropyDecoder(r, contexts) });
         }
     }
 

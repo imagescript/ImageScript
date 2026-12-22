@@ -546,10 +546,23 @@ export function readPermutation(r: BitReader, dec: EntropyDecoder, size: number,
         lehmer.push(v);
         prev = v;
     }
-    const rest: number[] = [];
-    for (let i = skip; i < size; i++) rest.push(i);
+    // each value is the index of the next entry among those left: found in a tree of their counts (a Fenwick tree;
+    // removing them from an array took quadratic time)
+    const n = size - skip, counts = new Int32Array(n + 1), taken = new Uint8Array(n), top = n ? 1 << (31 - Math.clz32(n)) : 0;
+    for (let i = 1; i <= n; i++) counts[i] = i & -i;
     const out: number[] = [];
     for (let i = 0; i < skip; i++) out.push(i);
-    for (const v of lehmer) out.push(rest.splice(v, 1)[0]);
-    return out.concat(rest);
+    for (let v of lehmer) {
+        let at = 0;
+        for (let step = top; step; step >>= 1) {
+            if (at + step > n || counts[at + step] > v) continue;
+            at += step;
+            v -= counts[at];
+        }
+        taken[at] = 1;
+        out.push(skip + at);
+        for (let i = at + 1; i <= n; i += i & -i) counts[i]--;
+    }
+    for (let i = 0; i < n; i++) if (!taken[i]) out.push(skip + i);
+    return out;
 }

@@ -5,6 +5,7 @@
  */
 import { BitReader } from './bits.ts';
 import { ModularImage, MAConfig, channel, decodeModular } from './modular.ts';
+import type { WorkBudget } from './limits.ts';
 
 const f32 = Math.fround;
 
@@ -154,7 +155,7 @@ export interface DequantMatrices {
 }
 
 /** Reads the dequantization matrices (stream: the stream index of the first raw one) */
-export function readDequantMatrices(r: BitReader, bitDepth: number, stream: number, tree: MAConfig | null): DequantMatrices {
+export function readDequantMatrices(r: BitReader, bitDepth: number, stream: number, tree: MAConfig | null, work: WorkBudget): DequantMatrices {
     const encodings: Encoding[] = [];
     const allDefault = r.bool();
     for (let i = 0; i < 17; i++) {
@@ -163,6 +164,8 @@ export function readDequantMatrices(r: BitReader, bitDepth: number, stream: numb
             continue;
         }
         const mode = r.bits(3);
+        // (computing one takes about 0.1 us per coefficient: up to 65536 per channel, whatever the frame's size)
+        if (mode) work.charge(30 * MATRIX_SIZES[i][0] * MATRIX_SIZES[i][1]);
         if (mode >= 1 && mode <= 5 && ![0, 1, 2, 3, 9, 10].includes(i)) throw new Error('JPEG XL: invalid dequantization matrix encoding');
         const fixed = (n: number): number[][] => [0, 1, 2].map(() => Array.from({ length: n }, () => r.f16()));
         const dctParams = (): number[][] => {
@@ -187,7 +190,7 @@ export function readDequantMatrices(r: BitReader, bitDepth: number, stream: numb
             case 7: {
                 const [w, h] = MATRIX_SIZES[i], denominator = r.f16();
                 const image = new ModularImage([channel(w, h), channel(w, h), channel(w, h)], bitDepth);
-                decodeModular(r, image, stream + i, tree, Infinity, true);
+                decodeModular(r, image, stream + i, tree, Infinity, true, work);
                 encodings.push({ mode: 'raw', denominator, values: image.channels.map(c => c.data) });
                 break;
             }

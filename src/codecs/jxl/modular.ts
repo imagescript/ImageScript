@@ -5,6 +5,8 @@
  */
 import { BitReader, unpackSigned } from './bits.ts';
 import { EntropyDecoder } from './entropy.ts';
+import { LimitError } from '../../util/limits.ts';
+import type { WorkBudget } from './limits.ts';
 
 export interface Channel {
     w: number;
@@ -179,6 +181,17 @@ export interface Tree {
     predictor: Uint8Array;
     offset: Int32Array;
     multiplier: Int32Array;
+    /** the longest way to a leaf */
+    depth: number;
+    needs: TreeNeeds;
+}
+
+/** What the properties and predictors of a tree need */
+interface TreeNeeds {
+    maxProp: number;
+    usesWP: boolean;
+    /** the properties below 16 it has */
+    uses: Uint8Array;
 }
 
 /** A tree and the entropy code of its contexts */
@@ -228,29 +241,59 @@ export function readTree(r: BitReader, limit: number): MAConfig {
         }
     }
     dec.finish();
-    const tree: Tree = {
+    const nodes = {
         property: Int32Array.from(property), split: Int32Array.from(split), left: Int32Array.from(left), right: Int32Array.from(right),
         ctx: Int32Array.from(ctx), predictor: Uint8Array.from(predictor), offset: Int32Array.from(offset), multiplier: Int32Array.from(multiplier)
     };
-    validateTree(tree);
+    const tree: Tree = { ...nodes, depth: validateTree(nodes), needs: treeNeeds(nodes) };
     return { tree, code: new EntropyDecoder(r, leaves) };
 }
 
-// no split may be outside the range its ancestors leave, no tree deeper than 2048
-function validateTree(t: Tree): void {
-    const n = t.property.length, depth = new Int32Array(n);
-    const stack: [number, Map<number, [number, number]>][] = [[0, new Map<number, [number, number]>()]];
-    while (stack.length) {
-        const [i, ranges] = stack.pop() as [number, Map<number, [number, number]>];
-        if (depth[i] > 2048) throw new Error('JPEG XL: MA tree too deep');
+// no split may be outside the range its ancestors leave, no tree deeper than 2048: gives the depth
+function validateTree(t: Pick<Tree, 'property' | 'split' | 'left' | 'right'>): number {
+    // (the ranges of the properties at the current node, those of its ancestors restored on the way back)
+    const lo = new Float64Array(256).fill(-(2 ** 31)), hi = new Float64Array(256).fill(2 ** 31 - 1);
+    const path: { i: number, lo: number, hi: number, right: boolean }[] = [];
+    let depth = 0;
+    for (let i = 0; ;) {
         const p = t.property[i];
-        if (p < 0) continue;
-        const [lo, hi] = ranges.get(p) ?? [-(2 ** 31), 2 ** 31 - 1];
-        const v = t.split[i];
-        if (lo > v || hi <= v) throw new Error('JPEG XL: invalid MA tree');
-        depth[t.left[i]] = depth[t.right[i]] = depth[i] + 1;
-        stack.push([t.left[i], new Map(ranges).set(p, [v + 1, hi])], [t.right[i], new Map(ranges).set(p, [lo, v])]);
+        if (p >= 0) {
+            const v = t.split[i];
+            if (lo[p] > v || hi[p] <= v) throw new Error('JPEG XL: invalid MA tree');
+            path.push({ i, lo: lo[p], hi: hi[p], right: false });
+            if (path.length > 2048) throw new Error('JPEG XL: MA tree too deep');
+            depth = Math.max(depth, path.length);
+            lo[p] = v + 1;
+            i = t.left[i];
+            continue;
+        }
+        // a leaf: to the right side of the nearest node whose left one this ends
+        for (; ;) {
+            const n = path[path.length - 1];
+            if (!n) return depth;
+            const q = t.property[n.i];
+            lo[q] = n.lo;
+            if (!n.right) {
+                n.right = true;
+                hi[q] = t.split[n.i];
+                i = t.right[n.i];
+                break;
+            }
+            hi[q] = n.hi;
+            path.pop();
+        }
     }
+}
+
+function treeNeeds(t: Pick<Tree, 'property' | 'predictor'>): TreeNeeds {
+    let maxProp = -1, usesWP = false;
+    const uses = new Uint8Array(16);
+    for (let i = 0; i < t.property.length; i++) {
+        if (t.property[i] > maxProp) maxProp = t.property[i];
+        if (t.property[i] >= 0 && t.property[i] < 16) uses[t.property[i]] = 1;
+        if (t.property[i] === 15 || (t.property[i] < 0 && t.predictor[i] === 6)) usesWP = true;
+    }
+    return { maxProp, usesWP, uses };
 }
 
 // the tree with the decisions on the channel (property 0) and stream (1) made
@@ -283,10 +326,11 @@ function specialize(t: Tree, chan: number, stream: number): Tree {
         }
     }
     const pick = <T extends Int32Array | Uint8Array>(a: T): T => a.constructor === Uint8Array ? Uint8Array.from(order, i => a[i]) as T : Int32Array.from(order, i => a[i]) as T;
-    return {
+    const nodes = {
         property: pick(t.property), split: pick(t.split), left: Int32Array.from(left), right: Int32Array.from(right),
         ctx: pick(t.ctx), predictor: pick(t.predictor), offset: pick(t.offset), multiplier: pick(t.multiplier)
     };
+    return { ...nodes, depth: t.depth, needs: treeNeeds(nodes) };
 }
 
 // ---- transforms
@@ -335,6 +379,9 @@ function transform(r: BitReader): Transform {
     return t;
 }
 
+// (squeezing 259 channels of any size down to 8 pixels makes about 12000)
+const MAX_CHANNELS = 2 ** 16;
+
 /** A Modular image: channels (the first nbMeta of them meta channels) and the transforms to undo */
 /** Where an RCT's 3 channels go after it's undone (offsets from its first) */
 export function rctOrder(rctType: number): number[] {
@@ -382,13 +429,19 @@ export class ModularImage {
         }
     }
 
-    /** applies a transform to the channel list (MetaApply) */
-    meta(t: Transform): void {
+    /** applies a transform to the channel list (MetaApply), counting the work of undoing it */
+    meta(t: Transform, work: WorkBudget): void {
         const ch = this.channels;
-        if (t.id === TR_RCT) this.checkEqual(t.beginC, t.beginC + 2);
+        if (t.id === TR_RCT) {
+            this.checkEqual(t.beginC, t.beginC + 2);
+            work.charge(3 * ch[t.beginC].w * ch[t.beginC].h);
+        }
         else if (t.id === TR_PALETTE) {
             const end = t.beginC + t.numC - 1;
             this.checkEqual(t.beginC, end);
+            // (the palette is a channel to decode that the image's size doesn't bound)
+            const colors = t.nbColors + t.nbDeltas, samples = ch[t.beginC].w * ch[t.beginC].h;
+            work.charge(t.numC * (8 * colors + samples * (t.nbDeltas || t.predictor ? 8 : 1) + ch.length / 64));
             if (t.beginC >= this.nbMeta) this.nbMeta++;
             else {
                 if (end >= this.nbMeta) throw new Error('JPEG XL: invalid palette');
@@ -410,6 +463,8 @@ export class ModularImage {
                     const x = ch[c];
                     if (x.hshift > 30 || x.vshift > 30) throw new Error('JPEG XL: too many squeezes');
                     let w = x.w, h = x.h;
+                    work.charge(2 * w * h + 64 + ch.length / 64);
+                    if (ch.length >= MAX_CHANNELS) throw new LimitError(`JPEG XL: more than ${MAX_CHANNELS} channels`);
                     if (w === 0 || h === 0) throw new Error('JPEG XL: squeeze of an empty channel');
                     if (s.horizontal) {
                         x.w = (w + 1) >> 1;
@@ -625,8 +680,9 @@ function unsqueezeV(avg: Channel, res: Channel): Channel {
 /**
  * Reads a group's header and its channels (meta channels and those up to maxChanSize); undoes its transforms if asked
  * @param global the global tree (and entropy code), if there is one
+ * @param work what the transforms (up to 512 of them, each of all the samples) and palettes may take
  */
-export function decodeModular(r: BitReader, image: ModularImage, stream: number, global: MAConfig | null, maxChanSize: number, undo: boolean): void {
+export function decodeModular(r: BitReader, image: ModularImage, stream: number, global: MAConfig | null, maxChanSize: number, undo: boolean, work: WorkBudget): void {
     if (!image.channels.length) return;
     const useGlobal = r.bool();
     image.wp = wpHeader(r);
@@ -635,7 +691,7 @@ export function decodeModular(r: BitReader, image: ModularImage, stream: number,
     for (let i = 0; i < n; i++) {
         const t = transform(r);
         image.transforms.push(t);
-        image.meta(t);
+        image.meta(t, work);
     }
     const ch = image.channels;
     // the channels to decode
@@ -664,7 +720,7 @@ export function decodeModular(r: BitReader, image: ModularImage, stream: number,
     dec.begin(r);
     for (let i = 0; i < count; i++) {
         if (!ch[i].w || !ch[i].h) continue;
-        decodeChannel(r, dec, config.tree, image, i, stream, distMultiplier);
+        decodeChannel(r, dec, config.tree, image, i, stream, distMultiplier, work);
     }
     dec.finish();
     if (undo) image.undo();
@@ -687,18 +743,17 @@ function decodeGradient(r: BitReader, dec: EntropyDecoder, cluster: number, data
     }
 }
 
-function decodeChannel(r: BitReader, dec: EntropyDecoder, globalTree: Tree, image: ModularImage, chan: number, stream: number, distMultiplier: number): void {
+// the steps per sample through a tree that aren't counted as extra work (in a row on average)
+const FREE_DEPTH = 128;
+
+function decodeChannel(r: BitReader, dec: EntropyDecoder, globalTree: Tree, image: ModularImage, chan: number, stream: number, distMultiplier: number, work: WorkBudget): void {
     const c = image.channels[chan], { w, h } = c, data = c.data;
-    const t = specialize(globalTree, chan, stream);
+    // (a tree of more nodes than the channel has samples is used as it is: specializing it for every channel of every
+    // group took far longer than decoding them)
+    const t = globalTree.property.length <= w * h ? specialize(globalTree, chan, stream) : globalTree;
     const clusters = dec.clusters;
     // what the tree needs
-    let maxProp = -1, usesWP = false;
-    const uses = new Uint8Array(16);
-    for (let i = 0; i < t.property.length; i++) {
-        if (t.property[i] > maxProp) maxProp = t.property[i];
-        if (t.property[i] >= 0 && t.property[i] < 16) uses[t.property[i]] = 1;
-        if (t.property[i] === 15 || (t.property[i] < 0 && t.predictor[i] === 6)) usesWP = true;
-    }
+    const { maxProp, usesWP, uses } = t.needs;
     // (only the properties the tree asks for are computed; 8 needs 9 of the pixel before)
     const neighborProps = uses.subarray(4).some(u => u === 1), gradient = uses[8] === 1 || uses[9] === 1;
     if (t.property[0] < 0) {
@@ -725,14 +780,18 @@ function decodeChannel(r: BitReader, dec: EntropyDecoder, globalTree: Tree, imag
         const o = image.channels[j];
         if (o.w === w && o.h === h && o.hshift === c.hshift && o.vshift === c.vshift) refs.push(o);
     }
+    work.charge(refs.length * w * h);
     const props = new Int32Array(16 + 4 * numRefs);
     props[0] = chan;
     props[1] = stream;
     const wp = usesWP ? new WeightedPredictor(image.wp as WPHeader, w) : null;
     const { property, split, left: lc, right: rc, ctx, predictor, offset, multiplier } = t;
+    // (only in trees deeper than encoders make are the steps counted: they can take 2048 for every sample)
+    const deep = t.depth > FREE_DEPTH;
     for (let y = 0, i = 0; y < h; y++) {
         props[2] = y;
         props[9] = 0;
+        let steps = 0;
         for (let x = 0; x < w; x++, i++) {
             const left = x ? data[i - 1] : y ? data[i - w] : 0, top = y ? data[i - w] : left;
             const topleft = x && y ? data[i - w - 1] : left, topright = x + 1 < w && y ? data[i - w + 1] : top;
@@ -766,11 +825,13 @@ function decodeChannel(r: BitReader, dec: EntropyDecoder, globalTree: Tree, imag
                 props[19 + 4 * k] = v - g;
             }
             let node = 0;
-            while (property[node] >= 0) node = props[property[node]] > split[node] ? lc[node] : rc[node];
+            if (deep) for (; property[node] >= 0; steps++) node = props[property[node]] > split[node] ? lc[node] : rc[node];
+            else while (property[node] >= 0) node = props[property[node]] > split[node] ? lc[node] : rc[node];
             const v = unpackSigned(dec.readClustered(r, clusters[ctx[node]], distMultiplier));
             const guess = offset[node] + predict(predictor[node], left, top, toptop, topleft, topright, leftleft, toprightright, wpPred);
             data[i] = (Math.imul(v, multiplier[node]) + guess) | 0;
             wp?.update(data[i], x, y);
         }
+        if (steps > FREE_DEPTH * w) work.charge((steps - FREE_DEPTH * w) / 2);
     }
 }
