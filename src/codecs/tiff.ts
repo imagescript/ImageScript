@@ -149,9 +149,10 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     const compression = value(TAGS.Compression, 1);
     const photometric = value(TAGS.Photometric, samplesPerPixel >= 3 ? 2 : 1);
     const planar = value(TAGS.PlanarConfiguration, 1) === 2 && samplesPerPixel > 1;
-    const predictor = value(TAGS.Predictor, 1);
+    // (JPEG compressed data has no predictor and no bit order)
+    const predictor = compression === 7 ? 1 : value(TAGS.Predictor, 1);
     const sampleFormat = value(TAGS.SampleFormat, 1);
-    const fillOrder = value(TAGS.FillOrder, 1);
+    const fillOrder = compression === 7 ? 1 : value(TAGS.FillOrder, 1);
     const extraSamples = values(TAGS.ExtraSamples, []);
 
     if (COMPRESSION_NAMES[compression]) throw new Error(`TIFF: ${COMPRESSION_NAMES[compression]} compression is not supported`);
@@ -193,23 +194,24 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     if (samplesPerPixel > 32) throw new Error('TIFF: unsupported number of samples per pixel');
     const pixels = new Uint8Array(width * height * 4);
 
-    // JPEG compressed segments decode straight to RGBA
-    if (compression === 7) {
-        const jpegTables = tags.get(TAGS.JPEGTables);
-        const tables = jpegTables ? data.subarray(jpegTables.offset, jpegTables.offset + jpegTables.count) : null;
+    const jpegTables = tags.get(TAGS.JPEGTables);
+    const tables = jpegTables ? data.subarray(jpegTables.offset, jpegTables.offset + jpegTables.count) : null;
+    const jpegStream = (index: number): Uint8Array => {
+        const stream = segment(index);
+        if (!tables) return stream;
+        // abbreviated streams: tables (without EOI) + segment (without SOI)
+        const joined = new Uint8Array(tables.length - 2 + stream.length - 2);
+        joined.set(tables.subarray(0, tables.length - 2));
+        joined.set(stream.subarray(2), tables.length - 2);
+        return joined;
+    };
+
+    // JPEG compressed segments of the common layouts decode straight to RGBA
+    if (compression === 7 && !planar && samplesPerPixel === colorChannels && photometric !== 0 && photometric !== 3) {
         const transform = photometric === 6 ? 'ycc' : photometric === 2 ? 'rgb' : photometric === 5 ? 'cmyk' : null;
 
         for (let s = 0; s < segmentsPerPlane; s++) {
-            let stream = segment(s);
-            // abbreviated streams: tables (without EOI) + segment (without SOI)
-            if (tables) {
-                const joined = new Uint8Array(tables.length - 2 + stream.length - 2);
-                joined.set(tables.subarray(0, tables.length - 2));
-                joined.set(stream.subarray(2), tables.length - 2);
-                stream = joined;
-            }
-
-            const decoded = jpeg.decode(stream, { transform, maxPixels });
+            const decoded = jpeg.decode(jpegStream(s), { transform, maxPixels });
             blitRGBA(decoded.pixels, decoded.width, decoded.height, pixels, width, height, (s % segmentsAcross) * segmentWidth, (s / segmentsAcross | 0) * segmentHeight);
         }
 
@@ -220,7 +222,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     const samplesPerRow = planar ? 1 : samplesPerPixel;
     const planes = planar ? samplesPerPixel : 1;
     const subsampling = photometric === 6 ? values(TAGS.YCbCrSubSampling, [2, 2]) : [1, 1];
-    const subsampled = photometric === 6 && (subsampling[0] !== 1 || subsampling[1] !== 1);
+    const subsampled = compression !== 7 && photometric === 6 && (subsampling[0] !== 1 || subsampling[1] !== 1);
 
     if (subsampled) {
         if (tiled || planar || bps !== 8) throw new Error('TIFF: subsampled YCbCr is only supported for 8-bit strips');
@@ -253,6 +255,46 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     const common = !planar && (bps === 8 || bps === 16) && sampleFormat !== 2 && sampleFormat !== 3 && photometric <= 2;
     const high = bps === 16 ? (sampleLittle ? 1 : 0) : -1;
 
+    // the other JPEG layouts (separate planes, extra samples, inverted gray, palettes) decode to samples, a segment's
+    // `rows` rows like decompressSegment returns them
+    if (compression === 7 && bps !== 8) throw new Error(`TIFF: JPEG compression with ${bps}-bit samples is not supported`);
+    let surplus = 0;
+    const jpegSegment = (plane: number, s: number, rows: number): Uint8Array => {
+        const stream = jpegStream(plane * segmentsPerPlane + s);
+        const size = jpeg.header(stream);
+        const visibleWidth = Math.min(segmentWidth, width - (s % segmentsAcross) * segmentWidth);
+        const visibleRows = Math.min(rows, height - (s / segmentsAcross | 0) * segmentHeight);
+
+        // separate chroma planes may be subsampled: their streams are smaller than the luma's by the factors then (libtiff
+        // writes every plane after the luma like that, alpha too)
+        let h = 1, v = 1;
+        if (photometric === 6 && planar && plane > 0) {
+            const luma = jpeg.header(jpegStream(s));
+            if (size.width !== luma.width || size.height !== luma.height) {
+                [h, v] = subsampling;
+                if (![1, 2, 4].includes(h) || ![1, 2, 4].includes(v)) throw new Error('TIFF: unsupported YCbCr subsampling');
+                if (size.width !== Math.ceil(luma.width / h) || size.height !== Math.ceil(luma.height / v)) throw new Error('TIFF: the size of a chroma plane does not match its subsampling');
+            }
+        }
+
+        // a bigger stream is clipped (what many of them have too much counts like samples), a smaller one is damaged
+        if (size.width * h < visibleWidth || size.height * v < visibleRows) throw new Error('TIFF: a JPEG segment is smaller than its strip or tile');
+        surplus += Math.max(0, size.width * size.height - segmentWidth * segmentHeight) * samplesPerRow;
+        checkBytes(surplus, maxPixels);
+
+        const decoded = jpeg.decodeSamples(stream, maxPixels);
+        if (decoded.components !== samplesPerRow) throw new Error(`TIFF: a JPEG segment has ${decoded.components} components instead of ${samplesPerRow}`);
+        if (h === 1 && v === 1 && decoded.width === segmentWidth && decoded.height === rows) return decoded.samples;
+
+        const out = new Uint8Array(rows * segmentRowBytes);
+        for (let y = 0; y < visibleRows; y++) {
+            const from = (y / v | 0) * decoded.width * samplesPerRow, to = y * segmentRowBytes;
+            if (h === 1) out.set(decoded.samples.subarray(from, from + visibleWidth * samplesPerRow), to);
+            else for (let x = 0; x < visibleWidth; x++) out[to + x] = decoded.samples[from + (x / h | 0)];
+        }
+        return out;
+    };
+
     // strips of those convert straight from each strip's bytes (uncompressed ones without copying them)
     if (common && !tiled) {
         for (let s = 0; s < segmentsPerPlane; s++) {
@@ -260,7 +302,8 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
             if (rows <= 0) break;
             const expected = rows * rowBytes, stored = segment(s);
             const inPlace = fillOrder === 2 || predictor === 2 || predictor === 3;
-            const bytes = compression === 1 && !inPlace && stored.length >= expected ? stored : await decompressSegment(stored, compression, expected);
+            const bytes = compression === 7 ? jpegSegment(0, s, rows)
+                : compression === 1 && !inPlace && stored.length >= expected ? stored : await decompressSegment(stored, compression, expected);
             if (fillOrder === 2) reverseBits(bytes);
             if (predictor === 2) undoHorizontalPredictor(bytes, rowBytes, rows, samplesPerRow, bps, little);
             else if (predictor === 3) undoFloatingPointPredictor(bytes, rowBytes, rows, samplesPerRow, bps);
@@ -278,7 +321,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
             const rows = tiled ? segmentHeight : Math.min(segmentHeight, height - sy);
             const expected = rows * segmentRowBytes;
 
-            const bytes = await decompressSegment(segment(plane * segmentsPerPlane + s), compression, expected);
+            const bytes = compression === 7 ? jpegSegment(plane, s, rows) : await decompressSegment(segment(plane * segmentsPerPlane + s), compression, expected);
             if (fillOrder === 2) reverseBits(bytes);
             if (predictor === 2) undoHorizontalPredictor(bytes, segmentRowBytes, rows, samplesPerRow, bps, little);
             else if (predictor === 3) undoFloatingPointPredictor(bytes, segmentRowBytes, rows, samplesPerRow, bps);
@@ -310,6 +353,8 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
 
     const colormap = photometric === 3 ? values(TAGS.ColorMap, []) : [];
     if (photometric === 3 && colormap.length < 3 << bps) throw new Error('TIFF: missing color map');
+    // (some writers store 8-bit values in the color map: like libtiff, a map without any entry past them is used as is)
+    const shift = colormap.slice(0, 3 << bps).some(v => v >= 256) ? 8 : 0;
     const ycc = photometric === 6 ? ycbcrConversion(values) : null;
 
     for (let y = 0, o = 0; y < height; y++) {
@@ -317,9 +362,9 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
             if (photometric === 3) {
                 const index = sampleAt(x, y, 0).raw;
                 const entries = 1 << bps;
-                pixels[o] = colormap[index] >> 8;
-                pixels[o + 1] = colormap[entries + index] >> 8;
-                pixels[o + 2] = colormap[2 * entries + index] >> 8;
+                pixels[o] = colormap[index] >> shift;
+                pixels[o + 1] = colormap[entries + index] >> shift;
+                pixels[o + 2] = colormap[2 * entries + index] >> shift;
             } else if (photometric <= 1) {
                 const v = sampleAt(x, y, 0).value;
                 pixels[o] = pixels[o + 1] = pixels[o + 2] = photometric === 0 ? 255 - v : v;

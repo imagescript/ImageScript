@@ -148,6 +148,40 @@ function clamp8(v: number): number {
  * @return {{width: number, height: number, pixels: Uint8Array}}
  */
 export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS, scale = 1 }: DecodeOptions = {}): { width: number, height: number, pixels: Uint8Array, orientation: number, icc?: Uint8Array } {
+    const { frame, adobe, jfif, exif, xmp, icc } = readFrame(data, maxPixels, scale);
+    return { width: frame.width, height: frame.height, pixels: output(frame, adobe, jfif, transform), orientation: metadataOrientation(exif, xmp), icc };
+}
+
+/**
+ * Decodes a JPEG to the samples of its components, interleaved, without any color conversion (subsampled components
+ * are upsampled): for TIFF, whose tags say what the samples are
+ */
+export function decodeSamples(data: Uint8Array, maxPixels = MAX_PIXELS): { width: number, height: number, components: number, samples: Uint8Array } {
+    const { frame } = readFrame(data, maxPixels, 1);
+    const { width, height } = frame, count = frame.components.length;
+    const samples = new Uint8Array(width * height * count);
+
+    for (let c = 0; c < count; c++) {
+        const plane = upsample(frame.components[c], frame);
+        for (let y = 0, o = c; y < height; y++) {
+            plane.fill?.(y);
+            for (let x = 0, i = y * plane.stride; x < width; x++, i++, o += count) samples[o] = plane.samples[i];
+        }
+    }
+    return { width, height, components: count, samples };
+}
+
+interface DecodedFrame {
+    frame: Frame;
+    adobe: { transform: number } | null;
+    jfif: boolean;
+    exif?: Uint8Array;
+    xmp?: Uint8Array;
+    icc?: Uint8Array;
+}
+
+// reads all markers and scans: the frame with its components' coefficients or samples, and what the markers say
+function readFrame(data: Uint8Array, maxPixels: number, scale: number): DecodedFrame {
     if (data[0] !== 0xff || data[1] !== 0xd8) throw new Error('JPEG: invalid signature');
 
     const quantizationTables: Int32Array[] = [];
@@ -315,7 +349,7 @@ export function decode(data: Uint8Array, { transform, maxPixels = MAX_PIXELS, sc
         frame.width = Math.ceil(frame.width / scale);
         frame.height = Math.ceil(frame.height / scale);
     }
-    return { width: frame.width, height: frame.height, pixels: output(frame, adobe, jfif, transform), orientation: metadataOrientation(exif, xmp), icc };
+    return { frame, adobe, jfif, exif, xmp, icc };
 }
 
 // the start of an APP1 segment with an XMP packet: its namespace URI and a zero byte
