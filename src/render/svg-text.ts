@@ -333,7 +333,7 @@ export function parseVariationSettings(value: string): Record<string, number> {
     const out: Record<string, number> = {};
     if (value.trim().toLowerCase() === 'normal') return out;
     for (const part of value.split(',')) {
-        const m = /^\s*(["'])(.{4})\1\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*$/i.exec(part);
+        const m = /^\s*(["'])(.{4})\1\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)\s*$/i.exec(part);
         if (m) out[m[2]] = Number(m[3]);
     }
     return out;

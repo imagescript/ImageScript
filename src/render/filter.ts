@@ -233,28 +233,22 @@ function filterResult(filter: Filter, ts: Matrix, full: Pixmap): { image: Result
     const matrix = [ts[0], ts[1], ts[2], ts[3], ts[4] - x0, ts[5] - y0];
     const region = { x: 0, y: 0, width: outputRegion.width, height: outputRegion.height };
 
-    const results: Array<{ name: string, image: Result }> = [];
+    // (by their names, the last of a name counts)
+    const results = new Map<string, Result>();
     const input = (value: Input): Result => {
         if (value === 'SourceGraphic' || value === 'SourceAlpha') {
             const pixmap = clone(source);
             if (value === 'SourceAlpha') for (let i = 0; i < pixmap.data.length; i += 4) pixmap.data[i] = pixmap.data[i + 1] = pixmap.data[i + 2] = 0;
             return { pixmap, region, linear: false };
         }
-        for (let i = results.length - 1; i >= 0; i--) if (results[i].name === value.result) return results[i].image;
-        return input('SourceGraphic');
+        return results.get(value.result) ?? input('SourceGraphic');
     };
 
+    let last: Result | null = null;
     for (const primitive of filter.primitives) {
         const { kind } = primitive;
         let subregion = intRect(primitive.rect, matrix);
-        if (kind.type === 'offset' && typeof kind.input === 'object') {
-            const name = kind.input.result;
-            for (let i = results.length - 1; i >= 0; i--)
-                if (results[i].name === name) {
-                    subregion = results[i].image.region;
-                    break;
-                }
-        }
+        if (kind.type === 'offset' && typeof kind.input === 'object') subregion = results.get(kind.input.result)?.region ?? subregion;
 
         let result = apply(kind, primitive.linear, matrix, region, subregion, input);
         if (!sameRect(region, subregion)) {
@@ -263,11 +257,10 @@ function filterResult(filter: Filter, ts: Matrix, full: Pixmap): { image: Result
             if (kind.type !== 'offset') clearOutside(pixmap, subregion);
             result = { pixmap, region: subregion, linear: result.linear };
         }
-        results.push({ name: primitive.result, image: result });
+        results.set(primitive.result, last = result);
     }
 
-    const last = results.pop();
-    return last ? { image: last.image, region: outputRegion } : null;
+    return last && { image: last, region: outputRegion };
 }
 
 function apply(kind: Kind, linear: boolean, ts: Matrix, region: Rect, subregion: Rect, input: (value: Input) => Result): Result {

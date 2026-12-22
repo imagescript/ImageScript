@@ -65,6 +65,13 @@ interface XNode {
     computedParent?: Style | null;
     /** within <text> elements: the text and child elements in document order */
     content?: Array<string | XNode>;
+    /** its place among its parent's children, and in the document (in document order, with its last descendant's) */
+    index: number;
+    order: number;
+    last: number;
+    /** the names in its class attribute, and the style rules that match it (with the steps applying them takes), once they were needed */
+    classes?: string[];
+    matched?: { rules: Rule[], cost: number };
 }
 
 type Style = Record<string, string | undefined>;
@@ -132,7 +139,16 @@ interface Rule {
     specificity: number;
     order: number;
     match: (node: XNode) => boolean;
+    /** what an element needs to match: an id, a class or a name, of the selector's last part */
+    key: RuleKey;
     declarations: Declarations;
+    /** the steps applying its declarations takes */
+    cost: number;
+}
+
+interface RuleKey {
+    type: 'id' | 'class' | 'name' | 'any';
+    value: string;
 }
 
 interface Stop {
@@ -156,13 +172,82 @@ const SAMPLES = 16; // sub-scanlines per pixel
 // (the sub-scanlines' offsets in a pixel row)
 const OFFSETS = Float64Array.from({ length: SAMPLES }, (_, s) => (s + 0.5) / SAMPLES);
 
+// what one render may still take, besides points: `steps` of work on the document (a selector's part tested on an element, a
+// stretch of an attribute read again, ... some 20 to 50 ns each), the `units` of memory (some 100 bytes each) its elements,
+// attributes and selectors take, those of the SVGs embedded in it, and the bytes the compressed ones expand to
+interface Work {
+    steps: number;
+    units: number;
+    embedded: number;
+    expanded: number;
+    /** the computed styles elements may still keep */
+    styles: number;
+    /** the error for the limit that was exceeded */
+    exceeded: RangeError | null;
+}
+
+// the steps: 2^27 (some 5 s), and as many as reading the document once takes, so large documents have room for work that
+// grows with their size and only what multiplies (rules by elements, copies by attributes) reaches the limit
+const MAX_STEPS = 2 ** 27, STEPS_PER_ELEMENT = 256;
+// an element takes some 400 bytes, an attribute 40 to 200: 2^23 units (some 800 MB) are 2 million elements, or 700,000
+// with 8 attributes each. Maps and illustrations reach several hundred thousand
+const MAX_UNITS = 2 ** 23, ELEMENT_UNITS = 4, SELECTOR_UNITS = 8;
+// all SVGs embedded in one (at any depth) together: 2^21 units are 170,000 elements with 8 attributes each, more than the
+// MAX_INSTANCES elements of them that are drawn at most
+const MAX_EMBEDDED_UNITS = 2 ** 21;
+// the bytes of all compressed SVGs (embedded ones, and glyphs of fonts) decompressed: 27 KB made 20 MB of XML, and that
+// over 1 GB of elements. 16 MB are 160 bytes for each element that is drawn at most
+const MAX_EXPANDED = 2 ** 24;
+// the computed styles of elements kept for the next time they are drawn (some 3 KB each, so 400 MB). The ones after them
+// are computed each time
+const MAX_KEPT_STYLES = 2 ** 17;
+// (rendering is synchronous: the work left of the render that runs, unlimited outside of one)
+let work: Work = { steps: Infinity, units: Infinity, embedded: Infinity, expanded: Infinity, styles: Infinity, exceeded: null };
+
+function withWork<T>(run: () => T): T {
+    const previous = work;
+    work = { steps: MAX_STEPS, units: MAX_UNITS, embedded: MAX_EMBEDDED_UNITS, expanded: MAX_EXPANDED, styles: MAX_KEPT_STYLES, exceeded: null };
+    try {
+        const result = run();
+        // (also when the error was taken for a damaged font's)
+        if (work.exceeded) throw work.exceeded;
+        return result;
+    } finally {
+        work = previous;
+    }
+}
+
+function exceeded(what: string): RangeError {
+    return work.exceeded = new RangeError(`SVG too complex: ${what}`);
+}
+
+function spend(steps: number): void {
+    if ((work.steps -= steps) < 0)
+        throw exceeded(`matching its styles and reading its attributes takes more steps than a document of its size may (${MAX_STEPS} and ${STEPS_PER_ELEMENT} per element)`);
+}
+
+// a value that is read each time it's used: long ones take steps (short ones are part of what uses them)
+function spendLong(value: string | undefined, perCharacter = 1): void {
+    if (value !== undefined && value.length > 64) spend(value.length * perCharacter);
+}
+
+function takeUnits(units: number, embedded: boolean): void {
+    if ((work.units -= units) < 0 || (embedded && (work.embedded -= units) < 0))
+        throw exceeded(`${embedded ? 'the SVGs embedded in it have' : 'it has'} too many elements, attributes and style rules (${embedded ? MAX_EMBEDDED_UNITS : MAX_UNITS} at most, an element counting ${ELEMENT_UNITS} and a selector ${SELECTOR_UNITS})`);
+}
+
+/** renders an SVG, see {@link renderDocument} */
+export function render(...args: Parameters<typeof renderDocument>): ReturnType<typeof renderDocument> {
+    return withWork(() => renderDocument(...args));
+}
+
 /**
  * @param {string|Uint8Array} source
  * @param {number} mode 1 = scale by size, 2 = fit width to size, 3 = fit height to size
  * @param {number} size
  * @return {{width: number, height: number, pixels: Uint8Array}}
  */
-export function render(source: string | Uint8Array, mode: 'scale' | 'width' | 'height', size: number, images: Map<string, RasterImage> = new Map(), fonts: Uint8Array[] = []): { width: number, height: number, pixels: Uint8Array } {
+function renderDocument(source: string | Uint8Array, mode: 'scale' | 'width' | 'height', size: number, images: Map<string, RasterImage> = new Map(), fonts: Uint8Array[] = []): { width: number, height: number, pixels: Uint8Array } {
     if (typeof source !== 'string') source = decodeUTF8(source);
 
     const root = parseXML(source).children.find(node => node.name === 'svg' && node.svg);
@@ -279,7 +364,12 @@ function dataURI(href: string): { type: string, data: Uint8Array } | null {
 
 // an embedded SVG's text, decompressed if it's gzipped (svgz)
 function svgText(data: Uint8Array): string {
-    return decodeUTF8(data[0] === 0x1f && data[1] === 0x8b ? gunzip(data, 1 << 26) : data);
+    if (data[0] !== 0x1f || data[1] !== 0x8b) return decodeUTF8(data);
+    // (its last 4 bytes are its size decompressed; Deflate makes at most 1032 bytes of one: more is damage)
+    const end = data.length, size = (data[end - 4] | data[end - 3] << 8 | data[end - 2] << 16 | data[end - 1] << 24) >>> 0;
+    if (size > 1032 * end) throw new Error('gzip: invalid size');
+    if ((work.expanded -= size) < 0) throw exceeded(`the compressed SVGs embedded in it expand to more than ${MAX_EXPANDED} bytes`);
+    return decodeUTF8(gunzip(data, size));
 }
 
 // whether bytes start like a PNG, JPEG, GIF or WebP (resvg sniffs text/plain data)
@@ -293,11 +383,13 @@ function nestedSvg(href: string): NestedSvg | null {
     const uri = dataURI(href);
     if (!uri || (uri.type !== 'image/svg+xml' && (uri.type !== 'text/plain' || isRaster(uri.data)))) return null;
     try {
-        const root = parseXML(svgText(uri.data)).children.find(node => node.name === 'svg' && node.svg);
+        const root = parseXML(svgText(uri.data), true).children.find(node => node.name === 'svg' && node.svg);
         if (!root) return null;
         const { width, height } = documentSize(root);
-        return width > 0 && height > 0 ? { width, height, document: new Document(root) } : null;
-    } catch {
+        return width > 0 && height > 0 ? { width, height, document: new Document(root, true) } : null;
+    } catch (err) {
+        // (the limits are the whole render's: exceeding one ends it)
+        if (err === work.exceeded) throw err;
         return null;
     }
 }
@@ -307,12 +399,17 @@ function nestedSvg(href: string): NestedSvg | null {
  * caller to decode: the bytes are given for the raster images in data URIs, the others must come from the caller
  */
 export function imageReferences(source: string | Uint8Array): Array<{ href: string, data?: Uint8Array }> {
+    return withWork(() => findImages(source));
+}
+
+function findImages(source: string | Uint8Array): Array<{ href: string, data?: Uint8Array }> {
     const found: Array<{ href: string, data?: Uint8Array }> = [], seen = new Set<string>();
     const visit = (text: () => string, depth: number): void => {
         let root: XNode;
         try {
-            root = parseXML(text());
-        } catch {
+            root = parseXML(text(), depth > 0);
+        } catch (err) {
+            if (err === work.exceeded) throw err;
             return;
         }
         const stack = [root];
@@ -345,24 +442,50 @@ export function imageReferences(source: string | Uint8Array): Array<{ href: stri
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-function parseXML(text: string): XNode {
+// a DOCTYPE with an internal subset (<!DOCTYPE ... [ ... ]>): where it starts and ends, and the subset. Scanned once
+// (a regular expression ran to the end from each of many unclosed ones)
+function internalSubset(text: string): { index: number, end: number, subset: string } | null {
+    const start = /<!DOCTYPE/gi, bracket = /[[>]/g;
+    for (let match = start.exec(text); match; match = start.exec(text)) {
+        bracket.lastIndex = start.lastIndex;
+        const opening = bracket.exec(text);
+        if (!opening) return null;
+        if (opening[0] === '[') {
+            const close = /\]\s*>/g;
+            close.lastIndex = bracket.lastIndex;
+            const closing = close.exec(text);
+            // (one that starts later isn't closed either)
+            return closing && { index: match.index, end: close.lastIndex, subset: text.slice(bracket.lastIndex, closing.index) };
+        }
+        start.lastIndex = bracket.lastIndex;
+    }
+    return null;
+}
+
+function parseXML(text: string, embedded = false): XNode {
     // (line ends are normalized to line feeds, like XML parsers do: files checked out with CR LF read the same)
     text = text.replace(/\r\n?/g, '\n');
-    const root: XNode = { name: '#root', attrs: {}, children: [], text: '', svg: false };
+    const root: XNode = { name: '#root', attrs: {}, children: [], text: '', svg: false, index: 0, order: 0, last: 0 };
     const stack: XNode[] = [root];
-    const namespaces: Array<Record<string, string>> = [{ '': SVG_NS }];
+    // the namespaces in scope: for each prefix the ones declared, the innermost last, and for each open element the
+    // prefixes it declares (null if it doesn't; a copy of all of them for each element took gigabytes)
+    const namespaces = new Map<string, string[]>([['', [SVG_NS]]]);
+    const declared: Array<string[] | null> = [null];
+    const undeclare = (prefixes: string[] | null | undefined): void => {
+        if (prefixes) for (const prefix of prefixes) namespaces.get(prefix)?.pop();
+    };
     const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'' };
 
     // entities declared in the DOCTYPE may contain markup, expand them before parsing
-    const doctype = /<!DOCTYPE[^[>]*\[([\s\S]*?)\]\s*>/i.exec(text);
+    const doctype = internalSubset(text);
     if (doctype) {
         const custom: Record<string, string> = {};
-        for (const [, name, a, b] of doctype[1].matchAll(/<!ENTITY\s+([\w.-]+)\s+(?:"([^"]*)"|'([^']*)')\s*>/g))
+        for (const [, name, a, b] of doctype.subset.matchAll(/<!ENTITY\s+([\w.-]+)\s+(?:"([^"]*)"|'([^']*)')\s*>/g))
             custom[name] = a !== undefined ? a : b;
 
         // nested entities can grow exponentially ("billion laughs"), so the expansion is capped
         const limit = Math.max(1 << 20, text.length * 16);
-        let rest = text.slice(doctype.index + doctype[0].length);
+        let rest = text.slice(doctype.end);
         for (let pass = 0; pass < 4; pass++) {
             let size = rest.length;
             rest = rest.replace(/&([\w.-]+);/g, (match: string, name: string): string => {
@@ -386,6 +509,7 @@ function parseXML(text: string): XNode {
         if (node.content) node.content.push(value);
     };
 
+    work.steps += text.length;
     let i = 0;
     while (i < text.length) {
         if (text[i] !== '<') {
@@ -417,7 +541,7 @@ function parseXML(text: string): XNode {
             const end = text.indexOf('>', i);
             if (stack.length > 1) {
                 stack.pop();
-                namespaces.pop();
+                undeclare(declared.pop());
             }
             i = end === -1 ? text.length : end + 1;
         } else {
@@ -428,7 +552,10 @@ function parseXML(text: string): XNode {
             }
 
             const qualified = match[1];
-            const node: XNode = { name: '', attrs: {}, children: [], text: '', svg: false };
+            takeUnits(ELEMENT_UNITS, embedded);
+            work.steps += STEPS_PER_ELEMENT;
+            const node: XNode = { name: '', attrs: {}, children: [], text: '', svg: false, index: 0, order: 0, last: 0 };
+            let prefixes: string[] | null = null;
             i += match[0].length;
 
             const attribute = /\s*([^\s=/>]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/y;
@@ -437,21 +564,24 @@ function parseXML(text: string): XNode {
                 attribute.lastIndex = i;
                 const a = attribute.exec(text);
                 if (!a) break;
+                takeUnits(1, embedded);
                 node.attrs[a[1]] = decode(a[2] !== undefined ? a[2] : a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : '');
                 i = attribute.lastIndex;
             }
 
             // resolve the element's namespace
-            const scope = Object.assign({}, namespaces[namespaces.length - 1]);
             for (const name in node.attrs) {
-                if (name === 'xmlns') scope[''] = node.attrs[name];
-                else if (name.startsWith('xmlns:')) scope[name.slice(6)] = node.attrs[name];
+                if (name !== 'xmlns' && !name.startsWith('xmlns:')) continue;
+                const prefix = name.slice(6), values = namespaces.get(prefix);
+                if (values) values.push(node.attrs[name]);
+                else namespaces.set(prefix, [node.attrs[name]]);
+                (prefixes ??= []).push(prefix);
             }
 
             const colon = qualified.indexOf(':');
             const prefix = colon === -1 ? '' : qualified.slice(0, colon);
             node.name = colon === -1 ? qualified : qualified.slice(colon + 1);
-            node.svg = scope[prefix] === SVG_NS;
+            node.svg = namespaces.get(prefix)?.at(-1) === SVG_NS;
 
             const close = /\s*(\/?)>/y;
             close.lastIndex = i;
@@ -465,8 +595,8 @@ function parseXML(text: string): XNode {
             if (parent.content || (node.name === 'text' && node.svg)) node.content = [];
             if (!end || !end[1]) {
                 stack.push(node);
-                namespaces.push(scope);
-            }
+                declared.push(prefixes);
+            } else undeclare(prefixes);
         }
     }
 
@@ -480,14 +610,25 @@ function parseXML(text: string): XNode {
 // the id of the first url(#id) reference in a value (quoted or not, ids without whitespace or quotes), scanned
 // linearly (a regular expression backtracked quadratically on runs of spaces)
 function urlReference(value: string): string | null {
-    let close = -1;
+    const space = (i: number): boolean => /\s/.test(value[i]), quote = (i: number): boolean => value[i] === '"' || value[i] === "'";
+    // the next closing parenthesis, the end of what's before it (without spaces and a quote), and the next character that
+    // can't be in an id: kept for the references that start before them, many unclosed ones share them
+    let close = -1, end = -1, stop = -1;
     for (let open = value.indexOf('url('); open >= 0; open = value.indexOf('url(', open + 4)) {
-        if (close < open && (close = value.indexOf(')', open)) < 0) return null;
-        let inner = value.slice(open + 4, close).trim();
-        if (inner.startsWith('"') || inner.startsWith("'")) inner = inner.slice(1);
-        if (inner.endsWith('"') || inner.endsWith("'")) inner = inner.slice(0, -1);
-        inner = inner.trim();
-        if (/^#[^'"\s]+$/.test(inner)) return inner.slice(1);
+        if (close < open) {
+            if ((close = value.indexOf(')', open)) < 0) return null;
+            end = close;
+            while (end > open + 4 && space(end - 1)) end--;
+            if (end > open + 4 && quote(end - 1)) end--;
+            while (end > open + 4 && space(end - 1)) end--;
+        }
+        let start = open + 4;
+        while (start < end && space(start)) start++;
+        if (start < end && quote(start)) start++;
+        while (start < end && space(start)) start++;
+        if (start + 1 >= end || value[start] !== '#') continue;
+        if (stop <= start) for (stop = start + 1; stop < end && !space(stop) && !quote(stop);) stop++;
+        if (stop >= end) return value.slice(start + 1, end);
     }
     return null;
 }
@@ -518,7 +659,7 @@ function blockEnd(text: string, open: number): number {
 
 // style rules (selectors { declarations }); at-rules (@media, @import, ...) and malformed rules are skipped. Scanned
 // with indexOf, linear in the length (regular expressions backtracked quadratically on text without braces)
-function parseStyleSheet(text: string): Rule[] {
+function parseStyleSheet(text: string, embedded: boolean): Rule[] {
     const rules: Rule[] = [];
     text = stripComments(text);
 
@@ -551,9 +692,16 @@ function parseStyleSheet(text: string): Rule[] {
         // (rules with nested blocks are invalid)
         if (body.includes('{')) continue;
         const declarations = parseDeclarations(body);
+        let cost = 0;
+        for (const values of [declarations.normal, declarations.important])
+            for (const name in values) {
+                takeUnits(1, embedded);
+                cost += 32 + values[name].length;
+            }
         for (const selector of text.slice(start, open).split(',')) {
-            const parsed = parseSelector(selector.trim());
-            if (parsed) rules.push({ ...parsed, order: order++, declarations });
+            const parsed = parseSelector(selector.trim(), embedded);
+            // (one without declarations changes nothing)
+            if (parsed && cost) rules.push({ ...parsed, order: order++, declarations, cost });
         }
     }
 
@@ -561,13 +709,14 @@ function parseStyleSheet(text: string): Rule[] {
 }
 
 // supports type, universal, class, id, attribute and :first-child selectors with descendant, child and sibling combinators
-function parseSelector(selector: string): { specificity: number, match: (node: XNode) => boolean } | null {
+function parseSelector(selector: string, embedded: boolean): Pick<Rule, 'specificity' | 'match' | 'key'> | null {
     const tokens = selector.match(/\s*[>+~]\s*|\s+|[^\s>+~]+/g);
     if (!tokens) return null;
 
     const compounds: Array<{ combinator: string | null, test: (node: XNode) => boolean }> = [];
     let combinator = null;
     let specificity = 0;
+    let key: RuleKey = { type: 'any', value: '' };
 
     for (const token of tokens) {
         const trimmed = token.trim();
@@ -576,20 +725,30 @@ function parseSelector(selector: string): { specificity: number, match: (node: X
             continue;
         }
 
+        takeUnits(SELECTOR_UNITS, embedded);
         const tests: Array<(node: XNode) => boolean> = [];
+        // (the last compound's id, else a class, else its name)
+        key = { type: 'any', value: '' };
         const part = /([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*)))?\s*\]|:(first-child)|(.)/g;
         for (const m of trimmed.matchAll(part)) {
             if (m[10] !== undefined) return null;
             if (m[1]) {
                 if (m[1] !== '*') {
                     tests.push(node => node.name === m[1]);
+                    if (key.type === 'any') key = { type: 'name', value: m[1] };
                     specificity += 1;
                 }
             } else if (m[2]) {
                 tests.push(node => node.attrs.id === m[2]);
+                key = { type: 'id', value: m[2] };
                 specificity += 100;
             } else if (m[3]) {
-                tests.push(node => (node.attrs.class || '').split(/\s+/).includes(m[3]));
+                tests.push(node => {
+                    const classes = classesOf(node);
+                    if (classes.length > 16) spend(classes.length >> 4);
+                    return classes.includes(m[3]);
+                });
+                if (key.type !== 'id') key = { type: 'class', value: m[3] };
                 specificity += 10;
             } else if (m[4]) {
                 const name = m[4], op = m[5], value = m[6] !== undefined ? m[6] : m[7] !== undefined ? m[7] : m[8];
@@ -597,6 +756,8 @@ function parseSelector(selector: string): { specificity: number, match: (node: X
                     const v = node.attrs[name];
                     if (v === undefined) return false;
                     if (!op) return true;
+                    // (a search takes up to the product of the lengths)
+                    spend(op === '~=' ? v.length >> 2 : op === '*=' ? v.length * (value.length + 16) / 64 : value.length >> 4);
                     if (op === '=') return v === value;
                     if (op === '~=') return v.split(/\s+/).includes(value);
                     if (op === '^=') return v.startsWith(value);
@@ -606,35 +767,144 @@ function parseSelector(selector: string): { specificity: number, match: (node: X
                 });
                 specificity += 10;
             } else if (m[9]) {
-                tests.push(node => !node.parent || node.parent.children.find(c => c.name) === node);
+                tests.push(node => {
+                    if (!node.parent) return true;
+                    for (const child of node.parent.children) {
+                        if (child.name) return child === node;
+                        spend(1);
+                    }
+                    return false;
+                });
                 specificity += 10;
             }
         }
 
-        compounds.push({ combinator: compounds.length ? combinator || ' ' : null, test: node => tests.every(t => t(node)) });
+        compounds.push({ combinator: compounds.length ? combinator || ' ' : null, test: tests.length === 1 ? tests[0] : node => tests.every(t => t(node)) });
         combinator = null;
     }
 
     if (!compounds.length) return null;
 
-    const matchAt = (node: XNode | undefined, index: number): boolean => {
-        if (!node || !compounds[index].test(node)) return false;
-        if (index === 0) return true;
-
-        const { combinator } = compounds[index];
-        if (combinator === '>') return matchAt(node.parent, index - 1);
-        if (combinator === '+' || combinator === '~') {
-            const siblings = node.parent ? node.parent.children : [];
-            const position = siblings.indexOf(node);
-            if (combinator === '+') return matchAt(siblings[position - 1], index - 1);
-            return siblings.slice(0, position).some(sibling => matchAt(sibling, index - 1));
+    const test = (node: XNode, index: number): boolean => {
+        spend(1);
+        return compounds[index].test(node);
+    };
+    // the nearest ancestor from a node on, and the nearest sibling before a node, that match a compound
+    const ancestor = (node: XNode | undefined, index: number): XNode | undefined => {
+        while (node && !test(node, index)) node = node.parent;
+        return node;
+    };
+    // (for the first compound any will do: the first of the parent's children that matches is kept for the next element,
+    // the ones before `end` don't)
+    const first = { parent: undefined as XNode | undefined, end: 0 };
+    const sibling = (node: XNode, index: number): XNode | undefined => {
+        const siblings = node.parent ? node.parent.children : [];
+        // (an element that isn't among its parent's children, an feImage's image, comes after all but the last)
+        const position = siblings[node.index] === node ? node.index : siblings.length - 1;
+        if (index === 0) {
+            if (first.parent !== node.parent) {
+                first.parent = node.parent;
+                first.end = 0;
+            }
+            while (first.end < position && !test(siblings[first.end], 0)) first.end++;
+            return first.end < position ? siblings[first.end] : undefined;
         }
-        for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent)
-            if (matchAt(ancestor, index - 1)) return true;
-        return false;
+        for (let i = position - 1; i >= 0; i--) if (test(siblings[i], index)) return siblings[i];
+        return undefined;
     };
 
-    return { specificity, match: node => matchAt(node, compounds.length - 1) };
+    // Matched from the last compound to the first, each at the nearest element its combinator allows. When one doesn't
+    // match, only the choices of the last "~" and the last descendant combinator are made again, at the next element: an
+    // ancestor further up only has fewer ancestors, and a sibling further ahead the same ones and fewer siblings, so
+    // there's nothing to gain from the choices before (trying all of them took exponential time)
+    const match = (node: XNode): boolean => {
+        let index = compounds.length - 1;
+        if (!test(node, index)) return false;
+        let above: XNode | null = null, aboveIndex = 0, before: XNode | null = null, beforeIndex = 0;
+        while (index > 0) {
+            const { combinator } = compounds[index];
+            let next: XNode | undefined;
+            index--;
+            if (combinator === '>' || combinator === '+') {
+                const siblings = node.parent ? node.parent.children : [];
+                next = combinator === '>' ? node.parent : siblings[node.index] === node ? siblings[node.index - 1] : undefined;
+                if (next && !test(next, index)) next = undefined;
+            } else if (combinator === '~') {
+                before = (next = sibling(node, index)) ?? null;
+                beforeIndex = index;
+            } else {
+                above = (next = ancestor(node.parent, index)) ?? null;
+                aboveIndex = index;
+                before = null;
+                if (!above) return false;
+            }
+            if (!next && before) {
+                before = (next = sibling(before, index = beforeIndex)) ?? null;
+            }
+            if (!next && above) {
+                above = (next = ancestor(above.parent, index = aboveIndex)) ?? null;
+                before = null;
+            }
+            if (!next) return false;
+            node = next;
+        }
+        return true;
+    };
+
+    return { specificity, key, match };
+}
+
+function classesOf(node: XNode): string[] {
+    return node.classes ??= (node.attrs.class || '').split(/\s+/);
+}
+
+const UNMATCHED: { rules: Rule[], cost: number } = { rules: [], cost: 0 };
+
+// the rules of a style sheet by what their selectors' last parts need, to try only those on an element that can match
+class RuleIndex {
+    private readonly rules: Record<RuleKey['type'], Map<string, Rule[]>> = { id: new Map(), class: new Map(), name: new Map(), any: new Map() };
+    readonly size: number;
+
+    /** @param rules in the order they apply in */
+    constructor(rules: Rule[]) {
+        this.size = rules.length;
+        for (let i = 0; i < rules.length; i++) {
+            const rule = rules[i], map = this.rules[rule.key.type], list = map.get(rule.key.value);
+            // (their order from here on is the one they apply in)
+            rule.order = i;
+            if (list) list.push(rule);
+            else map.set(rule.key.value, [rule]);
+        }
+    }
+
+    /** the rules that match an element, in the order they apply in, and the steps applying them and its own attributes takes */
+    of(node: XNode): { rules: Rule[], cost: number } {
+        if (!node.matched) {
+            const rules: Rule[] = [];
+            const add = (list: Rule[] | undefined): void => {
+                if (list) for (const rule of list) if (rule.match(node)) rules.push(rule);
+            };
+            if (this.size) {
+                add(this.rules.any.get(''));
+                add(this.rules.name.get(node.name));
+                if (node.attrs.id !== undefined) add(this.rules.id.get(node.attrs.id));
+                if (node.attrs.class) for (const name of new Set(classesOf(node))) add(this.rules.class.get(name));
+                rules.sort((a, b) => a.order - b.order);
+            }
+            let cost = 0;
+            for (const rule of rules) cost += rule.cost;
+            for (const name in node.attrs) if (node.attrs[name].length > 64 && (name === 'style' || PROPERTIES.has(name))) cost += 2 * node.attrs[name].length;
+            node.matched = cost ? { rules, cost } : UNMATCHED;
+        }
+        return node.matched;
+    }
+
+    /** the same rules, to apply them */
+    match(node: XNode): Rule[] {
+        const { rules, cost } = this.of(node);
+        spend(cost);
+        return rules;
+    }
 }
 
 // returns {normal: {name: value}, important: {name: value}}
@@ -691,6 +961,26 @@ function validProperty(name: string, value: string): boolean {
 // document & rendering
 // ---------------------------------------------------------------------------
 
+/** the stops of a gradient, with their colors for the opacity last used */
+interface GradientStops {
+    list: Stop[];
+    colors: { opacity: number, table: Color[] } | null;
+}
+
+/** what's read of a filter's primitives, by their place among its children: the kind and its result's name */
+interface FilterPrimitives {
+    list: Array<{ kind: Kind | undefined, result: string } | undefined>;
+    /** the names given, those and the ones made up, and the number of the next one made up */
+    names: Set<string>;
+    results: Set<string>;
+    index: number;
+}
+
+// whether an element is another one or within it
+function contains(outer: XNode, node: XNode): boolean {
+    return outer.order <= node.order && node.order <= outer.last;
+}
+
 // the most elements to render through <use> references (like librsvg's limit), and dashes of a path
 const MAX_INSTANCES = 100000;
 const MAX_DASHES = 1000000;
@@ -703,7 +993,14 @@ class Document {
     ids: Map<string, XNode>;
     active: Set<XNode>;
     root: XNode;
-    rules: Rule[];
+    rules: RuleIndex;
+    /** the elements in document order, while the document is set up */
+    private elements: XNode[] = [];
+    /** what's read of paint servers and filters once for all the elements that use them */
+    private readonly gradients = new Map<XNode, Record<string, string>>();
+    private readonly stops = new Map<XNode, GradientStops>();
+    private readonly patterns = new Map<XNode, { attrs: Record<string, string>, content: XNode | null }>();
+    private readonly filters = new Map<XNode, FilterPrimitives>();
     /** decoded raster images by their href */
     images: Map<string, RasterImage> = new Map();
     /** the SVGs of data URIs, parsed */
@@ -715,28 +1012,38 @@ class Document {
     outputScale = 1;
     texts = new WeakMap<XNode, { style: Style, width: number, height: number, scale: number, layout: TextOutput<Style> | null }>();
 
-    constructor(root: XNode) {
+    /** @param embedded whether it's an SVG embedded in another one or a font */
+    constructor(root: XNode, embedded = false) {
         this.ids = new Map();
         this.active = new Set(); // clip paths and masks being rendered, to break reference cycles
         const styles: string[] = [];
 
         // in document order, with a stack instead of recursion (documents can nest elements arbitrarily deep)
-        const stack = [root];
+        const stack = [root], nodes = this.elements;
         while (stack.length) {
             const node = stack.pop() as XNode;
+            node.order = node.last = nodes.length;
+            nodes.push(node);
             if (node.attrs.id && !this.ids.has(node.attrs.id)) this.ids.set(node.attrs.id, node);
             if (node.name === 'style' && node.svg && (!node.attrs.type || node.attrs.type === 'text/css')) styles.push(node.text);
             for (let i = node.children.length - 1; i >= 0; i--) {
                 node.children[i].parent = node;
+                node.children[i].index = i;
                 stack.push(node.children[i]);
             }
         }
 
+        for (let i = nodes.length - 1; i > 0; i--) {
+            const { parent, last } = nodes[i];
+            if (parent && parent.last < last) parent.last = last;
+        }
+
         this.root = root;
-        this.rules = parseStyleSheet(styles.join('\n'));
+        this.rules = new RuleIndex(parseStyleSheet(styles.join('\n'), embedded));
         this.embedded = embeddedFonts(styles.join('\n'));
         for (const name of ['fill', 'stroke']) this.breakPatternCycles(name);
         this.breakImageCycles();
+        this.elements = [];
     }
 
     // like usvg: an element an feImage shows loses its filter if that's the feImage's filter
@@ -748,6 +1055,7 @@ class Document {
             if (node.name !== 'feImage' || !node.parent || !node.parent.attrs.id) continue;
             const href = this.href(node)?.trim(), target = href?.startsWith('#') ? this.reference(href) : null;
             if (!target) continue;
+            spend(4 * ((target.attrs.style ?? '').length + (target.attrs.filter ?? '').length));
             const inline = target.attrs.style ? parseDeclarations(target.attrs.style) : null;
             const filter = inline?.important.filter ?? inline?.normal.filter ?? target.attrs.filter;
             if (filter && [...filter.matchAll(/url\(\s*['"]?#([^'")\s]+)/g)].some(m => m[1] === node.parent?.attrs.id)) this.unpaint(target, 'filter');
@@ -761,23 +1069,59 @@ class Document {
             const inline = node.attrs.style ? parseDeclarations(node.attrs.style) : null;
             return inline?.important[name] ?? inline?.normal[name] ?? node.attrs[name];
         };
-        const descendants = (node: XNode): XNode[] => {
-            const list: XNode[] = [], stack = [...node.children];
-            while (stack.length) {
-                const n = stack.shift() as XNode;
-                list.push(n);
-                stack.unshift(...n.children);
-            }
-            return list;
+        const nodes = this.elements, patterns = nodes.filter(node => node.name === 'pattern' && node !== this.root);
+        if (!patterns.length) return;
+        // the elements painted with (or referencing) an element, in document order: those within patterns, and within what
+        // the elements in patterns are painted with. (Descendants are a range of the document's order; walking them for
+        // each pattern and each element in it took cubic time)
+        const users = new Map<XNode, XNode[]>();
+        const linked: XNode[] = [];
+        const read = new Uint8Array(nodes.length);
+        const readWithin = (roots: XNode[]): void => {
+            let next = 0;
+            roots.sort((a, b) => a.order - b.order);
+            for (const { order, last } of roots)
+                for (next = Math.max(next, order + 1); next <= last; next++) {
+                    if (read[next]) continue;
+                    read[next] = 1;
+                    const target = this.reference(paintOf(nodes[next]));
+                    if (!target) continue;
+                    const list = users.get(target);
+                    if (list) list.push(nodes[next]);
+                    else {
+                        users.set(target, [nodes[next]]);
+                        linked.push(target);
+                    }
+                }
         };
-        const patterns = descendants(this.root).filter(node => node.name === 'pattern');
-        for (const pattern of patterns) {
-            for (const node of descendants(pattern)) {
-                const linked = this.reference(paintOf(node));
-                if (!linked) continue;
-                if (linked === pattern) this.unpaint(node, name);
-                else for (const inner of descendants(linked)) if (this.reference(paintOf(inner)) === pattern) this.unpaint(inner, name);
+        readWithin([...patterns]);
+        readWithin([...linked]);
+        for (const list of users.values()) list.sort((a, b) => a.order - b.order);
+
+        // whether one of them is a descendant of a pattern
+        const usedWithin = (list: XNode[], { order, last }: XNode): boolean => {
+            let low = 0, high = list.length;
+            while (low < high) {
+                const middle = (low + high) >>> 1;
+                if (list[middle].order <= order) low = middle + 1;
+                else high = middle;
             }
+            return low < list.length && list[low].order <= last;
+        };
+        for (const pattern of patterns) {
+            const painted = users.get(pattern);
+            if (!painted) continue;
+            const cyclic = painted.filter(node => {
+                if (node !== pattern && contains(pattern, node)) return true;
+                for (let p = node.parent; p; p = p.parent) {
+                    spend(1);
+                    const list = users.get(p);
+                    if (list && usedWithin(list, pattern)) return true;
+                }
+                return false;
+            });
+            for (const node of cyclic) this.unpaint(node, name);
+            users.set(pattern, painted.filter(node => this.reference(paintOf(node)) === pattern));
         }
     }
 
@@ -788,6 +1132,7 @@ class Document {
 
     reference(value: string | undefined): XNode | null {
         if (!value) return null;
+        spendLong(value);
         const id = urlReference(value) ?? (value.trim().startsWith('#') ? value.trim().slice(1) : null);
         return id ? this.ids.get(id) || null : null;
     }
@@ -815,7 +1160,7 @@ class Document {
         for (const name in node.attrs) if (PROPERTIES.has(name) && !CSS_ONLY.has(name)) presentation[name] = node.attrs[name].trim();
         apply(presentation);
 
-        const rules = this.rules.filter(rule => rule.match(node));
+        const rules = this.rules.match(node);
         const inline = node.attrs.style ? parseDeclarations(node.attrs.style) : null;
         for (const rule of rules) apply(rule.declarations.normal);
         if (inline) apply(inline.normal);
@@ -878,7 +1223,8 @@ class Document {
         // <use> references can multiply each other ("billion laughs"): their elements are counted
         if (context.instanced && ++this.budget.instances > MAX_INSTANCES) throw new Error(`SVG: more than ${MAX_INSTANCES} elements rendered through <use> references or embedded SVGs`);
 
-        const style = this.computeStyle(node, context.style);
+        const kept = node.computed, style = this.computeStyle(node, context.style);
+        if (style !== kept && --work.styles < 0) node.computed = null;
         if (style.display === 'none') return;
 
         let matrix = context.matrix;
@@ -1359,9 +1705,10 @@ class Document {
         if (!documents.has(data.byteOffset)) {
             let doc: Document | null = null;
             try {
-                const root = parseXML(svgText(data)).children.find(n => n.name === 'svg' && n.svg);
-                if (root) doc = new Document(root);
-            } catch {
+                const root = parseXML(svgText(data), true).children.find(n => n.name === 'svg' && n.svg);
+                if (root) doc = new Document(root, true);
+            } catch (err) {
+                if (err === work.exceeded) throw err;
                 doc = null;
             }
             documents.set(data.byteOffset, doc);
@@ -1597,6 +1944,7 @@ class Document {
         }
         const opacity = clamp01(parseNumber(opacityValue, 1));
 
+        spendLong(value);
         let color = value;
         if (/^url\(/.test(value)) {
             const server = this.reference(value);
@@ -1620,10 +1968,11 @@ class Document {
         return solidPaint([parsed[0], parsed[1], parsed[2], parsed[3] * opacity]);
     }
 
-    // collects gradient attributes and stops along href chains
-    gradientAttributes(node: XNode): { attrs: Record<string, string>, stops: Stop[] } {
+    // collects gradient attributes along href chains
+    gradientAttributes(node: XNode): Record<string, string> {
+        const cached = this.gradients.get(node);
+        if (cached) return cached;
         const attrs: Record<string, string> = {};
-        let stops: Stop[] | null = null;
         const geometry = node.name === 'linearGradient' ? ['x1', 'y1', 'x2', 'y2'] : ['cx', 'cy', 'r', 'fx', 'fy', 'fr'];
 
         for (let current: XNode | null = node, depth = 0; current && depth < 16; current = this.reference(this.href(current)), depth++) {
@@ -1635,28 +1984,39 @@ class Document {
                 if (attrs[name] === undefined && current.attrs[name] !== undefined) attrs[name] = current.attrs[name];
             // (the transform turns around the origin of the gradient it comes from)
             if (attrs.gradientTransform === current.attrs.gradientTransform && attrs['transform-origin'] === undefined) attrs['transform-origin'] = this.styleOf(current)['transform-origin'] ?? '';
+        }
 
-            if (!stops) {
+        this.gradients.set(node, attrs);
+        return attrs;
+    }
+
+    // the stops of the first gradient along the href chain that has any, null without
+    gradientStops(node: XNode): GradientStops | null {
+        for (let current: XNode | null = node, depth = 0; current && depth < 16; current = this.reference(this.href(current)), depth++) {
+            if (current.name !== 'linearGradient' && current.name !== 'radialGradient') break;
+            let found = this.stops.get(current);
+            if (!found) {
                 const own = current.children.filter(child => child.name === 'stop');
-                if (own.length) stops = own.map(stop => {
+                const list: Stop[] = own.map(stop => {
                     const style = this.styleOf(stop);
                     const offset = clamp01(parseStrictNumber(stop.attrs.offset) || 0);
                     const color = parseColor(style['stop-color'] === 'currentColor' ? style.color : style['stop-color']) || [0, 0, 0, 1];
                     return { offset, color: [color[0], color[1], color[2], color[3] * clamp01(parseNumber(style['stop-opacity'], 1))] };
                 });
+                // offsets must be increasing
+                for (let i = 1; i < list.length; i++) list[i].offset = Math.max(list[i].offset, list[i - 1].offset);
+                this.stops.set(current, found = { list, colors: null });
             }
+            if (found.list.length) return found;
         }
-
-        return { attrs, stops: stops || [] };
+        return null;
     }
 
     gradient(node: XNode, bbox: BBox | null, matrix: Matrix, opacity: number, ctx: Context): Paint | null | undefined {
-        const { attrs, stops } = this.gradientAttributes(node);
+        const attrs = this.gradientAttributes(node), found = this.gradientStops(node);
         // undefined: invalid gradient, the fallback color is used if there is one
-        if (!stops.length) return undefined;
-
-        // offsets must be increasing
-        for (let i = 1; i < stops.length; i++) stops[i].offset = Math.max(stops[i].offset, stops[i - 1].offset);
+        if (!found) return undefined;
+        const stops = found.list;
 
         if (stops.length === 1) {
             const c = stops[0].color;
@@ -1680,7 +2040,12 @@ class Document {
         if (!inverse) return null;
 
         const spread = attrs.spreadMethod === 'reflect' ? 1 : attrs.spreadMethod === 'repeat' ? 2 : 0;
-        const lookup = gradientLookup(stops, opacity);
+        // (kept for the next shape: with the same opacity it's the same table)
+        if (found.colors?.opacity !== opacity) {
+            spend(4 * stops.length);
+            found.colors = { opacity, table: gradientLookup(stops, opacity) };
+        }
+        const lookup = found.colors.table;
         const color = (t: number): Color => {
             if (spread === 2) t -= Math.floor(t);
             else if (spread === 1) {
@@ -1749,6 +2114,8 @@ class Document {
 
     // collects pattern attributes along href chains, and the first pattern with children
     patternAttributes(node: XNode): { attrs: Record<string, string>, content: XNode | null } {
+        const cached = this.patterns.get(node);
+        if (cached) return cached;
         const attrs: Record<string, string> = {};
         let content: XNode | null = null;
         const names = ['x', 'y', 'width', 'height', 'patternUnits', 'patternContentUnits', 'patternTransform', 'viewBox', 'preserveAspectRatio'];
@@ -1758,7 +2125,9 @@ class Document {
             if (attrs.patternTransform === current.attrs.patternTransform && attrs['transform-origin'] === undefined) attrs['transform-origin'] = this.styleOf(current)['transform-origin'] ?? '';
             if (!content && current.children.some(child => child.svg)) content = current;
         }
-        return { attrs, content };
+        const read = { attrs, content };
+        this.patterns.set(node, read);
+        return read;
     }
 
     // renders one tile of a pattern in device resolution, painted repeating: undefined for an invalid pattern
@@ -1876,13 +2245,19 @@ class Document {
     // (only invalid references), null if they can't be applied (primitives that aren't supported)
     filtersOf(node: XNode, style: Style, viewport: Viewport): Filter[] | 'invalid' | null {
         const value = (style.filter || '').trim();
-        const items = [...value.matchAll(/url\([^)]*\)|[a-z-]+\([^)]*\)/gi)];
-        // (a list that doesn't parse is ignored)
-        if (value.replace(/url\([^)]*\)|[a-z-]+\([^)]*\)/gi, '').trim()) return [];
+        spendLong(value, 8);
+        // (each function follows the one before: looking for the next one from every character took quadratic time)
+        const items: string[] = [], next = /\s*([a-z-]+\([^)]*\))/iy;
+        for (let end = 0; end < value.length; end = next.lastIndex) {
+            const match = next.exec(value);
+            // (a list that doesn't parse is ignored)
+            if (!match) return [];
+            items.push(match[1]);
+        }
         const bbox = this.objectBoundingBox(node, viewport);
         const filters: Filter[] = [];
         let invalid = false;
-        for (const [item] of items) {
+        for (const item of items) {
             if (/^url\(/i.test(item)) {
                 const target = this.reference(item);
                 const filter = target && target.name === 'filter' ? this.filterOf(target, bbox, viewport) : 'invalid';
@@ -1936,6 +2311,7 @@ class Document {
         let holder: XNode | null = null;
         for (let current: XNode | null = node, depth = 0; current && depth < 16; current = this.reference(this.href(current)), depth++) {
             if (current.name !== 'filter') return 'invalid';
+            if (!current.children[0]?.svg) spend(current.children.length);
             if (current.children.some(child => child.svg)) {
                 holder = current;
                 break;
@@ -1946,9 +2322,16 @@ class Document {
         const scale = primitiveBox && bbox ? [bbox.width, bbox.height] : [1, 1];
 
         const primitives: Primitive[] = [];
-        const names = new Set<string>();
-        let index = 1;
-        for (const child of holder.children) {
+        // (the primitives are read once for all the elements using the filter, unless they are relative to the element)
+        let read = primitiveBox ? undefined : this.filters.get(holder);
+        if (!read) {
+            read = { list: [], names: new Set(), results: new Set(), index: 1 };
+            if (!primitiveBox) this.filters.set(holder, read);
+        }
+        const { list, names, results } = read;
+        for (let n = 0; n < holder.children.length; n++) {
+            const child = holder.children[n];
+            spend(32);
             if (!child.svg) continue;
             // the subregion
             const fx = length(child, 'x', 'x', primitiveBox), fy = length(child, 'y', 'y', primitiveBox);
@@ -1962,17 +2345,23 @@ class Document {
             } else region = { x: fx ?? rect.x, y: fy ?? rect.y, width: fw ?? rect.width, height: fh ?? rect.height };
             if (!(region.width > 0) || !(region.height > 0)) break;
 
-            const kind = this.primitiveKind(child, scale, primitives, region, viewport);
-            if (kind === undefined) continue;
+            let own = list[n];
+            // (an feImage is fitted into its subregion)
+            const kind = own && child.name !== 'feImage' ? own.kind : this.primitiveKind(child, scale, primitives, region, viewport, results);
             if (kind === null) return null;
-
-            let result = child.attrs.result;
-            if (result !== undefined) {
-                names.add(result);
-                index++;
-            } else {
-                do result = `result${index++}`; while (names.has(result));
+            if (!own) {
+                let result = child.attrs.result;
+                if (kind && result !== undefined) {
+                    names.add(result);
+                    read.index++;
+                } else if (kind) {
+                    do result = `result${read.index++}`; while (names.has(result));
+                }
+                if (kind) results.add(result);
+                own = list[n] = { kind, result };
             }
+            if (!kind) continue;
+            const { result } = own;
             const interpolation = this.styleOf(child)['color-interpolation-filters'];
             primitives.push({ rect: region, linear: interpolation !== 'sRGB', result, kind });
         }
@@ -1980,14 +2369,15 @@ class Document {
     }
 
     // a filter primitive: undefined to skip it (unknown elements), null if it isn't supported
-    primitiveKind(node: XNode, scale: number[], primitives: Primitive[], region: BBox, viewport: Viewport): Kind | null | undefined {
+    primitiveKind(node: XNode, scale: number[], primitives: Primitive[], region: BBox, viewport: Viewport, results: Set<string>): Kind | null | undefined {
+        spend(64 + 8 * node.children.length);
         const input = (name: string): Input => {
             const value = node.attrs[name]?.trim();
             const previous = primitives.length ? { result: primitives[primitives.length - 1].result } : 'SourceGraphic' as const;
             if (value === undefined) return previous;
             if (value === 'SourceGraphic' || value === 'SourceAlpha') return value;
             if (/^(BackgroundImage|BackgroundAlpha|FillPaint|StrokePaint)$/.test(value)) return 'SourceGraphic';
-            return primitives.some(p => p.result === value) ? { result: value } : previous;
+            return results.has(value) ? { result: value } : previous;
         };
         const number = (name: string, fallback: number): number => parsePlainNumber(node.attrs[name]) ?? fallback;
         const deviation = (fallback: string): [number, number] => {
@@ -2015,7 +2405,7 @@ class Document {
                 return { type: 'composite', operator, k: ['k1', 'k2', 'k3', 'k4'].map(k => number(k, 0)), input: input('in'), input2: input('in2') };
             }
             case 'feMerge':
-                return { type: 'merge', inputs: node.children.filter(child => child.svg).map(child => this.mergeInput(child, primitives)) };
+                return { type: 'merge', inputs: node.children.filter(child => child.svg).map(child => this.mergeInput(child, primitives, results)) };
             case 'feDropShadow': {
                 const [sx, sy] = deviation('2 2');
                 return { type: 'dropShadow', input: input('in'), dx: number('dx', 2) * scale[0], dy: number('dy', 2) * scale[1], sx, sy, ...flood() };
@@ -2111,7 +2501,7 @@ class Document {
         // (a cycle left: the filter isn't applied)
         if (this.active.has(node)) return null;
         if (href.startsWith('#') && (!target || !SWITCHABLE.has(target.name) && target.name !== 'g')) return transparent;
-        const image: XNode | null = target ? null : { name: 'image', svg: true, text: '', children: [], parent: node.parent,
+        const image: XNode | null = target ? null : { name: 'image', svg: true, text: '', children: [], parent: node.parent, index: -1, order: 0, last: 0,
             attrs: { href, x: '0', y: '0', width: String(region.width), height: String(region.height), preserveAspectRatio: node.attrs.preserveAspectRatio || 'xMidYMid meet' } };
         if (image && !this.imageOf(image, viewport)) return transparent;
         return {
@@ -2129,13 +2519,13 @@ class Document {
         };
     }
 
-    mergeInput(node: XNode, primitives: Primitive[]): Input {
+    mergeInput(node: XNode, primitives: Primitive[], results: Set<string>): Input {
         const value = node.attrs.in?.trim();
         const previous = primitives.length ? { result: primitives[primitives.length - 1].result } : 'SourceGraphic' as const;
         if (value === undefined) return previous;
         if (value === 'SourceGraphic' || value === 'SourceAlpha') return value;
         if (/^(BackgroundImage|BackgroundAlpha|FillPaint|StrokePaint)$/.test(value)) return 'SourceGraphic';
-        return primitives.some(p => p.result === value) ? { result: value } : previous;
+        return results.has(value) ? { result: value } : previous;
     }
 
     // a filter function as a filter of one primitive, like usvg's ('invalid' drops the whole list, null skips it)
@@ -2158,8 +2548,10 @@ class Document {
             if (!(d >= 0)) return 'invalid';
             kind = { type: 'blur', input: 'SourceGraphic', sx: d, sy: d };
         } else if (name === 'drop-shadow') {
-            if (args.includes(',') && !/\([^)]*,/.test(args)) return 'invalid';
-            const parts = args.match(/[a-z]+\([^)]*\)|#[0-9a-f]+|[^\s]+/gi) || [];
+            // (there's no closing parenthesis in the arguments)
+            const comma = args.lastIndexOf(','), open = args.indexOf('(');
+            if (comma >= 0 && (open < 0 || comma < open)) return 'invalid';
+            const parts = args.match(/#[0-9a-f]+|[^\s]+/gi) || [];
             const lengths: number[] = [];
             let color = null;
             for (const part of parts) {
@@ -2526,7 +2918,7 @@ function vertexAngle(segments: Segment[], index: number): number {
 
 // an angle in degrees (deg, grad, rad, turn or a plain number), 0 if invalid
 function parseAngle(value: string): number {
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/i.exec(value);
+    const m = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/i.exec(value);
     if (!m) return 0;
     const n = parseFloat(m[1]), unit = (m[2] || 'deg').toLowerCase();
     return unit === 'grad' ? n * 0.9 : unit === 'rad' ? n * 180 / Math.PI : unit === 'turn' ? n * 360 : n;
@@ -2592,17 +2984,18 @@ function convolutionOf(node: XNode): { columns: number, rows: number, targetX: n
 // an angle (deg, grad, rad, turn, or a plain number as degrees), null if invalid
 function parseAngleStrict(value: string): number | null {
     // (a unit is needed but for 0)
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/i.exec(value.trim());
+    const m = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/i.exec(value.trim());
     return m && (m[2] || parseFloat(m[1]) === 0) ? parseAngle(value.trim()) : null;
 }
 
 // a number (not a percentage), null if it isn't one
 function parsePlainNumber(value: string | undefined): number | null {
-    return value !== undefined && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()) ? parseFloat(value) : null;
+    return value !== undefined && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()) ? parseFloat(value) : null;
 }
 
 // a list of numbers, null if anything else is in it (like usvg's number lists)
 function parseStrictNumberList(value: string): number[] | null {
+    spendLong(value);
     const items = value.trim().split(/\s*,\s*|\s+/).filter(Boolean), list = items.map(item => parsePlainNumber(item));
     return list.some(v => v === null) ? null : list as number[];
 }
@@ -2678,9 +3071,9 @@ function solidPaint(color: Color): Paint {
 
 function gradientLookup(stops: Stop[], opacity: number): Color[] {
     const table = new Array<Color>(1024);
+    let k = 0;
     for (let i = 0; i < 1024; i++) {
         const t = i / 1023;
-        let k = 0;
         while (k < stops.length - 1 && stops[k + 1].offset < t) k++;
 
         let c;
@@ -3646,6 +4039,7 @@ function strokePolygons(subpaths: Subpath[], halfWidth: number, cap: string | un
 
 
 function parseTransform(value: string): Matrix {
+    spendLong(value, 8);
     let matrix = [1, 0, 0, 1, 0, 0];
     const functions = /(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)/g;
 
@@ -3713,6 +4107,30 @@ function fontSize(value: string, parent: number): number {
 // the most bytes the WOFF fonts of a document may decompress to (the largest fonts, of all CJK glyphs, have some 30 MB)
 const MAX_FONT_BYTES = 2 ** 28;
 
+// the url(...) of a value that are closed and correctly quoted, as a list: a regular expression looking for them runs to
+// the end from each of many unclosed ones
+function closedURLs(value: string): string {
+    const urls: string[] = [], start = /url\(\s*(['"]?)/gi, special = /['")]/g;
+    let next = -1;
+    for (let match = start.exec(value); match; match = start.exec(value)) {
+        const from = start.lastIndex;
+        if (next < from) {
+            special.lastIndex = from;
+            next = special.exec(value)?.index ?? value.length;
+        }
+        if (next === value.length) break;
+        let end = next;
+        if (match[1]) {
+            if (value[end++] !== match[1]) continue;
+            while (end < value.length && /\s/.test(value[end])) end++;
+        }
+        if (value[end] !== ')') continue;
+        urls.push(value.slice(match.index, end + 1));
+        start.lastIndex = end + 1;
+    }
+    return urls.join(' ');
+}
+
 // the fonts of @font-face rules: TrueType, OpenType and WOFF ones in data: URIs, with their family, weight and style
 function embeddedFonts(css: string): FontFace[] {
     const faces: FontFace[] = [];
@@ -3723,6 +4141,7 @@ function embeddedFonts(css: string): FontFace[] {
         const open = css.indexOf('{', at), end = blockEnd(css, open);
         const declarations = parseDeclarations(css.slice(open + 1, end));
         const d = { ...declarations.normal, ...declarations.important };
+        if (d.src) d.src = closedURLs(d.src);
         const family = parseFontFamilies(d['font-family'] ?? '')[0];
         const weight = d['font-weight'] === 'bold' ? 700 : /^\d+$/.test(d['font-weight'] ?? '') ? Number(d['font-weight']) : 400;
         const style = d['font-style'] === 'italic' || d['font-style'] === 'oblique' ? d['font-style'] as FontStyle : 'normal';
@@ -3776,6 +4195,7 @@ function parseOrigin(value: string, viewport: Viewport, fontSize: number): [numb
 // the order fill, stroke and markers are painted in: the ones given, then the others in their normal order
 function paintOrder(value: string | undefined): ('fill' | 'stroke' | 'markers')[] {
     const normal = ['fill', 'stroke', 'markers'] as const;
+    spendLong(value);
     const given = value && value !== 'normal' ? value.trim().split(/\s+/) : [];
     if (given.some((part, i) => !(normal as readonly string[]).includes(part) || given.indexOf(part) !== i)) return [...normal];
     return [...given as typeof normal[number][], ...normal.filter(part => !given.includes(part))];
@@ -3799,6 +4219,7 @@ function parseViewBox(value: string | undefined): number[] | null {
 }
 
 function viewBoxTransform([vx, vy, vw, vh]: number[], width: number, height: number, preserve = 'xMidYMid meet'): Matrix {
+    spendLong(preserve);
     const parts = preserve.trim().split(/\s+/);
     const align = parts[0] === 'defer' ? parts[1] : parts[0];
     const slice = parts[parts.length - 1] === 'slice';
@@ -3834,6 +4255,7 @@ const PATH_TOKENS = new RegExp(`([MmZzLlHhVvCcSsQqTtAa])|(${NUMBER})`, 'g');
 
 function parseLength(value: string | undefined, viewport: Viewport | null, fontSize = 16, axis: 'x' | 'y' | 'diagonal' = 'x'): number {
     if (value === undefined || value === null) return 0;
+    spendLong(value);
     const match = LENGTH.exec(String(value).trim());
     if (!match) return 0;
 
@@ -3859,17 +4281,21 @@ function parseNumber(value: string | undefined, fallback: number): number {
 // a number or percentage (as a fraction), null for anything else
 function parseStrictNumber(value: string | undefined): number | null {
     if (value === undefined || value === null) return null;
+    spendLong(value);
     const match = NUMBER_OR_PERCENTAGE.exec(String(value).trim());
     if (!match) return null;
     return match[2] ? parseFloat(match[1]) / 100 : parseFloat(match[1]);
 }
 
 function parseNumberList(value: string): number[] {
+    spendLong(value);
     return [...String(value).matchAll(NUMBERS)].map(m => parseFloat(m[0]));
 }
 
 function parseDashArray(value: string | undefined, viewport: Viewport, fontSize: number): number[] | null {
     if (!value || value === 'none') return null;
+    // (read for each shape stroked with it)
+    spendLong(value, 16);
     let dashes = value.split(/[\s,]+/).filter(Boolean).map(v => parseLength(v, viewport, fontSize, 'diagonal'));
     if (!dashes.length || dashes.some(d => d < 0 || isNaN(d))) return null;
     if (dashes.length % 2) dashes = [...dashes, ...dashes];
