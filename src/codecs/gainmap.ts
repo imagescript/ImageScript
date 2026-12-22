@@ -54,12 +54,17 @@ interface Segment {
     body: Uint8Array;
 }
 
+// the most segments looked at before a JPEG's first scan (metadata of 64 KB per segment: 256 MB), the most images of an
+// MPF index (phones and Adobe's apps write 2 to 6), and the most characters of XMP read to find a file's gain map (one
+// packet is at most 64 KB): entries of the index can overlap, so each could make the whole file be read again
+const MAX_SEGMENTS = 4096, MAX_IMAGES = 32, MAX_XMP = 1 << 21;
+
 /** The segments before the first scan (or the image's end) */
 export function segments(data: Uint8Array): Segment[] {
     const out: Segment[] = [];
     if (data[0] !== 0xff || data[1] !== 0xd8) return out;
     let p = 2;
-    while (p + 4 <= data.length) {
+    while (p + 4 <= data.length && out.length < MAX_SEGMENTS) {
         if (data[p] !== 0xff) break;
         const marker = data[p + 1];
         if (marker === 0xff) {
@@ -117,13 +122,15 @@ function mpfImages(data: Uint8Array, primary: Segment[]): Uint8Array[] {
             if (tag === 0xb002) entries = u32(t + 8);
         }
         if (entries < 0 || imageCount < 2) return images;
-        for (let k = 1; k < imageCount; k++) {
+        const begins = new Set<number>();
+        for (let k = 1; k < imageCount && images.length < MAX_IMAGES; k++) {
             const e = entries + 16 * k;
             if (e + 16 > view.byteLength) return images;
             const size = u32(e + 4), offset = u32(e + 8);
             if (!offset || !size) continue;
             const begin = tiff + offset;
-            if (begin + size > data.length || data[begin] !== 0xff || data[begin + 1] !== 0xd8) continue;
+            if (begin + size > data.length || data[begin] !== 0xff || data[begin + 1] !== 0xd8 || begins.has(begin)) continue;
+            begins.add(begin);
             images.push(data.subarray(begin, begin + size));
         }
         return images;
@@ -137,9 +144,14 @@ function containerSecondImage(data: Uint8Array, primary: Segment[]): Uint8Array 
     for (const { marker, body } of primary) {
         if (marker !== 0xe1 || !startsWith(body, 0, XMP_NAMESPACE)) continue;
         const xmp = latin1(body.subarray(XMP_NAMESPACE.length));
-        const item = /Item:Semantic\s*=\s*["']GainMap["'][^>]*?Item:Length\s*=\s*["'](\d+)["']|Item:Length\s*=\s*["'](\d+)["'][^>]*?Item:Semantic\s*=\s*["']GainMap["']/.exec(xmp);
+        // (the first tag with both attributes, tag by tag: one expression for both would search on from each of them)
+        let item: RegExpExecArray | null = null;
+        for (const tag of xmp.split('>')) {
+            if (/Item:Semantic\s*=\s*["']GainMap["']/.test(tag)) item = /Item:Length\s*=\s*["'](\d+)["']/.exec(tag);
+            if (item) break;
+        }
         if (!item) return null;
-        const length = Number(item[1] ?? item[2]), begin = data.length - length;
+        const length = Number(item[1]), begin = data.length - length;
         if (!(length > 0) || begin <= 0 || data[begin] !== 0xff || data[begin + 1] !== 0xd8) return null;
         return data.subarray(begin);
     }
@@ -155,13 +167,15 @@ export function find(data: Uint8Array): { map: Uint8Array, params: Params, apple
     const images = mpfImages(data, primary);
     const container = containerSecondImage(data, primary);
     if (container) images.push(container);
+    const budget = { left: MAX_XMP };
     for (const map of images) {
-        const params = readParams(map);
+        const params = readParams(map, budget);
         if (params) return { map, params };
     }
     // (Apple's: the headroom read only once a map is marked as one)
+    budget.left = MAX_XMP;
     for (const map of images) {
-        const apple = readApple(map, primary);
+        const apple = readApple(map, primary, budget);
         if (apple) return { map, ...apple };
     }
     return null;
@@ -172,13 +186,13 @@ export const appleValue = (value: number, headroom: number): number => Math.log2
 
 // an MPF image marked as Apple's gain map: its headroom (its XMP's, else the primary's maker note's) and parameters
 // for the converted values (log2 gain 0 up to the headroom's, like the display applies it)
-function readApple(map: Uint8Array, primary: Segment[]): { params: Params, apple: number } | null {
+function readApple(map: Uint8Array, primary: Segment[], budget: { left: number }): { params: Params, apple: number } | null {
     let xmp: string | null = null;
     for (const { marker, body } of segments(map))
-        if (marker === 0xe1 && startsWith(body, 0, XMP_NAMESPACE)) xmp = latin1(body.subarray(XMP_NAMESPACE.length));
+        if (marker === 0xe1 && startsWith(body, 0, XMP_NAMESPACE)) xmp = packet(body, budget) ?? xmp;
     if (!xmp || !xmp.includes(APPLE_GAIN_MAP) || !/HDRGainMapVersion/.test(xmp)) return null;
     const value = (name: string): number | null => {
-        const m = new RegExp(`:${name}\\s*(?:=\\s*["']([^"']*)["']|>([^<]*)<)`).exec(xmp);
+        const m = new RegExp(`:${name}\\s*(?:=\\s*["']([^"']*)["']|>([^<>]*)<)`).exec(xmp);
         return m ? Number((m[1] ?? m[2]).trim()) : null;
     };
     const headroom = value('HDRGainMapHeadroom') ?? makerNoteHeadroom(primary);
@@ -227,7 +241,7 @@ function makerNoteHeadroom(primary: Segment[]): number | null {
 }
 
 /** The parameters in a gain map JPEG: ISO 21496-1 first (like libultrahdr), else hdrgm XMP; null if neither is valid */
-export function readParams(map: Uint8Array): Params | null {
+export function readParams(map: Uint8Array, budget = { left: MAX_XMP }): Params | null {
     const list = segments(map);
     for (const { marker, body } of list)
         if (marker === 0xe2 && startsWith(body, 0, ISO_NAMESPACE)) {
@@ -236,10 +250,16 @@ export function readParams(map: Uint8Array): Params | null {
         }
     for (const { marker, body } of list)
         if (marker === 0xe1 && startsWith(body, 0, XMP_NAMESPACE)) {
-            const params = readXMP(latin1(body.subarray(XMP_NAMESPACE.length)));
+            const xmp = packet(body, budget), params = xmp === null ? null : readXMP(xmp);
             if (params) return params;
         }
     return null;
+}
+
+// the XMP packet of an APP1 segment, null once the budget is used up
+function packet(body: Uint8Array, budget: { left: number }): string | null {
+    budget.left -= body.length;
+    return budget.left < 0 ? null : latin1(body.subarray(XMP_NAMESPACE.length));
 }
 
 /** Whether parameters can be used: finite, gamma above 0, max at least min, capacity max above min */
@@ -300,10 +320,11 @@ function readXMP(xmp: string): Params | null {
     const get = (name: string): string[] | null => {
         const attribute = new RegExp(`${prefix}:${name}\\s*=\\s*["']([^"']*)["']`).exec(xmp);
         if (attribute) return [attribute[1]];
-        const element = new RegExp(`<${prefix}:${name}>([\\s\\S]*?)</${prefix}:${name}>`).exec(xmp);
-        if (!element) return null;
-        const items = [...element[1].matchAll(/<rdf:li[^>]*>([^<]*)<\/rdf:li>/g)].map(m => m[1]);
-        return items.length ? items : [element[1].trim()];
+        const open = `<${prefix}:${name}>`, start = xmp.indexOf(open), end = start < 0 ? -1 : xmp.indexOf(`</${prefix}:${name}>`, start);
+        if (end < 0) return null;
+        const element = xmp.slice(start + open.length, end);
+        const items = [...element.matchAll(/<rdf:li[^<>]*>([^<]*)<\/rdf:li>/g)].map(m => m[1]);
+        return items.length ? items : [element.trim()];
     };
     const numbers = (name: string, fallback: number | null): number[] | null => {
         const values = get(name);

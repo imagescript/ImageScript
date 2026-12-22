@@ -1,6 +1,6 @@
-import { decompressAsync } from './zlib.ts';
+import { decompressAsync, type NativeState } from './zlib.ts';
 import * as jpeg from './jpeg.ts';
-import { MAX_PIXELS, checkPixels, checkBytes } from '../util/limits.ts';
+import { MAX_PIXELS, LimitError, checkPixels, checkBytes } from '../util/limits.ts';
 import { littleEndian } from '../util/alpha.ts';
 
 const TYPE_SIZES: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8 };
@@ -43,6 +43,34 @@ const COMPRESSION_NAMES: Record<number, string> = { 2: 'CCITT RLE', 3: 'CCITT fa
  * @return {{width: number, height: number, pixels: Uint8Array}}
  */
 type ValuesOf = (tag: number, fallback: number[]) => number[];
+
+// the most values read of a tag, except for the strips' and tiles' (the longest one used is the color map of a 16-bit
+// palette, 3 * 65536 values): tags can share their values, so each could be as long as the file
+const MAX_VALUES = 1 << 18;
+
+/**
+ * The most pixels a JPEG compressed strip or tile may have: its size, rounded up to whole MCUs (up to 32 pixels, with
+ * sampling factors of 4), which some writers store. A strip that is the whole image is decoded once, so only the
+ * image's limit counts for it
+ */
+const segmentPixels = (width: number, height: number, only: boolean, maxPixels: number): number =>
+    Math.max(Math.ceil(width / 32) * 32 * Math.ceil(height / 32) * 32, only ? maxPixels : 0);
+
+/**
+ * Bounds the compressed bytes all strips and tiles read together. They can share their data (writers point blank tiles
+ * at one block), so a block counts each time it's read; as much as it decodes to is free, with some bytes for headers
+ * and tables, and so is reading the whole file twice. Only data that decodes to nearly nothing exceeds that
+ */
+class ReadBudget {
+    readonly native: NativeState = { failed: false };
+
+    constructor(private left: number) {}
+
+    take(read: number, decoded: number): void {
+        this.left += decoded + 1024 - read;
+        if (this.left < 0) throw new LimitError('TIFF: the strips or tiles read their data too many times');
+    }
+}
 
 interface SampleReader {
     (rowOffset: number, n: number): { raw: number, value: number };
@@ -112,22 +140,23 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
         }
     };
 
-    function values(tag: number): number[] | undefined;
-    function values(tag: number, fallback: number[]): number[];
-    function values(tag: number, fallback?: number[]): number[] | undefined {
+    function values(tag: number, fallback?: undefined, most?: number): number[] | undefined;
+    function values(tag: number, fallback: number[], most?: number): number[];
+    function values(tag: number, fallback?: number[], most = MAX_VALUES): number[] | undefined {
         const entry = tags.get(tag);
         if (!entry) return fallback;
 
-        const result = new Array<number>(entry.count);
+        const count = Math.min(entry.count, most);
+        const result = new Array<number>(count);
         const size = TYPE_SIZES[entry.type];
-        for (let i = 0; i < entry.count; i++) result[i] = read(entry.type, entry.offset + i * size);
+        for (let i = 0; i < count; i++) result[i] = read(entry.type, entry.offset + i * size);
         return result;
     }
 
     function value(tag: number): number | undefined;
     function value(tag: number, fallback: number): number;
     function value(tag: number, fallback?: number): number | undefined {
-        const v = values(tag);
+        const v = values(tag, undefined, 1);
         return v && v.length ? v[0] : fallback;
     }
 
@@ -171,33 +200,47 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     const tiled = tags.has(TAGS.TileWidth) && tags.has(TAGS.TileLength);
     const segmentWidth = tiled ? value(TAGS.TileWidth) : width;
     const segmentHeight = tiled ? value(TAGS.TileLength) : Math.min(height, value(TAGS.RowsPerStrip, height));
-    const offsets = values(TAGS.TileOffsets) || values(TAGS.StripOffsets);
-    const byteCounts = values(TAGS.TileByteCounts) || values(TAGS.StripByteCounts);
-    if (!offsets || !segmentWidth || !segmentHeight) throw new Error('TIFF: missing image data');
+    if (!segmentWidth || !segmentHeight) throw new Error('TIFF: missing image data');
 
     const segmentsAcross = Math.ceil(width / segmentWidth);
     const segmentsDown = Math.ceil(height / segmentHeight);
     const segmentsPerPlane = segmentsAcross * segmentsDown;
+    // (the ones the image has: a tag can list more)
+    const segments = segmentsPerPlane * (planar ? samplesPerPixel : 1);
+    const offsets = values(TAGS.TileOffsets, undefined, segments) || values(TAGS.StripOffsets, undefined, segments);
+    const byteCounts = values(TAGS.TileByteCounts, undefined, segments) || values(TAGS.StripByteCounts, undefined, segments);
+    if (!offsets) throw new Error('TIFF: missing image data');
+    // without byte counts, deflate and JPEG data (whose decoders don't say how much they read) ends where the next
+    // segment starts at the latest
+    const starts = !byteCounts && [7, 8, 32946].includes(compression) ? Float64Array.from(offsets).sort() : null;
     const segment = (index: number): Uint8Array => {
         const offset = offsets[index];
-        const count = byteCounts ? byteCounts[index] : data.length - offset;
+        const count = byteCounts ? byteCounts[index] : (starts ? next(starts, offset, data.length) : data.length) - offset;
         if (offset === undefined || offset >= data.length) throw new Error('TIFF: missing image data');
         return data.subarray(offset, Math.min(data.length, offset + count));
     };
+    const budget = new ReadBudget(2 * data.length);
 
     checkPixels(width, height, maxPixels);
     // tiles may reach past the image, but not by much (a segment's buffer is that large), and samples can take more
     // memory than the pixels
     checkPixels(segmentWidth, segmentHeight, Math.max(4 * width * height, 1 << 20));
     checkBytes(Math.ceil(width * samplesPerPixel * bps / 8) * height, maxPixels);
+    // all of them together: a narrow image in wide tiles decodes many times its own size
+    const codedPixels = Math.max(4 * width * height, maxPixels, 1 << 20);
+    checkPixels(segmentWidth * segmentsAcross, segmentHeight * segmentsDown, codedPixels);
+    checkBytes(Math.ceil(segmentWidth * samplesPerPixel * bps / 8) * segmentsAcross * segmentHeight * segmentsDown, codedPixels);
     // (only the first four samples show: more are multispectral bands, whose count would only multiply the memory)
     if (samplesPerPixel > 32) throw new Error('TIFF: unsupported number of samples per pixel');
     const pixels = new Uint8Array(width * height * 4);
 
     const jpegTables = tags.get(TAGS.JPEGTables);
     const tables = jpegTables ? data.subarray(jpegTables.offset, jpegTables.offset + jpegTables.count) : null;
-    const jpegStream = (index: number): Uint8Array => {
+    const most = segmentPixels(segmentWidth, segmentHeight, segments === 1, maxPixels);
+    // (decoded: the bytes it decodes to)
+    const jpegStream = (index: number, decoded: number): Uint8Array => {
         const stream = segment(index);
+        budget.take(stream.length + (tables ? tables.length : 0), decoded);
         if (!tables) return stream;
         // abbreviated streams: tables (without EOI) + segment (without SOI)
         const joined = new Uint8Array(tables.length - 2 + stream.length - 2);
@@ -211,7 +254,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
         const transform = photometric === 6 ? 'ycc' : photometric === 2 ? 'rgb' : photometric === 5 ? 'cmyk' : null;
 
         for (let s = 0; s < segmentsPerPlane; s++) {
-            const decoded = jpeg.decode(jpegStream(s), { transform, maxPixels });
+            const decoded = jpeg.decode(jpegStream(s, segmentWidth * segmentHeight * 4), { transform, maxPixels: most });
             blitRGBA(decoded.pixels, decoded.width, decoded.height, pixels, width, height, (s % segmentsAcross) * segmentWidth, (s / segmentsAcross | 0) * segmentHeight);
         }
 
@@ -237,7 +280,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
         let written = 0;
         for (let s = 0; s < segmentsPerPlane && written < units.length; s++) {
             const expected = Math.min(units.length - written, Math.ceil(segmentHeight / v) * unitRowBytes);
-            const raw = await decompressSegment(segment(s), compression, expected);
+            const raw = await decompressSegment(segment(s), compression, expected, budget);
             units.set(raw.subarray(0, expected), written);
             written += expected;
         }
@@ -260,7 +303,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
     if (compression === 7 && bps !== 8) throw new Error(`TIFF: JPEG compression with ${bps}-bit samples is not supported`);
     let surplus = 0;
     const jpegSegment = (plane: number, s: number, rows: number): Uint8Array => {
-        const stream = jpegStream(plane * segmentsPerPlane + s);
+        const stream = jpegStream(plane * segmentsPerPlane + s, rows * segmentRowBytes);
         const size = jpeg.header(stream);
         const visibleWidth = Math.min(segmentWidth, width - (s % segmentsAcross) * segmentWidth);
         const visibleRows = Math.min(rows, height - (s / segmentsAcross | 0) * segmentHeight);
@@ -269,7 +312,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
         // writes every plane after the luma like that, alpha too)
         let h = 1, v = 1;
         if (photometric === 6 && planar && plane > 0) {
-            const luma = jpeg.header(jpegStream(s));
+            const luma = jpeg.header(jpegStream(s, rows * segmentRowBytes));
             if (size.width !== luma.width || size.height !== luma.height) {
                 [h, v] = subsampling;
                 if (![1, 2, 4].includes(h) || ![1, 2, 4].includes(v)) throw new Error('TIFF: unsupported YCbCr subsampling');
@@ -282,7 +325,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
         surplus += Math.max(0, size.width * size.height - segmentWidth * segmentHeight) * samplesPerRow;
         checkBytes(surplus, maxPixels);
 
-        const decoded = jpeg.decodeSamples(stream, maxPixels);
+        const decoded = jpeg.decodeSamples(stream, most);
         if (decoded.components !== samplesPerRow) throw new Error(`TIFF: a JPEG segment has ${decoded.components} components instead of ${samplesPerRow}`);
         if (h === 1 && v === 1 && decoded.width === segmentWidth && decoded.height === rows) return decoded.samples;
 
@@ -303,7 +346,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
             const expected = rows * rowBytes, stored = segment(s);
             const inPlace = fillOrder === 2 || predictor === 2 || predictor === 3;
             const bytes = compression === 7 ? jpegSegment(0, s, rows)
-                : compression === 1 && !inPlace && stored.length >= expected ? stored : await decompressSegment(stored, compression, expected);
+                : compression === 1 && !inPlace && stored.length >= expected ? stored : await decompressSegment(stored, compression, expected, budget);
             if (fillOrder === 2) reverseBits(bytes);
             if (predictor === 2) undoHorizontalPredictor(bytes, rowBytes, rows, samplesPerRow, bps, little);
             else if (predictor === 3) undoFloatingPointPredictor(bytes, rowBytes, rows, samplesPerRow, bps);
@@ -321,7 +364,7 @@ export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS): Promise<
             const rows = tiled ? segmentHeight : Math.min(segmentHeight, height - sy);
             const expected = rows * segmentRowBytes;
 
-            const bytes = compression === 7 ? jpegSegment(plane, s, rows) : await decompressSegment(segment(plane * segmentsPerPlane + s), compression, expected);
+            const bytes = compression === 7 ? jpegSegment(plane, s, rows) : await decompressSegment(segment(plane * segmentsPerPlane + s), compression, expected, budget);
             if (fillOrder === 2) reverseBits(bytes);
             if (predictor === 2) undoHorizontalPredictor(bytes, segmentRowBytes, rows, samplesPerRow, bps, little);
             else if (predictor === 3) undoFloatingPointPredictor(bytes, segmentRowBytes, rows, samplesPerRow, bps);
@@ -532,11 +575,24 @@ function floatRange(raw: Uint8Array, bps: number, little: boolean): [number, num
     return [min, max];
 }
 
-async function decompressSegment(bytes: Uint8Array, compression: number, expected: number): Promise<Uint8Array> {
+// the first of the sorted offsets after one, or the end
+function next(starts: Float64Array, offset: number, end: number): number {
+    let lo = 0, hi = starts.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (starts[mid] > offset) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo < starts.length ? starts[lo] : end;
+}
+
+async function decompressSegment(bytes: Uint8Array, compression: number, expected: number, budget: ReadBudget): Promise<Uint8Array> {
     let out: Uint8Array;
-    if (compression === 5) out = lzw(bytes, expected);
-    else if (compression === 8 || compression === 32946) out = await decompressAsync(bytes, expected);
-    else if (compression === 32773) out = packBits(bytes, expected);
+    if (compression === 5) out = lzw(bytes, expected, budget);
+    else if (compression === 8 || compression === 32946) {
+        budget.take(bytes.length, expected);
+        out = await decompressAsync(bytes, expected, true, budget.native);
+    } else if (compression === 32773) out = packBits(bytes, expected, budget);
     // uncompressed segments are views into the input, copy them as predictors and fill order are undone in place
     else out = bytes.slice(0, expected);
 
@@ -548,7 +604,7 @@ async function decompressSegment(bytes: Uint8Array, compression: number, expecte
     return padded;
 }
 
-function lzw(input: Uint8Array, expected: number): Uint8Array {
+function lzw(input: Uint8Array, expected: number, budget: ReadBudget): Uint8Array {
     const out = new Uint8Array(expected);
     // pre-5.0 libtiff wrote LSB first codes without early change
     const compat = input[0] === 0 && (input[1] & 1) === 1;
@@ -636,10 +692,12 @@ function lzw(input: Uint8Array, expected: number): Uint8Array {
         previousStart = start;
     }
 
+    // (the bytes it read: byte counts can be larger than the data)
+    budget.take(position, expected);
     return out.subarray(0, Math.min(written, expected));
 }
 
-function packBits(input: Uint8Array, expected: number): Uint8Array {
+function packBits(input: Uint8Array, expected: number, budget: ReadBudget): Uint8Array {
     const out = new Uint8Array(expected);
     let i = 0, o = 0;
 
@@ -658,6 +716,7 @@ function packBits(input: Uint8Array, expected: number): Uint8Array {
         }
     }
 
+    budget.take(i, expected);
     return out.subarray(0, o);
 }
 

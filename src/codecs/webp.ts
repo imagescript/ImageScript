@@ -82,12 +82,18 @@ const u24 = (d: Uint8Array, o: number): number => d[o] | d[o + 1] << 8 | d[o + 2
 
 /**
  * Decodes a frame's image data: a VP8L chunk, or a VP8 chunk with an optional ALPH chunk before it
+ * @param size the size the file says it has (the canvas', or an animation frame's), which the image data has to match:
+ * checked before decoding it, as the limits count that size
  */
-function decodeBitstream(list: Chunk[], maxPixels: number): { width: number, height: number, pixels: Uint8Array } {
+function decodeBitstream(list: Chunk[], maxPixels: number, size: { width: number, height: number } | null): { width: number, height: number, pixels: Uint8Array } {
     let alpha: Chunk | null = null;
     for (const chunk of list) {
         // (the bitstream decoders read missing bytes as zeros, so a chunk that ends before its size says is cut off)
         if ((chunk.type === ALPH || chunk.type === VP8L || chunk.type === VP8) && chunk.cut) throw new Error('WebP: the image data is truncated');
+        if (size && (chunk.type === VP8L || chunk.type === VP8)) {
+            const image = chunk.type === VP8L ? vp8l.readHeader(chunk.data) : vp8.dimensions(chunk.data);
+            if (image && (image.width !== size.width || image.height !== size.height)) throw new Error('WebP: the image data has another size than the file says');
+        }
         if (chunk.type === ALPH) alpha ??= chunk;
         else if (chunk.type === VP8L) {
             const { width, height, argb } = vp8l.decode(chunk.data, maxPixels);
@@ -174,13 +180,12 @@ export function decode(data: Uint8Array, maxPixels = MAX_PIXELS): { width: numbe
         return { width: animation.width, height: animation.height, pixels: frame.pixels, orientation, icc };
     }
 
-    const image = decodeBitstream(list, maxPixels);
-    if (list[0].type === VP8X && list[0].data.length >= 10) {
-        // the canvas size wins over the bitstream's, they have to match
-        const width = u24(list[0].data, 4) + 1, height = u24(list[0].data, 7) + 1;
-        if (width !== image.width || height !== image.height) throw new Error('WebP: canvas and image sizes differ');
-    }
-    return { ...image, orientation, icc };
+    return { ...decodeBitstream(list, maxPixels, canvasOf(list)), orientation, icc };
+}
+
+// the canvas size of the extended format (VP8X), null for the simple one
+function canvasOf([first]: Chunk[]): { width: number, height: number } | null {
+    return first.type === VP8X && first.data.length >= 10 ? { width: u24(first.data, 4) + 1, height: u24(first.data, 7) + 1 } : null;
 }
 
 /**
@@ -191,7 +196,7 @@ export function decodeAnimation(data: Uint8Array, firstFrameOnly = false, maxPix
     const list = container(data);
     const header = list[0];
     if (!header || header.type !== VP8X || !list.some(c => c.type === ANMF)) {
-        const { width, height, pixels } = decodeBitstream(list, maxPixels);
+        const { width, height, pixels } = decodeBitstream(list, maxPixels, header ? canvasOf(list) : null);
         return { width, height, loopCount: 0, background: 0, frames: [{ x: 0, y: 0, width, height, duration: 0, blend: false, dispose: false, pixels }], icc: list.find(c => c.type === ICCP)?.data, orientation: orientationOf(list) };
     }
 
@@ -214,10 +219,13 @@ export function decodeAnimation(data: Uint8Array, firstFrameOnly = false, maxPix
 
     function* frames(): Generator<WebPFrame> {
         for (const { data: d } of anmf) {
-            const frame = decodeBitstream(chunks(d, 16, d.length), maxPixels);
+            // (inside of the canvas, like libwebp requires: all frames together have no more pixels than checked above)
+            const x = u24(d, 0) * 2, y = u24(d, 3) * 2, size = { width: u24(d, 6) + 1, height: u24(d, 9) + 1 };
+            if (x + size.width > width || y + size.height > height) throw new Error('WebP: a frame outside of the canvas');
+            const frame = decodeBitstream(chunks(d, 16, d.length), maxPixels, size);
             yield {
-                x: u24(d, 0) * 2,
-                y: u24(d, 3) * 2,
+                x,
+                y,
                 width: frame.width,
                 height: frame.height,
                 duration: u24(d, 12),
@@ -715,8 +723,7 @@ export function info(data: Uint8Array): { width: number, height: number, orienta
     if (first.type === VP8X && first.data.length >= 10)
         return { width: u24(first.data, 4) + 1, height: u24(first.data, 7) + 1, orientation, frames: (first.data[0] & 2) !== 0 ? Math.max(1, list.filter(c => c.type === ANMF).length) : 1 };
     if (first.type === VP8L) return { ...vp8l.readHeader(first.data), orientation, frames: 1 };
-    // VP8: a 3-byte frame tag, the start code 9d 01 2a, then 14-bit width and height
-    if (first.type === VP8 && first.data.length >= 10 && first.data[3] === 0x9d && first.data[4] === 0x01 && first.data[5] === 0x2a)
-        return { width: (first.data[6] | first.data[7] << 8) & 0x3fff, height: (first.data[8] | first.data[9] << 8) & 0x3fff, orientation, frames: 1 };
+    const size = first.type === VP8 && vp8.dimensions(first.data);
+    if (size) return { ...size, orientation, frames: 1 };
     throw new Error('WebP: no image data');
 }

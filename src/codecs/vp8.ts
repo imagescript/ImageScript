@@ -213,6 +213,13 @@ function readHeader(data: Uint8Array): { header: Header, first: BoolDecoder } {
     };
 }
 
+/** The size in a VP8 key frame's header, null without one */
+export function dimensions(data: Uint8Array): { width: number, height: number } | null {
+    // a 3-byte frame tag, the start code 9d 01 2a, then 14-bit width and height
+    if (data.length < 10 || data[3] !== 0x9d || data[4] !== 0x01 || data[5] !== 0x2a) return null;
+    return { width: (data[6] | data[7] << 8) & 0x3fff, height: (data[8] | data[9] << 8) & 0x3fff };
+}
+
 const clamp255 = (v: number): number => v < 0 ? 0 : v > 255 ? 255 : v;
 
 /**

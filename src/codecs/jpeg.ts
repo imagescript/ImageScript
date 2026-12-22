@@ -7,7 +7,7 @@
  */
 
 import { ByteWriter } from '../util/bytes.ts';
-import { MAX_PIXELS, checkPixels, checkFormatSize } from '../util/limits.ts';
+import { MAX_PIXELS, LimitError, checkPixels, checkFormatSize } from '../util/limits.ts';
 import { metadataOrientation } from './exif.ts';
 import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
@@ -78,6 +78,24 @@ interface Frame {
     mcusPerColumn: number;
     /** whether the chroma upsampling is libjpeg's fancy one (it isn't for 1/8 scale, as in libjpeg) */
     fancy: boolean;
+    /** the work the scans may still do, see {@link charge} */
+    work: number;
+}
+
+/**
+ * The work of a frame's scans is counted in block visits: 1 for going past a block, more for searching its coefficients
+ * or transforming it. A scan can cover the whole image in a few bytes (runs of empty blocks, or an early end), and
+ * nothing in the format limits their number: each block may be visited SCAN_VISITS times, and each byte of the file and
+ * the image as a whole pay for some more. The usual progressive scripts take about 10 scans and 25 visits per block, one
+ * scan for each coefficient of each component takes 64
+ */
+const SCAN_VISITS = 80, BYTE_VISITS = 64, FREE_VISITS = 1 << 24;
+/** The visits an IDCT counts as */
+const IDCT_VISITS = 40;
+
+function charge(frame: Frame, visits: number): void {
+    frame.work -= visits;
+    if (frame.work < 0) throw new LimitError('JPEG: too many scans for the size of the image and the file');
 }
 
 export interface DecodeOptions {
@@ -327,6 +345,9 @@ function readFrame(data: Uint8Array, maxPixels: number, scale: number): DecodedF
                 const successiveHigh = data[p + 2] >> 4;
                 const successiveLow = data[p + 2] & 15;
 
+                // (a damaged header without components: nothing to decode)
+                if (!count) break;
+
                 scans++;
                 pos = decodeScan(data, end, frame, components, restartInterval, spectralStart, spectralEnd, successiveHigh, successiveLow);
                 continue;
@@ -426,7 +447,10 @@ function createFrame(progressive: boolean, height: number, width: number, compon
         };
     });
 
-    return { progressive, width, height, components, hmax, vmax, mcusPerLine, mcusPerColumn, fancy: min > 1 };
+    let blocks = 0;
+    for (const c of components) blocks += c.blocksPerLineForMcu * c.blocksPerColumnForMcu;
+    const work = blocks * SCAN_VISITS + available * BYTE_VISITS + FREE_VISITS;
+    return { progressive, width, height, components, hmax, vmax, mcusPerLine, mcusPerColumn, fancy: min > 1, work };
 }
 
 function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array): HuffmanTable {
@@ -441,7 +465,8 @@ function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array): HuffmanTabl
         valueOffset[length] = k - code;
 
         for (let i = 0; i < counts[length - 1]; i++, k++, code++) {
-            if (length <= 9) {
+            // (a damaged table can have more codes than fit the length)
+            if (length <= 9 && code < 1 << length) {
                 const shift = 9 - length;
                 for (let j = 0; j < 1 << shift; j++) lookup[code << shift | j] = length << 8 | values[k];
             }
@@ -637,10 +662,18 @@ function decodeScan(data: Uint8Array, offset: number, frame: Frame, components: 
     let pending = -1;
     const finish = (): void => {
         if (pending < 0) return;
+        for (const c of components) charge(frame, c.blocksPerLine * (single ? 1 : c.v) * IDCT_VISITS);
         for (const component of components) render(component, single ? pending : pending * component.v, single ? 1 : component.v);
         pending = -1;
     };
 
+    // (a progressive scan's visits: the refinement of a band looks for the nonzero coefficients in it)
+    let visits = total;
+    if (!sequential) {
+        const perBlock = ss > 0 && ah > 0 ? 1 + Math.max(0, Math.min(se, 63) - ss) / 4 : 1;
+        visits = single ? total * perBlock : Math.max(total, total * components.reduce((n, c) => n + c.h * c.v, 0) * perBlock);
+    }
+    charge(frame, visits);
     for (const component of components) component.pred = 0;
 
     const perRow = single ? components[0].blocksPerLine : frame.mcusPerLine;

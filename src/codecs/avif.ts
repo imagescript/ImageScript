@@ -61,19 +61,28 @@ interface Item {
     method: number;
     props: Array<{ box: Box, essential: boolean }>;
     refs: Map<string, number[]>;
+    /** the bytes all items may still copy (shared by them) */
+    copies: { left: number };
 }
 
 // the meta box's items: their types, locations, properties and references
 function parseMeta(d: Uint8Array, meta: Box): { items: Map<number, Item>, primary: number, idat: Box | undefined } {
     const view = new DataView(d.buffer, d.byteOffset, d.byteLength);
     const items = new Map<number, Item>();
+    // items in several parts are joined, and get their configuration in front: that copies the file at most once, unless
+    // parts overlap
+    const copies = { left: 2 * d.length + (1 << 16) };
     const item = (id: number): Item => {
         let it = items.get(id);
-        if (!it) items.set(id, it = { id, type: '', extents: [], method: 0, props: [], refs: new Map() });
+        if (!it) items.set(id, it = { id, type: '', extents: [], method: 0, props: [], refs: new Map(), copies });
         return it;
     };
     let primary = -1;
     const uint = (o: number, size: number): number => size === 8 ? view.getUint32(o) * 2 ** 32 + view.getUint32(o + 4) : size === 4 ? view.getUint32(o) : size === 2 ? view.getUint16(o) : size === 1 ? d[o] : 0;
+    // (entries stay inside of their box: many boxes could count the same bytes as theirs)
+    const inside = (o: number, box: Box): void => {
+        if (o > box.end) throw new Error(`AVIF: invalid ${box.type} box`);
+    };
     // (meta is a full box: its children start after the version and flags)
     const idat = child(d, meta, 'idat', 4);
     for (const box of boxes(d, meta.start + 4, meta.end)) {
@@ -110,6 +119,9 @@ function parseMeta(d: Uint8Array, meta: Box): { items: Map<number, Item>, primar
                 o += baseSize;
                 const extents = view.getUint16(o);
                 o += 2;
+                // (extents without an offset and a length are all the same one, and take no space in the file)
+                if (extents > 1 && !(offsetSize + lengthSize)) throw new Error('AVIF: invalid iloc box');
+                inside(o + extents * (indexSize + offsetSize + lengthSize), box);
                 for (let e = 0; e < extents; e++) {
                     o += indexSize;
                     const offset = uint(o, offsetSize);
@@ -126,9 +138,10 @@ function parseMeta(d: Uint8Array, meta: Box): { items: Map<number, Item>, primar
                 p += version ? 4 : 2;
                 const count = view.getUint16(p);
                 p += 2;
-                const to: number[] = [];
+                inside(p + count * (version ? 4 : 2), ref);
+                const refs = item(from).refs, to = refs.get(ref.type) ?? [];
+                refs.set(ref.type, to);
                 for (let i = 0; i < count; i++, p += version ? 4 : 2) to.push(version ? view.getUint32(p) : view.getUint16(p));
-                item(from).refs.set(ref.type, (item(from).refs.get(ref.type) ?? []).concat(to));
             }
         } else if (box.type === 'iprp') {
             const ipco = child(d, box, 'ipco');
@@ -143,6 +156,7 @@ function parseMeta(d: Uint8Array, meta: Box): { items: Map<number, Item>, primar
                     const id = v < 1 ? view.getUint16(p) : view.getUint32(p);
                     p += v < 1 ? 2 : 4;
                     const n = d[p++];
+                    inside(p + n * (flags & 1 ? 2 : 1), ipma);
                     for (let k = 0; k < n; k++) {
                         let index: number, essential: boolean;
                         if (flags & 1) {
@@ -173,13 +187,21 @@ function itemData(d: Uint8Array, it: Item, idat: Box | undefined): Uint8Array {
         return d.subarray(start, stop);
     });
     if (parts.length === 1) return parts[0];
-    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    const size = parts.reduce((n, p) => n + p.length, 0);
+    copied(it, size);
+    const out = new Uint8Array(size);
     let o = 0;
     for (const p of parts) {
         out.set(p, o);
         o += p.length;
     }
     return out;
+}
+
+// counts bytes an item copies
+function copied(it: Item, size: number): void {
+    it.copies.left -= size;
+    if (it.copies.left < 0) throw new Error('AVIF: the items\' parts overlap');
 }
 
 const property = (it: Item, type: string): Box | undefined => it.props.find(p => p.box.type === type)?.box;
@@ -222,6 +244,7 @@ function av1Input(d: Uint8Array, it: Item, idat: Box | undefined): AV1Input {
     const av1C = property(it, 'av1C');
     if (av1C && av1C.end - av1C.start > 4 && (data[0] >> 3 & 15) !== 1) {
         const config = d.subarray(av1C.start + 4, av1C.end);
+        copied(it, config.length + data.length);
         const joined = new Uint8Array(config.length + data.length);
         joined.set(config);
         joined.set(data, config.length);
@@ -258,6 +281,19 @@ export function tileChunks({ inputs, maxPixels }: TileTask): (chunk: number) => 
     return i => decodeAV1Input(inputs[i], maxPixels);
 }
 
+/**
+ * The most pixels a tile of a grid may have. The tiles of the last column and row have to reach into the image (MIAF,
+ * 7.3.11.4.2), which bounds their size; where there's only one column or row it can be larger than the image, usually by
+ * less than 1024 pixels. All tiles together are bounded by the limit too (or 4 times the image, or 2^20 pixels each),
+ * and small ones are always allowed, as this doesn't check the format
+ */
+function tilePixels(width: number, height: number, rows: number, cols: number, maxPixels: number): number {
+    const count = rows * cols;
+    const side = (size: number, n: number): number => n > 1 ? Math.ceil(size / (n - 1)) : size + 1024;
+    const share = Math.max(4 * width * height, maxPixels, count * (1 << 20)) / count;
+    return Math.min(maxPixels, Math.max(1 << 16, Math.min(side(width, cols) * side(height, rows), share)));
+}
+
 async function decodeGrid(d: Uint8Array, it: Item, items: Map<number, Item>, idat: Box | undefined, maxPixels: number, threads: Thread[] | null, tiles = it.refs.get('dimg') ?? []): Promise<Yuv> {
     const g = itemData(d, it, idat);
     const view = new DataView(g.buffer, g.byteOffset, g.byteLength);
@@ -267,6 +303,7 @@ async function decodeGrid(d: Uint8Array, it: Item, items: Map<number, Item>, ida
     checkPixels(width, height, maxPixels);
     if (tiles.length !== rows * cols) throw new Error('AVIF: the grid has the wrong number of tiles');
     if (new Set(tiles).size !== tiles.length) throw new Error('AVIF: the grid repeats tiles');
+    const most = tilePixels(width, height, rows, cols, maxPixels);
     const inputs = tiles.map(id => {
         const tileItem = items.get(id);
         if (!tileItem || tileItem.type !== 'av01') throw new Error('AVIF: invalid grid tile');
@@ -309,12 +346,12 @@ async function decodeGrid(d: Uint8Array, it: Item, items: Map<number, Item>, ida
             data.set(input.data, o);
             input.data = data.subarray(o, o += input.data.length);
         }
-        const task: TileTask = { task: 'avif-tiles', inputs, maxPixels };
+        const task: TileTask = { task: 'avif-tiles', inputs, maxPixels: most };
         // (threads that fail, or a tile that can't be decoded: here, one after the other)
         decoded = await runChunks(threads.slice(0, n), task, inputs.length, tileChunks(task)).catch(() => null);
     }
     let out: Yuv | null = null;
-    for (let k = 0; k < inputs.length; k++) out = place(out, k, decoded ? decoded[k] : decodeAV1Input(inputs[k], maxPixels));
+    for (let k = 0; k < inputs.length; k++) out = place(out, k, decoded ? decoded[k] : decodeAV1Input(inputs[k], most));
     return out as Yuv;
 }
 
@@ -589,7 +626,7 @@ export async function decode(d: Uint8Array, maxPixels = MAX_PIXELS, toneMapping:
                 for (const candidate of items.values()) {
                     if (!(candidate.refs.get('auxl') ?? []).includes(id)) continue;
                     const auxC = property(candidate, 'auxC');
-                    const type = auxC ? String.fromCharCode(...d.subarray(auxC.start + 4, auxC.end)).replace(/\0.*$/s, '') : '';
+                    const type = auxC ? String.fromCharCode(...d.subarray(auxC.start + 4, Math.min(auxC.end, auxC.start + 260))).replace(/\0.*$/s, '') : '';
                     if (type === 'urn:mpeg:mpegB:cicp:systems:auxiliary:alpha' || type === 'urn:mpeg:hevc:2015:auxid:1') return candidate;
                 }
                 return undefined;
@@ -625,7 +662,9 @@ async function decodeImage(d: Uint8Array, it: Item, items: Map<number, Item>, id
         color.primaries = 1;
         color.transfer = 13;
     }
-    let alpha = alphaItem ? await decodeItem(d, alphaItem, items, idat, maxPixels, threads) : null;
+    // (the alpha image has the color image's size: one a lot larger isn't decoded)
+    const alphaPixels = Math.min(maxPixels, Math.max(4 * color.width * color.height, 1 << 20));
+    let alpha = alphaItem ? await decodeItem(d, alphaItem, items, idat, alphaPixels, threads) : null;
     if (!alphaItem && it.type === 'grid') {
         // or each of a grid's tiles has an alpha item, arranged like them
         const tiles = (it.refs.get('dimg') ?? []).map(alphaOf);
@@ -639,9 +678,20 @@ async function decodeImage(d: Uint8Array, it: Item, items: Map<number, Item>, id
     return { width, height, pixels, icc, cicp: icc ? undefined : [color.primaries, color.transfer] };
 }
 
+// an item's transformations: the first clap, irot and imir of its properties (it has at most one of each, more would
+// each go through all pixels again)
+function* transformations(it: Item): Generator<Box> {
+    const seen = new Set<string>();
+    for (const { box } of it.props) {
+        if ((box.type !== 'clap' && box.type !== 'irot' && box.type !== 'imir') || seen.has(box.type)) continue;
+        seen.add(box.type);
+        yield box;
+    }
+}
+
 // an item's transformations (crop, rotation, mirroring), in the order of its properties
 function transform(d: Uint8Array, it: Item, width: number, height: number, pixels: Uint8Array): { width: number, height: number, pixels: Uint8Array } {
-    for (const { box } of it.props) {
+    for (const box of transformations(it)) {
         if (box.type === 'clap') ({ width, height, pixels } = clap(d, box, width, height, pixels));
         else if (box.type === 'irot') ({ width, height, pixels } = rotate(pixels, width, height, d[box.start] & 3));
         else if (box.type === 'imir') pixels = mirror(pixels, width, height, d[box.start] & 1);
@@ -807,7 +857,7 @@ export function info(d: Uint8Array): { width: number, height: number } {
         const ispe = it && property(it, 'ispe');
         if (it && ispe && ispe.end - ispe.start >= 12) {
             let width = view.getUint32(ispe.start + 4), height = view.getUint32(ispe.start + 8);
-            for (const { box } of it.props) {
+            for (const box of transformations(it)) {
                 if (box.type === 'clap') {
                     const [wN, wD, hN, hD] = [0, 1, 2, 3].map(i => view.getInt32(box.start + i * 4));
                     if (wD > 0 && hD > 0) [width, height] = [wN / wD, hN / hD];

@@ -272,6 +272,7 @@ export function encode(rgba: Uint8Array, width: number, height: number, extensio
 /** The size from the header */
 export function info(d: Uint8Array): { width: number, height: number } {
     const h = readHeader(d);
-    if (!h || !isTGA(d)) throw new Error('TGA: invalid header');
+    // (the footer alone makes it a TGA, whatever the header says)
+    if (!h || !isTGA(d) || !h.width || !h.height) throw new Error('TGA: invalid header');
     return { width: h.width, height: h.height };
 }

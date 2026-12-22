@@ -792,12 +792,26 @@ export async function compressParallel(data: Uint8Array, level: number, threads 
     return out;
 }
 
+/** Whether the native zlib failed for a part of a file with many of them (see {@link decompressAsync}) */
+export interface NativeState { failed: boolean }
+
 /**
  * Decompresses a zlib stream into at most limit bytes, using the runtime's native zlib when available
  * @param expected whether the data is expected to inflate to `limit` bytes (image data of a known size): node:zlib
  * then inflates into one buffer of that size instead of 16 KiB chunks it copies together
+ * @param native for files with many streams (strips, frames), the same object for all of them: small streams, and all
+ * after one that the native zlib failed for, are tried here first. Starting it takes longer than inflating a small
+ * stream, and its errors (more data than the limit) take 0.5 ms each
  */
-export async function decompressAsync(data: Uint8Array, limit: number, expected = true): Promise<Uint8Array> {
+export async function decompressAsync(data: Uint8Array, limit: number, expected = true, native?: NativeState): Promise<Uint8Array> {
+    if (native && (native.failed || limit <= 1024)) {
+        try {
+            return decompress(data, limit);
+        } catch {
+            // e.g. truncated data, which the native one tolerates
+        }
+    }
+
     if (nodeZlib) {
         try {
             // a sync flush tolerates truncated streams, the output limit protects against zip bombs
@@ -805,6 +819,7 @@ export async function decompressAsync(data: Uint8Array, limit: number, expected 
             return plain(nodeZlib.inflateSync(data, { maxOutputLength: limit, finishFlush: nodeZlib.constants.Z_SYNC_FLUSH, chunkSize }));
         } catch {
             // e.g. more data than expected, handled below
+            if (native) native.failed = true;
         }
     }
 
@@ -826,6 +841,7 @@ export async function decompressAsync(data: Uint8Array, limit: number, expected 
         }
     } catch {
         // the native decoder rejects truncated streams and trailing garbage that the JS one tolerates
+        if (native) native.failed = true;
         return decompress(data, limit);
     } finally {
         reader.cancel().catch(() => { });

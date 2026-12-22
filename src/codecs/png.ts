@@ -6,7 +6,7 @@ import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
 import { orientation as exifOrientation, orientationTag, xmpOrientation } from './exif.ts';
 import { RGBAPaletteBuilder, applyRGBAPalette } from './quantize-rgba.ts';
 import type { DitherMethod } from '../image.ts';
-import { compressParallel, decompressAsync, decompress, limited } from './zlib.ts';
+import { compressParallel, decompressAsync, decompress, limited, type NativeState } from './zlib.ts';
 
 const HEAD = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 const IHDR = 0x49484452;
@@ -618,6 +618,7 @@ interface Parsed {
     animationError: boolean;
     /** set for an animation that ends before its IEND chunk: the frames that are there are what it has (the last one can be cut) */
     truncated: boolean;
+    native: NativeState;
 }
 
 function parse(array: Uint8Array): Parsed {
@@ -737,7 +738,7 @@ function parse(array: Uint8Array): Parsed {
         }
         if (!frames.length || (frames.length < animation.frames && !truncated) || frames.some(f => !f.data.length)) animationError = true;
     }
-    return { header, palette, transparency, idat, exif, iccp: srgb ? null : iccp, text, animation, frames, animationError, truncated };
+    return { header, palette, transparency, idat, exif, iccp: srgb ? null : iccp, text, animation, frames, animationError, truncated, native: { failed: false } };
 }
 
 // the interlace passes of an image ([x start, y start, x step, y step, width, height]) and its inflated size
@@ -756,7 +757,7 @@ function passesOf(p: Parsed, width: number, height: number): { passes: number[][
 async function decodeImageData(p: Parsed, chunks: Uint8Array[], width: number, height: number): Promise<Uint8Array> {
     const { expected } = passesOf(p, width, height);
     if (!chunks.length) throw new Error('PNG: missing image data');
-    return imagePixels(p, await decompressAsync(chunks.length === 1 ? chunks[0] : concat(chunks), expected), width, height);
+    return imagePixels(p, await decompressAsync(chunks.length === 1 ? chunks[0] : concat(chunks), expected, true, p.native), width, height);
 }
 
 // an image's RGBA pixels from its inflated data
@@ -948,6 +949,9 @@ export function compositor(width: number, height: number): (f: APNGFrame) => Uin
 
 const RAW_EXIF = /^Raw profile type (exif|APP1)$/;
 const XMP = 'XML:com.adobe.xmp';
+// the Exif and XMP text chunks read for the orientation (a file has one of each kind) and the bytes all of them may
+// inflate to together (Exif data is at most 64 KB, twice that as hex digits; XMP packets with thumbnails take some 100 KB)
+const MAX_TEXTS = 16, MAX_TEXT_BYTES = 1 << 22;
 
 // a PNG's orientation: the eXIf chunk's tag (even when it says 1), or without one the text chunks'
 function orientationOf(p: { exif: Uint8Array | null, text: Array<{ type: number, chunk: Uint8Array }> }): number {
@@ -958,22 +962,29 @@ function orientationOf(p: { exif: Uint8Array | null, text: Array<{ type: number,
  * Finds the orientation in Exif or XMP text chunks
  */
 function textOrientation(chunks: Array<{ type: number, chunk: Uint8Array }>): number {
+    let left = MAX_TEXT_BYTES, count = 0;
+    const inflated = (data: Uint8Array): Uint8Array => {
+        const out = decompress(data, Math.min(left, 1 << 20));
+        left -= out.length;
+        return out;
+    };
     for (const { type, chunk } of chunks) {
         const separator = chunk.indexOf(0);
         if (separator < 1) continue;
         const keyword = utf8Decode(chunk.subarray(0, separator));
         if (!RAW_EXIF.test(keyword) && keyword !== XMP) continue;
+        if (++count > MAX_TEXTS) break;
 
         let body: Uint8Array;
         try {
             if (type === tEXt) body = chunk.subarray(separator + 1);
-            else if (type === zTXt) body = decompress(chunk.subarray(separator + 2), 1 << 20);
+            else if (type === zTXt) body = inflated(chunk.subarray(separator + 2));
             else {
                 // compression flag and method, then language and translated keyword (both null terminated)
                 const language = chunk.indexOf(0, separator + 3);
                 const translated = language < 0 ? -1 : chunk.indexOf(0, language + 1);
                 if (translated < 0) continue;
-                body = chunk[separator + 1] ? decompress(chunk.subarray(translated + 1), 1 << 20) : chunk.subarray(translated + 1);
+                body = chunk[separator + 1] ? inflated(chunk.subarray(translated + 1)) : chunk.subarray(translated + 1);
             }
         } catch {
             continue;

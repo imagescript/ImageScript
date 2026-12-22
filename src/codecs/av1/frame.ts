@@ -3,7 +3,7 @@
  * (src/obu.c). Copyright (c) 2018-2021, VideoLAN and dav1d authors, BSD-2-Clause License (see THIRD_PARTY_NOTICES.md)
  */
 
-import { MAX_PIXELS, checkPixels } from '../../util/limits.ts';
+import { MAX_PIXELS, LimitError, checkPixels } from '../../util/limits.ts';
 import {
     BitReader, SequenceHeader, FrameHeader, InterFrameError, parseSequenceHeader, parseFrameHeader, obus,
     OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, OBU_FRAME_HEADER, OBU_REDUNDANT_FRAME_HEADER, OBU_FRAME, OBU_TILE_GROUP
@@ -13,6 +13,12 @@ import { postFilter } from './postfilter.ts';
 import { applyFilmGrain } from './filmgrain.ts';
 
 export { Frame };
+
+// the most frames decoded to get to the one shown (an image has up to 4 spatial layers, each of which can be a hidden
+// frame shown afterwards), and how many pixels they can have together: 4 times the limit up to 2^28 (4 layers of 67
+// megapixels), above that the limit
+const MAX_FRAMES = 8;
+const framesLimit = (maxPixels: number): number => Math.max(maxPixels, Math.min(4 * maxPixels, 2 ** 28));
 
 /** Options of decodeAV1 */
 export interface AV1Options {
@@ -37,6 +43,7 @@ export function decodeAV1(data: Uint8Array, start = 0, end = data.length, { maxP
     let decoder: TileDecoder | null = null;
     let tilesDone = 0;
     let opIdc = 0, target = 0;
+    let frames = 0, framePixels = 0;
     // the last shown frame of a lower spatial layer
     let best: Frame | null = null;
     const refs: Array<Frame | null> = new Array<Frame | null>(8).fill(null);
@@ -75,6 +82,8 @@ export function decodeAV1(data: Uint8Array, start = 0, end = data.length, { maxP
                     return output(shown);
                 }
                 checkPixels(hdr.upscaledWidth, hdr.height, maxPixels);
+                framePixels += hdr.upscaledWidth * hdr.height;
+                if (++frames > MAX_FRAMES || framePixels > framesLimit(maxPixels)) throw new LimitError('AV1: too many frames before the one shown');
                 frame = new Frame(seq, hdr);
                 decoder = new TileDecoder(frame);
                 tilesDone = 0;
