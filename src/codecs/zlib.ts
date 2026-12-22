@@ -709,16 +709,31 @@ export async function compressAsync(data: Uint8Array, level: number): Promise<Ui
     return compress(data, level);
 }
 
+/** Whether the native zlib failed for a part of a file with many of them (see {@link decompressAsync}) */
+export interface NativeState { failed: boolean }
+
 /**
  * Decompresses a zlib stream into at most limit bytes, using the runtime's native zlib when available
+ * @param native for files with many streams (strips), the same object for all of them: small streams, and all after one
+ * that the native zlib failed for, are tried here first. Starting it takes longer than inflating a small stream, and its
+ * errors (more data than the limit) take 0.5 ms each
  */
-export async function decompressAsync(data: Uint8Array, limit: number): Promise<Uint8Array> {
+export async function decompressAsync(data: Uint8Array, limit: number, native?: NativeState): Promise<Uint8Array> {
+    if (native && (native.failed || limit <= 1024)) {
+        try {
+            return decompress(data, limit);
+        } catch {
+            // e.g. truncated data, which the native one tolerates
+        }
+    }
+
     if (nodeZlib) {
         try {
             // a sync flush tolerates truncated streams, the output limit protects against zip bombs
             return plain(nodeZlib.inflateSync(data, { maxOutputLength: limit, finishFlush: nodeZlib.constants.Z_SYNC_FLUSH }));
         } catch {
             // e.g. more data than expected, handled below
+            if (native) native.failed = true;
         }
     }
 
@@ -740,6 +755,7 @@ export async function decompressAsync(data: Uint8Array, limit: number): Promise<
         }
     } catch {
         // the native decoder rejects truncated streams and trailing garbage that the JS one tolerates
+        if (native) native.failed = true;
         return decompress(data, limit);
     } finally {
         reader.cancel().catch(() => { });
