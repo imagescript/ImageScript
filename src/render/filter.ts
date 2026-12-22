@@ -246,15 +246,15 @@ function filterResult(filter: Filter, ts: Matrix, full: Pixmap, budget: FilterBu
     const matrix = [ts[0], ts[1], ts[2], ts[3], ts[4] - x0, ts[5] - y0];
     const region = { x: 0, y: 0, width: outputRegion.width, height: outputRegion.height };
 
-    const results: Array<{ name: string, image: Result }> = [];
+    // (by their names, the last of a name counts)
+    const results = new Map<string, Result>();
     const input = (value: Input): Result => {
         if (value === 'SourceGraphic' || value === 'SourceAlpha') {
             const pixmap = clone(source);
             if (value === 'SourceAlpha') for (let i = 0; i < pixmap.data.length; i += 4) pixmap.data[i] = pixmap.data[i + 1] = pixmap.data[i + 2] = 0;
             return { pixmap, region, linear: false };
         }
-        for (let i = results.length - 1; i >= 0; i--) if (results[i].name === value.result) return results[i].image;
-        return input('SourceGraphic');
+        return results.get(value.result) ?? input('SourceGraphic');
     };
 
     let kept = 0;
@@ -268,6 +268,9 @@ function filterResult(filter: Filter, ts: Matrix, full: Pixmap, budget: FilterBu
     }
 }
 
+// the pixels a primitive counts at least
+const MIN_WORK = 32;
+
 // what a primitive costs per pixel of its region, in passes over it (a blur or a morphology is about one): a
 // convolution its kernel's taps (a 3x3 kernel is one pass), turbulence its octaves, a merge its nodes
 function cost(kind: Kind): number {
@@ -277,19 +280,14 @@ function cost(kind: Kind): number {
     return 1;
 }
 
-function runPrimitives(filter: Filter, matrix: Matrix, region: Rect, outputRegion: Rect, input: (value: Input) => Result, results: Array<{ name: string, image: Result }>, keep: (pixels: number) => void, budget: FilterBudget): { image: Result, region: Rect } | null {
+function runPrimitives(filter: Filter, matrix: Matrix, region: Rect, outputRegion: Rect, input: (value: Input) => Result, results: Map<string, Result>, keep: (pixels: number) => void, budget: FilterBudget): { image: Result, region: Rect } | null {
+    let last: Result | null = null;
     for (const primitive of filter.primitives) {
         const { kind } = primitive;
-        budget.work(region.width * region.height * cost(kind));
+        // (however few pixels it works on, running a primitive takes as long as some)
+        budget.work(Math.max(MIN_WORK, region.width * region.height) * cost(kind));
         let subregion = intRect(primitive.rect, matrix);
-        if (kind.type === 'offset' && typeof kind.input === 'object') {
-            const name = kind.input.result;
-            for (let i = results.length - 1; i >= 0; i--)
-                if (results[i].name === name) {
-                    subregion = results[i].image.region;
-                    break;
-                }
-        }
+        if (kind.type === 'offset' && typeof kind.input === 'object') subregion = results.get(kind.input.result)?.region ?? subregion;
 
         let result = apply(kind, primitive.linear, matrix, region, subregion, input);
         if (!sameRect(region, subregion)) {
@@ -299,11 +297,10 @@ function runPrimitives(filter: Filter, matrix: Matrix, region: Rect, outputRegio
             result = { pixmap, region: subregion, linear: result.linear };
         }
         keep(result.pixmap.width * result.pixmap.height);
-        results.push({ name: primitive.result, image: result });
+        results.set(primitive.result, last = result);
     }
 
-    const last = results.pop();
-    return last ? { image: last.image, region: outputRegion } : null;
+    return last && { image: last, region: outputRegion };
 }
 
 function apply(kind: Kind, linear: boolean, ts: Matrix, region: Rect, subregion: Rect, input: (value: Input) => Result): Result {
