@@ -8,7 +8,7 @@
 import { BitReader, unpackSigned } from './bits.ts';
 import { EntropyDecoder } from './entropy.ts';
 import { ExtraChannel, EXTRA_ALPHA } from './headers.ts';
-import { Blending, performBlending } from './blend.ts';
+import { Blending, performBlending, PB_ADD } from './blend.ts';
 import { mirror } from './upsample.ts';
 import type { Planes } from './frame.ts';
 import { LimitError } from '../../util/limits.ts';
@@ -78,12 +78,18 @@ export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: num
     return patches;
 }
 
+// the reference frame a patch is a part of
+function patchReference(patch: Patch, references: (Planes | null)[]): Planes {
+    const ref = references[patch.ref];
+    if (!ref) throw new Error('JPEG XL: a patch of a missing reference');
+    if (patch.x0 + patch.w > ref.width || patch.y0 + patch.h > ref.height) throw new Error('JPEG XL: a patch outside its reference');
+    return ref;
+}
+
 /** Blends the patches onto a frame's planes (in place) */
 export function applyPatches(p: Planes, numColor: number, patches: Patch[], references: (Planes | null)[], extra: ExtraChannel[], work: WorkBudget): void {
     for (const patch of patches) {
-        const ref = references[patch.ref];
-        if (!ref) throw new Error('JPEG XL: a patch of a missing reference');
-        if (patch.x0 + patch.w > ref.width || patch.y0 + patch.h > ref.height) throw new Error('JPEG XL: a patch outside its reference');
+        const ref = patchReference(patch, references);
         for (const t of patch.targets) {
             const x0 = Math.max(t.x, 0), x1 = Math.min(t.x + patch.w, p.width);
             const y0 = Math.max(t.y, 0), y1 = Math.min(t.y + patch.h, p.height);
@@ -94,6 +100,31 @@ export function applyPatches(p: Planes, numColor: number, patches: Patch[], refe
             for (let y = y0; y < y1; y++) {
                 const ri = (patch.y0 + y - t.y) * ref.width + patch.x0 + x0 - t.x, i = y * p.width + x0;
                 performBlending(p.channels, i, ref.channels, ri, p.channels, i, x1 - x0, numColor, t.blending[0], ec, extra);
+            }
+        }
+    }
+}
+
+/**
+ * Adds patches (see canScale: only ones added to the colors) to a frame's color planes scaled down by scale, from a frame
+ * of fullWidth x fullHeight samples: each sample gets the average of the ones it stands for
+ */
+export function addPatchesScaled(p: Planes, patches: Patch[], references: (Planes | null)[], scale: number, fullWidth: number, fullHeight: number, work: WorkBudget): void {
+    for (const patch of patches) {
+        const ref = patchReference(patch, references);
+        for (const t of patch.targets) {
+            if (t.blending[0].mode !== PB_ADD) continue;
+            const x0 = Math.max(t.x, 0), x1 = Math.min(t.x + patch.w, fullWidth), y0 = Math.max(t.y, 0), y1 = Math.min(t.y + patch.h, fullHeight);
+            if (x1 <= x0 || y1 <= y0) continue;
+            // (like in applyPatches: every place can cover the whole frame)
+            work.charge((y1 - y0) * (32 + 3 * (8 + 2 * (x1 - x0))));
+            for (let y = y0; y < y1; y++) {
+                const sy = Math.floor(y / scale), rows = Math.min(scale, fullHeight - sy * scale), ri = (patch.y0 + y - t.y) * ref.width + patch.x0 - t.x;
+                for (let x = x0; x < x1; x++) {
+                    // (samples at the right and bottom edges stand for fewer)
+                    const sx = Math.floor(x / scale), n = rows * Math.min(scale, fullWidth - sx * scale);
+                    for (let c = 0; c < 3; c++) p.channels[c][sy * p.width + sx] += ref.channels[c][ri + x] / n;
+                }
             }
         }
     }

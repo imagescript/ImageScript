@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.5.0
+
+### New
+
+- `sizeHint` works for lossy JPEG XLs too: they decode straight to 1/2, 1/4 or 1/8 of their size, close to the averages of the full image's pixels (a 12 megapixel photo on one thread: 2.3 s at the full size, 1.1 s at 1/2, 0.85 s at 1/4 and 0.17 s at 1/8, with 520, 171, 111 and 73 MB of memory at the peak). Lossless and animated ones decode at their full size
+
 ## 4.4.3
 
 ### Fixes

@@ -29,7 +29,7 @@ import { encode as utf8 } from './util/utf8.ts';
 import { resample, BOX, TRIANGLE, CUBIC, type Region } from './util/resample.ts';
 import { gaussianBlur, boxBlurRGBA, premultiply, unpremultiply } from './util/blur.ts';
 import { Colors, wrapHue, hue2rgb } from './colors.ts';
-import { allocate, scaleFactor, scaledSide, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
+import { allocate, scaleFactor, scaledSide, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, hintScale, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
 import { orientPixels } from './util/orient.ts';
 import { MAX_PIXELS, LimitError, decoding, checkGrowth, checkFormatSize } from './util/limits.ts';
 import { GainMap } from './gainmap.ts';
@@ -709,17 +709,20 @@ export interface DecodeOptions {
     threads?: number;
     /**
      * The size the image is needed at, so a decoder that can decode at a smaller size does, which takes a fraction of the
-     * time and memory: for thumbnails and previews. A JPEG decodes straight to 1/2, 1/4 or 1/8 of its size, the smallest
-     * of those that is still at least `width` wide and `height` high; {@link Image.resize} the result to the exact size.
-     * A side that is left out doesn't limit the size (without either, nothing is scaled). Other formats, and JPEGs that
-     * aren't large enough, decode at their full size. The size is the one the image shows at, with the orientation
-     * applied, like {@link Image.resize}'s
+     * time and memory: for thumbnails and previews. A JPEG or lossy JPEG XL decodes straight to 1/2, 1/4 or 1/8 of its
+     * size, the smallest of those that is still at least `width` wide and `height` high; {@link Image.resize} the result
+     * to the exact size. A side that is left out doesn't limit the size (without either, nothing is scaled). Other
+     * formats, lossless and animated JPEG XLs, and images that aren't large enough, decode at their full size. The size
+     * is the one the image shows at, with the orientation applied, like {@link Image.resize}'s
      * @example
      * ```ts
      * const image = await Image.decode(bytes, { sizeHint: { width: 400 } });
      * const thumbnail = image.resize({ width: 400 }); // exactly 400 wide
      * ```
-     * @remarks The pixels are the same as libjpeg's at that scale (`djpeg -scale 1/2`, `1/4` or `1/8`).
+     * @remarks A JPEG's pixels are the same as libjpeg's at that scale (`djpeg -scale 1/2`, `1/4` or `1/8`). A JPEG XL's
+     * are close to the averages of the full image's (of 2x2, 4x4 or 8x8 pixels), without the noise a file can ask for.
+     * Lossy JPEG XLs made of several layers, or with libjxl's Modular mode, decode at their full size too. Ones stored at a
+     * smaller size than they show (`cjxl --resampling`) are scaled down after decoding, which saves less.
      * {@link DecodeOptions.maxPixels} still counts the full size, and a gain map is scaled down with the image
      * @defaultValue None: the full size
      */
@@ -3047,12 +3050,12 @@ export class Image {
         const data = view(input);
         const dataView = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
-        // (a JPEG decoded scaled down: its full size, to scale its gain map alike)
+        // (a JPEG or JPEG XL decoded scaled down: its full size, to scale its gain map alike)
         let fullSize = null as { width: number, height: number } | null;
-        const decoded: { width: number, height: number, pixels: Uint8Array, orientation?: number, icc?: Uint8Array, cicp?: [number, number], colorSpace?: jxl.ColorSpace, gainMap?: avif.DecodedGainMap } = await decoding(() => {
+        const decoded: { width: number, height: number, pixels: Uint8Array, orientation?: number, icc?: Uint8Array, cicp?: [number, number], colorSpace?: jxl.ColorSpace, gainMap?: avif.DecodedGainMap } = await decoding(async () => {
             if (ImageType.isPNG(dataView)) return png.decode(data, maxPixels);
             if (ImageType.isJPEG(dataView)) {
-                const scale = hint ? jpegScale(data, applyOrientation, hint) : 1;
+                const scale = hint ? hintScale(jpeg.header(data), applyOrientation, hint) : 1;
                 const result = jpeg.decode(data, { maxPixels, scale });
                 if (scale > 1) fullSize = jpeg.header(data);
                 return result;
@@ -3072,7 +3075,11 @@ export class Image {
                 return { width, height, pixels };
             };
             if (ImageType.isAVIF(dataView)) return avif.decode(data, maxPixels, toneMapping, threads, gainMap);
-            if (ImageType.isJXL(dataView)) return jxl.decode(data, maxPixels, toneMapping, threads, gainMap);
+            if (ImageType.isJXL(dataView)) {
+                const result = await jxl.decode(data, maxPixels, toneMapping, threads, gainMap, hint ? image => hintScale(image, applyOrientation, hint) : undefined);
+                if (result.full.width > result.width || result.full.height > result.height) fullSize = result.full;
+                return result;
+            }
             if (ImageType.isBMP(dataView)) return bitmap(bmp.decode(data, maxPixels));
             if (ImageType.isICO(dataView) || ImageType.isCUR(dataView)) return bitmap(ico.decode(data, maxPixels));
             if (ImageType.isQOI(dataView)) return qoi.decode(data, maxPixels);
@@ -3106,8 +3113,6 @@ export class Image {
                 const found = gainMapCodec.find(data);
                 const size = found && gainMapCodec.dimensions(found.map);
                 if (found && size && size.width * size.height <= maxPixels) image.__gain_map__ = GainMap.__from_jpeg__(found.map, found.params, found.apple, maxPixels);
-                // (scaled down like the image, as resize does)
-                if (fullSize && image.__gain_map__) image.__gain_map__.__rescale__(fullSize.width, fullSize.height, image.width, image.height);
             } catch {
                 image.__gain_map__ = null;
             }
@@ -3118,6 +3123,8 @@ export class Image {
             map.bitmap = alignedPixels(pixels);
             image.__gain_map__ = GainMap.__from_pixels__(map, params);
         }
+        // (scaled down like the image, as resize does)
+        if (fullSize) image.__gain_map__?.__rescale__(fullSize.width, fullSize.height, image.width, image.height);
         if (applyOrientation && decoded.orientation && decoded.orientation > 1) {
             image.__orient__(decoded.orientation);
             const map = image.__gain_map__;
@@ -3576,12 +3583,3 @@ function distanceTransform(f: Float64Array, n: number, d: Float64Array, v: Int32
 }
 
 describe(Image, image => ({ width: image.width, height: image.height }));
-
-// the largest JPEG scale-down (2, 4 or 8) whose size is still at least the hint's, in the orientation the image shows in
-function jpegScale(data: Uint8Array, applyOrientation: boolean, hint: SizeHint): number {
-    const { width: stored, height: storedHeight, orientation } = jpeg.header(data);
-    const swap = applyOrientation && orientation >= 5;
-    const width = swap ? storedHeight : stored, height = swap ? stored : storedHeight;
-    for (const scale of [8, 4, 2]) if (Math.ceil(width / scale) >= (hint.width ?? 1) && Math.ceil(height / scale) >= (hint.height ?? 1)) return scale;
-    return 1;
-}

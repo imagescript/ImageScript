@@ -165,7 +165,8 @@ export class VarDCT {
     private passes: HfPass[] = [];
     private hasLfQuant = false;
 
-    constructor(private readonly f: FrameHeader, private readonly g: VarDCTGlobal, private readonly lfDequant: number[], private readonly bitDepth: number) {
+    /** @param scale what the frame is rendered scaled down by: 1, 2, 4 or 8 */
+    constructor(private readonly f: FrameHeader, private readonly g: VarDCTGlobal, private readonly lfDequant: number[], private readonly bitDepth: number, readonly scale = 1) {
         const s = chromaShifts(f.jpegUpsampling);
         this.hs = s.h;
         this.vs = s.v;
@@ -380,7 +381,7 @@ export class VarDCT {
 
     /**
      * Prepares rendering (the LF's chroma from luma and smoothing) into XYB planes (of the color sample size, channel c
-     * stride(c) wide: zeros, given or new); lfFrame: the LF from an LF frame
+     * stride(c) wide: zeros, given or new; at 1/8 the LF itself); lfFrame: the LF from an LF frame
      */
     prepare(quantBias: number[], quantBiasNumerator: number, lfFrame: Float32Array[] | null, planes?: Float32Array[]): void {
         const f = this.f, g = this.g, bw = this.bw, bh = this.bh, hs = this.hs, vs = this.vs;
@@ -401,7 +402,7 @@ export class VarDCT {
             }
         }
         this.renderLf = lf;
-        this.planes = planes ?? [0, 1, 2].map(c => new Float32Array((bw >> hs[c]) * (bh >> vs[c]) * 64));
+        this.planes = this.scale === 8 ? lf : planes ?? [0, 1, 2].map(c => new Float32Array(this.stride(c) * (bh >> vs[c]) * this.blockHeight(c)));
         this.quantBias = quantBias;
         this.quantBiasNumerator = quantBiasNumerator;
     }
@@ -440,6 +441,12 @@ export class VarDCT {
 
     /** Renders a group (its coefficients of all passes, see readPassGroup) into the planes */
     renderGroup(group: number, coeffs: Int32Array[]): void {
+        // (at 1/8 the planes are the LF)
+        if (this.scale === 8) return;
+        if (this.scale > 1) {
+            this.renderGroupScaled(group, coeffs);
+            return;
+        }
         const f = this.f, g = this.g, bw = this.bw, hs = this.hs, vs = this.vs, planes = this.planes, lf = this.renderLf;
         const gdim = f.groupDim / 8, bx0 = (group % f.groupsPerRow) * gdim, by0 = Math.floor(group / f.groupsPerRow) * gdim;
         const width = Math.min(gdim, bw - bx0), height = Math.min(gdim, this.bh - by0);
@@ -499,7 +506,73 @@ export class VarDCT {
 
     /** the planes' stride (the width of channel c) */
     stride(c: number): number {
-        return (this.bw >> this.hs[c]) * 8;
+        return (this.bw >> this.hs[c]) * this.blockWidth(c);
+    }
+
+    /**
+     * The width of an 8x8 block of channel c in the planes: 8, scaled down less. At 1/2 and 1/4 subsampled channels are
+     * scaled down less by their subsampling (they get the size of the others), at 1/8 a block is its LF sample
+     */
+    private blockWidth(c: number): number {
+        return this.scale === 1 ? 8 : this.scale === 8 ? 1 : 8 / this.scale << this.hs[c];
+    }
+
+    /** The height of an 8x8 block of channel c in the planes (see blockWidth) */
+    blockHeight(c: number): number {
+        return this.scale === 1 ? 8 : this.scale === 8 ? 1 : 8 / this.scale << this.vs[c];
+    }
+
+    /**
+     * Renders a group at 1/2 or 1/4 into the planes: each sample is the average of the ones it stands for, which the
+     * coefficients give without rendering those (see averages)
+     */
+    private renderGroupScaled(group: number, coeffs: Int32Array[]): void {
+        const f = this.f, g = this.g, bw = this.bw, hs = this.hs, vs = this.vs, m = this.matrices as DequantMatrices, qbn = this.quantBiasNumerator;
+        const gdim = f.groupDim / 8, bx0 = (group % f.groupsPerRow) * gdim, by0 = Math.floor(group / f.groupsPerRow) * gdim;
+        const width = Math.min(gdim, bw - bx0), height = Math.min(gdim, this.bh - by0);
+        const qmScale = [0.8 ** (f.xqmScale - 2), 1, 0.8 ** (f.bqmScale - 2)];
+        const block = new Float32Array(64), llf = new Float32Array(32 * 32);
+        for (let c = 0; c < 3; c++) {
+            const out = this.planes[c], stride = this.stride(c), pw = this.blockWidth(c), ph = this.blockHeight(c), lfc = this.renderLf[c], lfStride = bw >> hs[c];
+            const q = coeffs[c], qy = coeffs[1], qStride = this.groupStride(c), gx = bx0 >> hs[c], gy = by0 >> vs[c], bias = this.quantBias[c], biasY = this.quantBias[1];
+            // (chroma from luma: the coefficients of Y are added to those of X and B, by a factor per 64x64 tile)
+            const fromY = c === 1 || this.subsampled ? null : c ? this.bFromY : this.xFromY, base = c ? g.baseB : g.baseX;
+            this.forEachVarblock(c, bx0, by0, width, height, (sbx, sby, type, mul) => {
+                const w8 = SIZES[2 * type], h8 = SIZES[2 * type + 1], w = w8 * 8, h = h8 * 8;
+                const matrices = (transposed(type) ? m.transposed : m.matrices)[MATRIX_INDEX[type]], matrix = matrices[c], matrixY = matrices[1];
+                const ky = 65536 / (g.globalScale * mul), k = ky * qmScale[c];
+                const o = sby * ph * stride + sbx * pw, oq = (sby - gy) * 8 * qStride + (sbx - gx) * 8;
+                // the other 8x8 transforms are done in full, then averaged
+                const inFull = special(type), to = inFull ? block : out, start = inFull ? 0 : o, toStride = inFull ? 8 : stride;
+                const columns = averages(w, inFull ? 8 : w8 * pw), rows = averages(h, inFull ? 8 : h8 * ph);
+                if (inFull) block.fill(0);
+                for (let y = 0; y < h; y++) {
+                    const row = start + rows.target[y] * toStride, wy = rows.weight[y], tiles = (sby * 8 + y >> 6) * this.tilesPerRow;
+                    if (!wy) continue;
+                    for (let x = 0, i = oq + y * qStride, j = y * w; x < w; x++, i++, j++) {
+                        const a = q[i], b = fromY ? qy[i] : 0;
+                        if (a === 0 && b === 0) continue;
+                        let v = 0;
+                        if (a !== 0) v = (Math.abs(a) <= 1 ? a * bias : a - qbn / a) * matrix[j] * k;
+                        if (fromY && b !== 0) v += (Math.abs(b) <= 1 ? b * biasY : b - qbn / b) * matrixY[j] * ky * (base + fromY[tiles + (sbx * 8 + x >> 6)] / g.colourFactor);
+                        to[row + columns.target[x]] += v * wy * columns.weight[x];
+                    }
+                }
+                if (inFull) {
+                    block[0] = lfc[sby * lfStride + sbx];
+                    inverseTransform({ buf: block, offset: 0, stride: 8, w: 8, h: 8 }, type);
+                    const n = pw * ph / 64;
+                    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) out[o + (y * ph >> 3) * stride + (x * pw >> 3)] += block[y * 8 + x] * n;
+                    return;
+                }
+                // the LF (its coefficients are 0 above)
+                for (let y = 0; y < h8; y++) for (let x = 0; x < w8; x++) llf[y * w8 + x] = lfc[(sby + y) * lfStride + sbx + x];
+                dct2d({ buf: llf, offset: 0, stride: w8, w: w8, h: h8 }, false);
+                const lw = 31 - Math.clz32(w8), lh = 31 - Math.clz32(h8);
+                for (let y = 0; y < h8; y++) for (let x = 0; x < w8; x++) out[o + y * stride + x] += llf[y * w8 + x] / (scaleF(y, 5 - lh) * scaleF(x, 5 - lw)) * rows.weight[y] * columns.weight[x];
+                dct2d({ buf: out, offset: o, stride, w: w8 * pw, h: h8 * ph }, true);
+            });
+        }
     }
 
     // calls fn with the varblocks of channel c in the blocks bx0, by0 (w x h, a group's) at their block coordinates in
@@ -520,6 +593,37 @@ export class VarDCT {
             }
         }
     }
+}
+
+/** Which coefficient of a smaller DCT each of a DCT's adds to, and how much of it (see averages) */
+interface Averages {
+    target: Uint8Array;
+    weight: Float64Array;
+}
+
+const averagesOf = new Map<number, Averages>();
+
+/**
+ * How the n coefficients of a DCT become the m of the DCT of its values averaged by n / m: the average of a cosine over
+ * n / m values is the cosine at their center, weaker the higher its frequency. At the m centers, the frequencies from m on
+ * look like lower ones, mirrored (m itself is 0 there)
+ */
+function averages(n: number, m: number): Averages {
+    const key = n * 512 + m, known = averagesOf.get(key);
+    if (known) return known;
+    const target = new Uint8Array(n), weight = new Float64Array(n).fill(1);
+    for (let k = 0; k < n; k++) {
+        if (n === m) {
+            target[k] = k;
+            continue;
+        }
+        const j = k % (2 * m), sign = (k % (4 * m) >= 2 * m ? -1 : 1) * (j > m ? -1 : 1);
+        target[k] = j > m ? 2 * m - j : j % m;
+        if (k) weight[k] = j % m ? sign * m / n * Math.sin(Math.PI * k / (2 * m)) / Math.sin(Math.PI * k / (2 * n)) : 0;
+    }
+    const result = { target, weight };
+    averagesOf.set(key, result);
+    return result;
 }
 
 const FREQ_CONTEXT = Uint8Array.of(

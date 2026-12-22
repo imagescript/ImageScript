@@ -11,15 +11,15 @@ import {
     BLEND_BLEND, BLEND_MULADD, BLEND_MUL, FLAG_PATCHES, FLAG_SPLINES, FLAG_NOISE, FLAG_USE_LF_FRAME, type EPF
 } from './frame-header.ts';
 import { ModularImage, Channel, MAConfig, TR_RCT, channel, readTree, decodeModular, rctOrder, rctSamples } from './modular.ts';
-import { upsample } from './upsample.ts';
-import { gaborish, gaborishRows, epf, epfStrip, epfScratch, epfSteps, epfStrips } from './filters.ts';
+import { downsample, upsample } from './upsample.ts';
+import { gaborish, gaborishRows, scaledGaborish, epf, epfStrip, epfScratch, epfSteps, epfStrips } from './filters.ts';
 import { VarDCT, VarDCTGlobal, readVarDCTGlobal, type VarDCTShared } from './vardct.ts';
 import { runChunks, shared, sharedOf, type ChunkTask, type Thread } from '../../util/threads.ts';
-import { Patch, Splines, readPatches, applyPatches, readSplines, renderSplines, readNoise, renderNoise } from './features.ts';
+import { Patch, Splines, readPatches, applyPatches, addPatchesScaled, readSplines, renderSplines, readNoise, renderNoise } from './features.ts';
 import { byte, ColorOutput, xybToBytes } from './color.ts';
 import { littleEndian } from '../../util/alpha.ts';
 import { FrameBudget, WorkBudget, groupBudget } from './limits.ts';
-import { Blending, performBlending, PB_REPLACE, PB_ADD, PB_BLEND_ABOVE, PB_ADD_ABOVE, PB_MUL } from './blend.ts';
+import { Blending, performBlending, PB_NONE, PB_REPLACE, PB_ADD, PB_BLEND_ABOVE, PB_ADD_ABOVE, PB_MUL } from './blend.ts';
 
 /** Float planes: the 3 color channels (or 1), then the extra channels */
 export interface Planes {
@@ -44,6 +44,8 @@ export interface DecoderState {
     /** what the frames may take in pixels and in other work */
     budget: FrameBudget;
     work: WorkBudget;
+    /** what the frame shown is decoded scaled down by: 1, or 2, 4 or 8 for a single one (see scalable) */
+    scale: number;
 }
 
 /** A decoded frame */
@@ -117,7 +119,16 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
 
     // LfGlobal
     const lf = lfGlobal(sections.get(0), f, image, work);
-    const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, image.bitDepth.bits) : null;
+    // (LF frames and the ones patches come from are decoded at their size)
+    const normal = f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE, scale = normal ? state.scale : 1;
+    // the varblocks are rendered at that scale, if the frame's features can be too; else it's scaled down afterwards. (Also
+    // one stored smaller than it shows: its upsampling sharpens, so its samples aren't the averages of what it shows)
+    const sampleScale = f.upsampling === 1 && canScale(lf) ? scale : 1;
+    const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, image.bitDepth.bits, sampleScale) : null;
+    // at 1/8 the LF is all there is to render: the rest is only read for channels in the pass groups
+    const groupChannels = lf.modular.channels.some((c, i) => i >= lf.modular.nbMeta && (c.w > f.groupDim || c.h > f.groupDim));
+    const needHf = sampleScale < 8 || groupChannels;
+    if (!needHf && t.end > d.length) throw new Error('JPEG XL: truncated data');
     // LF groups
     const lfGroupDim = f.groupDim * 8;
     for (let g = 0; g < f.numLfGroups; g++) {
@@ -125,29 +136,29 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
         if (vardct && !useLfFrame) vardct.readLfCoefficients(gr, g, lf.tree, work);
         const x = (g % f.lfGroupsPerRow) * lfGroupDim, y = Math.floor(g / f.lfGroupsPerRow) * lfGroupDim;
         decodeModularGroup(gr, lf, f, x, y, lfGroupDim, 3, 1000, 1 + f.numLfGroups + g);
-        vardct?.readHfMetadata(gr, g, lf.tree, work);
+        if (needHf) vardct?.readHfMetadata(gr, g, lf.tree, work);
     }
     // HfGlobal
     if (vardct) {
-        vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree, work);
+        if (needHf) vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree, work);
         const lfFrame = useLfFrame ? state.lfFrames[f.lfLevel] : null;
         if (useLfFrame && !lfFrame) throw new Error('JPEG XL: no LF frame');
         // (in shared memory, for threads)
         const many = pool.threads && f.numGroups > 1 && f.width * f.height >= MIN_THREADED_PIXELS;
         vardct.prepare(image.quantBias, image.quantBiasNumerator, lfFrame ? lfFrame.channels.slice(0, 3) : null,
-            many ? [0, 1, 2].map(c => new Float32Array(new SharedArrayBuffer(4 * vardct.stride(c) * (vardct.bh >> vardct.vs[c]) * 8))) : undefined);
+            many ? [0, 1, 2].map(c => new Float32Array(new SharedArrayBuffer(4 * vardct.stride(c) * (vardct.bh >> vardct.vs[c]) * vardct.blockHeight(c)))) : undefined);
     }
     // the pass groups: in threads (the XYB planes and the Modular channels in shared memory), or here
     const coeffs = vardct ? [0, 1, 2].map(() => new Int32Array(f.groupDim * f.groupDim)) : [];
     const local = (g: number): void => decodeGroup(g, f, sections, lf, vardct, coeffs);
     let groupsDone = false;
-    if (pool.threads && f.numGroups > 1 && f.width * f.height >= MIN_THREADED_PIXELS) {
+    if (needHf && pool.threads && f.numGroups > 1 && f.width * f.height >= MIN_THREADED_PIXELS) {
         if (!pool.data) pool.data = shared(d);
         const planes = vardct ? vardct.rendered : null;
         for (const c of lf.modular.channels) c.data = shared(c.data);
         const task: GroupTask = {
             task: 'jxl-groups', data: pool.data, at, image, channels: lf.modular.channels, nbMeta: lf.modular.nbMeta,
-            vardct: vardct ? vardct.share() : null, planes,
+            vardct: vardct ? vardct.share() : null, planes, scale: sampleScale,
         };
         try {
             await runChunks(pool.threads, task, f.numGroups, local);
@@ -157,10 +168,10 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
             // (threads that fail aren't used again; the planes are rendered again)
             for (const t of pool.threads) t.terminate();
             pool.threads = null;
-            if (vardct) vardct.rendered.forEach(p => p.fill(0));
+            if (vardct && sampleScale < 8) vardct.rendered.forEach(p => p.fill(0));
         }
     }
-    if (!groupsDone) for (let g = 0; g < f.numGroups; g++) local(g);
+    if (!groupsDone && needHf) for (let g = 0; g < f.numGroups; g++) local(g);
     // (a lossless frame shown as it is: its samples to bytes right away)
     const bytes = !vardct && f.modular && !f.doYCbCr && !f.gab && !f.epf && !lf.patches && !lf.splines && !lf.noise && f.upsampling === 1
         && f.ecUpsampling.every(u => u === 1) && shownAsIs(f, image) && state.output.bytesOfSamples() && !image.bitDepth.float;
@@ -172,26 +183,42 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     }
     let sigma: Float32Array | null = null;
     if (vardct) {
-        const xyb = vardct.rendered;
+        const xyb = vardct.rendered, width = Math.ceil(f.sampleWidth / sampleScale), height = Math.ceil(f.sampleHeight / sampleScale);
         const color = xyb.map((plane, c) => {
-            const hs = vardct.hs[c], vs = vardct.vs[c], w = Math.ceil(f.sampleWidth / (1 << hs)), h = Math.ceil(f.sampleHeight / (1 << vs));
+            // (at 1/2 and 1/4, subsampled channels have the size of the others already)
+            const [hs, vs] = sampleScale === 1 || sampleScale === 8 ? [vardct.hs[c], vardct.vs[c]] : [0, 0], w = Math.ceil(width / (1 << hs)), h = Math.ceil(height / (1 << vs));
             const out = crop(plane, vardct.stride(c), w, h);
-            return hs || vs ? chromaUpsample(out, w, h, f.sampleWidth, f.sampleHeight) : out;
+            return hs || vs ? chromaUpsample(out, w, h, width, height) : out;
         });
-        planes = { ...planes, channels: [...color, ...planes.channels] };
+        planes = { width, height, channels: [...color, ...planes.channels] };
         sigma = vardct.sigma;
     }
-    planes = await threaded(pool, planes.width * planes.height, threads => filterThreaded(planes, f, image, sigma, vardct ? vardct.bw : 0, threads), () => filter(planes, f, image, sigma, vardct ? vardct.bw : 0));
+    // (scaled down, the edge-preserving filter has little left to smooth, and at 1/8 Gaborish too)
+    const filters = sampleScale === 1 ? f : { gab: f.gab && sampleScale < 8 ? scaledGaborish(f.gab, sampleScale) : null, epf: null };
+    planes = await threaded(pool, planes.width * planes.height, threads => filterThreaded(planes, filters, image, sigma, vardct ? vardct.bw : 0, threads), () => filter(planes, filters, image, sigma, vardct ? vardct.bw : 0));
     // patches and splines (before upsampling), noise (after)
     const numColor = planes.channels.length - image.extraChannels.length;
-    if (lf.patches) applyPatches(planes, numColor, lf.patches, state.references, image.extraChannels, work);
+    if (lf.patches) {
+        if (sampleScale === 1) applyPatches(planes, numColor, lf.patches, state.references, image.extraChannels, work);
+        else addPatchesScaled(planes, lf.patches, state.references, sampleScale, f.sampleWidth, f.sampleHeight, work);
+    }
     const baseX = lf.vardct ? lf.vardct.baseX : 0, baseB = lf.vardct ? lf.vardct.baseB : 1;
     if (lf.splines && numColor === 3) renderSplines(planes, lf.splines, baseX, baseB, work);
-    planes = upsamplePlanes(planes, f, image);
-    if (lf.noise && numColor === 3) renderNoise(planes, lf.noise, f.groupDim, state.visible, state.invisible, baseX, baseB);
-    const frame = await render(planes, f, state, pool);
-    return { ...frame, end: t.end };
+    planes = upsamplePlanes(planes, f, image, scale, f.upsampling * sampleScale);
+    // (scaled down, there is none: it averages out)
+    if (lf.noise && numColor === 3 && scale === 1) renderNoise(planes, lf.noise, f.groupDim, state.visible, state.invisible, baseX, baseB);
+    return { ...await render(planes, f, state, pool), end: t.end };
 }
+
+/** Whether a frame can be decoded scaled down: a single one, replacing everything, and lossy (VarDCT) */
+export function scalable(f: FrameHeader, image: ImageHeader): boolean {
+    return !image.animation && f.isLast && !f.modular && !f.haveCrop && f.blending.mode === BLEND_REPLACE && f.ecBlending.every(b => b.mode === BLEND_REPLACE);
+}
+
+// whether a frame's features can be rendered at the scale of its varblocks: no splines, and only patches that are added
+// to the colors
+const canScale = (lf: LfGlobal): boolean => !lf.splines && (lf.patches ?? []).every(p => p.targets.every(t =>
+    (t.blending[0].mode === PB_ADD || t.blending[0].mode === PB_NONE) && t.blending.slice(1).every(b => b.mode === PB_NONE)));
 
 // decodes pass group g: each pass (VarDCT's coefficients into coeffs, then rendered; the Modular channels' part)
 function decodeGroup(g: number, f: FrameHeader, sections: Sections, lf: LfGlobal, vardct: VarDCT | null, coeffs: Int32Array[]): void {
@@ -217,6 +244,8 @@ export interface GroupTask extends ChunkTask {
     channels: Channel[];
     nbMeta: number;
     vardct: VarDCTShared | null;
+    /** what the varblocks are rendered scaled down by */
+    scale: number;
     /** the XYB planes rendered into (shared) */
     planes: Float32Array[] | null;
 }
@@ -227,7 +256,7 @@ export function groupChunks(task: GroupTask): (g: number) => void {
     // (counted in the calling thread already)
     const work = new WorkBudget(Infinity);
     const lf = lfGlobal(sections.get(0), f, task.image, work, task);
-    const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, task.image.bitDepth.bits) : null;
+    const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, task.image.bitDepth.bits, task.scale) : null;
     if (vardct) {
         vardct.adopt(task.vardct as VarDCTShared, task.planes as Float32Array[]);
         vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree, work);
@@ -440,7 +469,7 @@ function byteTable(bits: number): Uint8Array {
 }
 
 /** The restoration filters (sigma: per 8x8 block for VarDCT, blocks sigmaStride per row) */
-function filter(p: Planes, f: FrameHeader, image: ImageHeader, sigma: Float32Array | null, sigmaStride = 0): Planes {
+function filter(p: Planes, f: Pick<FrameHeader, 'gab' | 'epf'>, image: ImageHeader, sigma: Float32Array | null, sigmaStride = 0): Planes {
     if (!f.gab && !f.epf) return p;
     const numColor = p.channels.length - image.extraChannels.length;
     // (grey as 3 channels)
@@ -508,7 +537,7 @@ export function postChunks(t: PostTask): (chunk: number) => void {
 }
 
 /** filter, Gaborish and EPF in threads */
-async function filterThreaded(p: Planes, f: FrameHeader, image: ImageHeader, sigma: Float32Array | null, sigmaStride: number, threads: Thread[]): Promise<Planes> {
+async function filterThreaded(p: Planes, f: Pick<FrameHeader, 'gab' | 'epf'>, image: ImageHeader, sigma: Float32Array | null, sigmaStride: number, threads: Thread[]): Promise<Planes> {
     if (!f.gab && !f.epf) return p;
     const numColor = p.channels.length - image.extraChannels.length, w = p.width, h = p.height;
     let color = (numColor === 1 ? [p.channels[0], p.channels[0], p.channels[0]] : p.channels.slice(0, 3)).map(sharedOf);
@@ -528,15 +557,22 @@ async function filterThreaded(p: Planes, f: FrameHeader, image: ImageHeader, sig
     return { ...p, channels: [...color.slice(0, numColor), ...p.channels.slice(numColor)] };
 }
 
-/** Upsamples the color channels and the extra channels to the frame's size */
-function upsamplePlanes(p: Planes, f: FrameHeader, image: ImageHeader): Planes {
-    if (f.upsampling === 1 && f.ecUpsampling.every(u => u === 1)) return p;
-    const numColor = p.channels.length - image.extraChannels.length, W = f.upsampledWidth, H = f.upsampledHeight;
+/**
+ * Upsamples the color channels (of a size 1/colorScale of the frame's) and the extra channels to the frame's size, or
+ * scales them to 1/scale of it
+ */
+function upsamplePlanes(p: Planes, f: FrameHeader, image: ImageHeader, scale: number, colorScale: number): Planes {
+    if (colorScale === scale && (scale === 1 || f.upsampling === 1) && f.ecUpsampling.every(u => u === scale)) return p;
+    const numColor = p.channels.length - image.extraChannels.length, size = (n: number, by: number): number => Math.ceil(n / by);
+    const W = f.upsampledWidth, H = f.upsampledHeight, width = size(W, scale), height = size(H, scale);
     const channels = p.channels.map((c, i) => {
-        const up = i < numColor ? f.upsampling : f.ecUpsampling[i - numColor];
-        return up === 1 ? c : upsample(c, Math.ceil(W / up), Math.ceil(H / up), up, image, W, H);
+        const from = i < numColor ? colorScale : f.ecUpsampling[i - numColor];
+        // (stored smaller: to the full size first, see sampleScale)
+        if (scale > 1 && i < numColor && f.upsampling > 1) return downsample(upsample(c, size(W, from), size(H, from), from, image, W, H), W, H, scale);
+        if (from === scale) return c;
+        return from > scale ? upsample(c, size(W, from), size(H, from), from / scale, image, width, height) : downsample(c, size(W, from), size(H, from), scale / from);
     });
-    return { width: W, height: H, channels };
+    return { width, height, channels };
 }
 
 const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
@@ -581,7 +617,8 @@ async function render(p: Planes, f: FrameHeader, state: DecoderState, pool: Fram
         state.referenceIsXYB[f.saveAsReference] = image.xybEncoded;
     }
     const normal = f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE;
-    const final = shownAsIs(f, image) && p.width === image.width && p.height === image.height;
+    const scale = normal ? state.scale : 1;
+    const final = shownAsIs(f, image) && p.width === Math.ceil(image.width / scale) && p.height === Math.ceil(image.height / scale);
     // (XYB to bytes in threads)
     const bytes = state.output.bytesParams(f.doYCbCr, final), input = planes;
     planes = bytes ? await threaded(pool, planes.width * planes.height, async threads => {
@@ -610,7 +647,7 @@ const blending = (b: FrameHeader['blending']): Blending => ({ mode: PB_MODES[b.m
 
 // blends a frame onto its sources (references), giving the image sized canvas
 function blend(p: Planes, f: FrameHeader, state: DecoderState): Planes {
-    const image = state.image, W = image.width, H = image.height, numExtra = image.extraChannels.length;
+    const image = state.image, W = Math.ceil(image.width / state.scale), H = Math.ceil(image.height / state.scale), numExtra = image.extraChannels.length;
     const n = p.channels.length, numColor = n - numExtra;
     const fullReplace = !f.haveCrop && f.blending.mode === BLEND_REPLACE && f.ecBlending.every(b => b.mode === BLEND_REPLACE);
     if (fullReplace && p.width === W && p.height === H) return p;

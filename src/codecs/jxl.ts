@@ -12,7 +12,7 @@ import {
     WP_CUSTOM, WP_DCI, WP_E, type ColourEncoding, type ImageHeader
 } from './jxl/headers.ts';
 import { frameHeader, toc, FRAME_REGULAR, FRAME_SKIP_PROGRESSIVE } from './jxl/frame-header.ts';
-import { decodeFrame, DecoderState, type FrameThreads } from './jxl/frame.ts';
+import { decodeFrame, scalable, DecoderState, type FrameThreads } from './jxl/frame.ts';
 import { ColorOutput } from './jxl/color.ts';
 import { FrameBudget, WorkBudget, FILE_WORK } from './jxl/limits.ts';
 import { ToneMapping } from './hdr.ts';
@@ -134,8 +134,25 @@ export function colorSpace(image: ImageHeader): ColorSpace | undefined {
     return { xy: [...primaries ?? [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]], white ?? WHITE_D65], curve: curve ?? srgbDecode };
 }
 
-/** The frames shown (composited, as RGBA), their durations in milliseconds */
-export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard', threads = 1): AsyncGenerator<{ width: number, height: number, pixels: Uint8Array, duration: number, orientation: number, loopCount: number, animated: boolean, icc?: Uint8Array, colorSpace?: ColorSpace }> {
+/** What to scale an image of a size and orientation down by when decoding it: 1, 2, 4 or 8 */
+export type ScaleOf = (image: { width: number, height: number, orientation: number }) => number;
+
+/** Whether an image can be decoded scaled down: a still one whose only frame shown is lossy (its frames start at at) */
+function canDecodeScaled(d: Uint8Array, image: ImageHeader, at: number): boolean {
+    while (at < d.length) {
+        const r = new BitReader(d, at), f = frameHeader(r, image);
+        // (before it, only LF frames and the ones patches come from)
+        if (f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE) return scalable(f, image);
+        at = toc(r, f).end;
+    }
+    return false;
+}
+
+/**
+ * The frames shown (composited, as RGBA), their durations in milliseconds; scaleOf: what to scale the image down by, if it
+ * can be (see canDecodeScaled), full: its full size
+ */
+export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard', threads = 1, scaleOf?: ScaleOf): AsyncGenerator<{ width: number, height: number, full: { width: number, height: number }, pixels: Uint8Array, duration: number, orientation: number, loopCount: number, animated: boolean, icc?: Uint8Array, colorSpace?: ColorSpace }> {
     const d = codestream(data);
     const r = new BitReader(d);
     const image = imageHeader(r);
@@ -154,9 +171,11 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
         const pr = new BitReader(d, at);
         at = toc(pr, frameHeader(pr, { ...image, ...image.preview })).end;
     }
+    const scale = scaleOf && canDecodeScaled(d, image, at) ? scaleOf(image) : 1;
     const state: DecoderState = {
         image, output: new ColorOutput(image, toneMapping), references: [null, null, null, null], referenceIsXYB: [false, false, false, false],
-        lfFrames: [null, null, null, null], visible: 0, invisible: 0, budget, work: new WorkBudget(FILE_WORK)
+        lfFrames: [null, null, null, null], visible: 0, invisible: 0, budget, work: new WorkBudget(FILE_WORK),
+        scale
     };
     const a = image.animation, tick = a ? 1000 * a.tpsDenominator / a.tpsNumerator : 0;
     // (threads for the frames' groups and filters, see decodeFrame: at most one per 2 megapixels for XYB images (lossy),
@@ -164,7 +183,8 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
     // large, smaller ones like few colors' decode faster than threads start), more take longer to start and warm up
     // than they save; measured with 1-8 threads on 0.25-8 megapixels of photos, screenshots and few colors)
     const pixels = image.width * image.height;
-    const n = Math.min(threads, image.xybEncoded ? Math.floor(pixels / (2 << 20)) : pixels >= 1536 << 10 && d.length >= 512 << 10 ? Math.floor(pixels / (512 << 10)) : 1);
+    // (none at 1/8 without extra channels: there is little to do)
+    const n = scale === 8 && !image.extraChannels.length ? 1 : Math.min(threads, image.xybEncoded ? Math.floor(pixels / (2 << 20)) : pixels >= 1536 << 10 && d.length >= 512 << 10 ? Math.floor(pixels / (512 << 10)) : 1);
     const pool: FrameThreads = { threads: n > 1 ? startThreads(n) : null, data: null };
     try {
         let shown = 0;
@@ -178,7 +198,7 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
             if (frame.canvas && (frame.header.isLast || frame.header.duration !== 0)) {
                 shown++;
                 yield {
-                    width: image.width, height: image.height, pixels: state.output.toRGBA(frame.canvas), duration: frame.header.duration * tick,
+                    width: frame.canvas.width, height: frame.canvas.height, full: { width: image.width, height: image.height }, pixels: state.output.toRGBA(frame.canvas), duration: frame.header.duration * tick,
                     orientation: image.orientation, loopCount: a ? a.numLoops : 1, animated: !!a, icc, colorSpace: space
                 };
             }
@@ -190,8 +210,8 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
 }
 
 /** Decodes the first frame shown (and the gain map of the jhgm box, if asked for and there is one that can be read) */
-export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard', threads = 1, gainMap = false): Promise<{ width: number, height: number, pixels: Uint8Array, orientation: number, icc?: Uint8Array, colorSpace?: ColorSpace, gainMap?: { width: number, height: number, pixels: Uint8Array, params: Params } }> {
-    for await (const frame of frames(data, maxPixels, toneMapping, threads)) {
+export async function decode(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapping: ToneMapping = 'reinhard', threads = 1, gainMap = false, scaleOf?: ScaleOf): Promise<{ width: number, height: number, full: { width: number, height: number }, pixels: Uint8Array, orientation: number, icc?: Uint8Array, colorSpace?: ColorSpace, gainMap?: { width: number, height: number, pixels: Uint8Array, params: Params } }> {
+    for await (const frame of frames(data, maxPixels, toneMapping, threads, scaleOf)) {
         if (!gainMap || data[0] === 0xff) return frame;
         return { ...frame, gainMap: await decodeGainMap(data, maxPixels).catch(() => undefined) };
     }

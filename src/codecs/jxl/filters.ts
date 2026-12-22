@@ -41,6 +41,19 @@ export function gaborishRows(channels: Float32Array[], outs: Float32Array[], w: 
     });
 }
 
+/**
+ * The weights of Gaborish on channels scaled down by scale (2 or 4), that weaken details about as much as weights do at
+ * the full size: equal at half the highest frequency of the smaller size
+ */
+export function scaledGaborish(weights: number[], scale: number): number[] {
+    return [0, 1, 2].flatMap(c => {
+        const side = weights[2 * c], corner = weights[2 * c + 1];
+        // (as if separable: 1 - a (1 - cos f) of a frequency f along a row or column)
+        const a = (2 * side + 4 * corner) / (1 + 4 * side + 4 * corner) * (1 - Math.cos(Math.PI / (2 * scale))), w = a / 2 / (1 - a);
+        return [w, w * w];
+    });
+}
+
 // per pass: the displacements of the taps (each also negated), whether the distances are summed over a plus
 const STEPS = [
     { u: [0, 1, 0, 2, 1, 0, 2, 0, 1, 1, -1, 1], plus: true },

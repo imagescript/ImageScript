@@ -12,7 +12,7 @@ import { ImageType } from './image-type.ts';
 import { optimize, OptimizeOptions, OptimizedFrame, Compositor } from './util/optimize.ts';
 import { paletteOptions } from './codecs/quantize.ts';
 import { resolveMetadata, pngText, exifData, gifComments } from './metadata.ts';
-import { shown, scaleFactor, scaledSide, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, sizeHint, boolean, color as checkColor } from './util/options.ts';
+import { shown, scaleFactor, scaledSide, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, sizeHint, hintScale, boolean, color as checkColor } from './util/options.ts';
 import { MAX_PIXELS, decoding, checkPixels, checkFormatSize } from './util/limits.ts';
 import { AnimationEncoder, webpFrame } from './animation-encoder.ts';
 import { describe } from './util/inspect.ts';
@@ -815,14 +815,17 @@ export class Animation {
         if (type === 'jxl') {
             const frames: Frame[] = [];
             let loops = Infinity, animated = false, icc: Uint8Array | undefined, space: jxl.ColorSpace | undefined;
-            let orientation = 1;
-            for await (const decoded of jxl.frames(data, maxPixels, toneMapping, threads)) {
+            let orientation = 1, full = null as { width: number, height: number } | null;
+            // (a lossy still image decodes scaled down by the size hint, like with Image.decode)
+            const hint = sizeHint(options.sizeHint);
+            for await (const decoded of jxl.frames(data, maxPixels, toneMapping, threads, hint ? image => hintScale(image, applyOrientation, hint) : undefined)) {
                 const image = new Image(decoded.width, decoded.height);
                 image.bitmap = alignedPixels(decoded.pixels);
                 frames.push(new Frame(image, { duration: decoded.duration, disposalMode: 'background' }));
                 // (all frames count, like those of the other formats)
                 checkPixels(decoded.width, decoded.height, maxPixels, frames.length);
                 orientation = decoded.orientation;
+                full = decoded.full;
                 loops = fromPlays(decoded.loopCount);
                 animated ||= decoded.animated;
                 icc = decoded.icc;
@@ -833,7 +836,10 @@ export class Animation {
             if (map) for (const frame of frames) {
                 const image = new Image(map.width, map.height);
                 image.bitmap = map.pixels.slice();
-                frame.image.gainMap = GainMap.__from_pixels__(image, map.params);
+                const scaled = GainMap.__from_pixels__(image, map.params);
+                // (scaled down like the image)
+                if (full) scaled.__rescale__(full.width, full.height, frame.image.width, frame.image.height);
+                frame.image.gainMap = scaled;
             }
             for (const frame of orient(profile(frames, icc, space), orientation)) {
                 const mapOfFrame = frame.image.gainMap;

@@ -312,3 +312,14 @@ export function sizeHint(value: unknown): { width?: number, height?: number } | 
     // (without either side, nothing to decode at: the full size)
     return hint.width === undefined && hint.height === undefined ? null : hint;
 }
+
+/**
+ * What to scale an image down by when decoding it for a size hint: the largest of 8, 4 and 2 that leaves it at least as
+ * large as the hint, in the orientation it shows in, else 1
+ */
+export function hintScale(image: { width: number, height: number, orientation: number }, applyOrientation: boolean, hint: { width?: number, height?: number }): number {
+    const swap = applyOrientation && image.orientation >= 5;
+    const width = swap ? image.height : image.width, height = swap ? image.width : image.height;
+    for (const scale of [8, 4, 2]) if (Math.ceil(width / scale) >= (hint.width ?? 1) && Math.ceil(height / scale) >= (hint.height ?? 1)) return scale;
+    return 1;
+}

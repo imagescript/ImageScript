@@ -131,6 +131,10 @@ function dctRow(buf: Float32Array, o: number, n: number, inverse: boolean): void
         (n === 8 ? idct8 : n === 16 ? idct16 : n === 32 ? idct32 : idct64)(buf, o, 1);
         return;
     }
+    if (inverse && n === 4) {
+        idct4(buf, o, 1);
+        return;
+    }
     const row = work.row;
     for (let x = 0; x < n; x++) row[x] = buf[o + x];
     dct(row, 0, n, work.scratch, 0, inverse);
@@ -140,6 +144,10 @@ function dctRow(buf: Float32Array, o: number, n: number, inverse: boolean): void
 function dctColumn(buf: Float32Array, o: number, stride: number, n: number, inverse: boolean): void {
     if (inverse && n <= 64 && n >= 8) {
         (n === 8 ? idct8 : n === 16 ? idct16 : n === 32 ? idct32 : idct64)(buf, o, stride);
+        return;
+    }
+    if (inverse && n === 4) {
+        idct4(buf, o, stride);
         return;
     }
     const row = work.row;

@@ -56,3 +56,18 @@ export function upsample(src: Float32Array, w: number, h: number, factor: number
     void window;
     return out;
 }
+
+/** Scales a w x h plane down by a factor: the averages of factor x factor samples (of fewer at the right and bottom edges) */
+export function downsample(src: Float32Array, w: number, h: number, factor: number): Float32Array {
+    const outW = Math.ceil(w / factor), out = new Float32Array(outW * Math.ceil(h / factor));
+    for (let y0 = 0, o = 0; y0 < h; y0 += factor) {
+        const y1 = Math.min(y0 + factor, h);
+        for (let x0 = 0; x0 < w; x0 += factor, o++) {
+            const x1 = Math.min(x0 + factor, w);
+            let sum = 0;
+            for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) sum += src[y * w + x];
+            out[o] = sum / ((y1 - y0) * (x1 - x0));
+        }
+    }
+    return out;
+}

@@ -85,6 +85,8 @@ photo(64, 48).save(tmp / 'in.jpg', quality=70, subsampling=2)
 encode('jpeg', tmp / 'in.jpg', fmt='jpg')
 photo(64, 48).convert('L').save(tmp / 'grey.jpg', quality=70)
 encode('jpeg-grey', tmp / 'grey.jpg', fmt='jpg')
+# (its orientation, 6, in the image header)
+encode('orientation', root / 'tests' / 'jpegs' / 'exif-orientation-6.jpg')
 # animations (from an APNG with alpha and a timing)
 frames = [source('circle.png', 32, 32, (i * 40, 0, 512, 512 - i * 40), 'RGBA') for i in range(4)]
 frames[0].save(tmp / 'anim.png', save_all=True, append_images=frames[1:], duration=[40, 80, 40, 120], loop=0)
