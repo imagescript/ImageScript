@@ -11,6 +11,7 @@
 // Coordinates are 26.6 fixed point numbers (64 = one pixel), kept as JS numbers. The tests compare the results with
 // FreeType's classic ("v35") interpreter point for point.
 import { Font, GlyfPoints, PathCommand, contourToPath } from './font.ts';
+import { GlyphWork, limited } from './work.ts';
 
 class HintError extends Error { }
 
@@ -19,6 +20,9 @@ class HintError extends Error { }
  * the rasterizers tolerate them (FreeType outside of its "pedantic" mode)
  */
 class SkipInstruction extends Error { }
+// (one for all of them: making an error, with its stack trace, takes longer than hundreds of instructions)
+const SKIP = new SkipInstruction();
+const SKIP_WORK = 64;
 
 // rounds halves away from zero, like the fixed point helpers of the TrueType rasterizers (FreeType's FT_MulFix and
 // FT_MulDiv); Math.round rounds -31.5 to -31, which can tip a later grid rounding by a whole pixel
@@ -181,6 +185,8 @@ export interface HintedGlyph {
 }
 
 const MAX_INSTRUCTIONS = 1_000_000;
+// the sizes whose state (control values, twilight points) is kept
+const MAX_SIZES = 16;
 
 /**
  * Executes TrueType instructions for one font
@@ -203,6 +209,8 @@ export class Hinter {
     /** the composite glyphs being loaded, and the points loaded so far (damaged composites can contain each other) */
     private loading = new Set<number>();
     private points = 0;
+    /** the work of the glyph being loaded (or the font and control value programs): one instruction can take one unit, or handle thousands of points */
+    work = new GlyphWork();
 
     constructor(font: Font) {
         this.font = font;
@@ -249,20 +257,26 @@ export class Hinter {
             broken: false
         };
 
-        try {
-            const fpgm = new Execution(this, size, size.twilight, makeZone(0));
-            fpgm.run(this.fpgm);
-            const prep = new Execution(this, size, size.twilight, makeZone(0));
-            prep.run(this.prep);
-            // the control value program's graphics state is the default for every glyph
-            size.state = { ...prep.gs, pv: { ...prep.gs.pv }, fv: { ...prep.gs.fv }, dv: { ...prep.gs.dv } };
-        } catch (err) {
-            if (!(err instanceof HintError)) throw err;
-            size.broken = true;
-        }
+        const made = size;
+        made.broken = !limited(work => {
+            this.work = work;
+            try {
+                const fpgm = new Execution(this, made, made.twilight, makeZone(0));
+                fpgm.run(this.fpgm);
+                const prep = new Execution(this, made, made.twilight, makeZone(0));
+                prep.run(this.prep);
+                // the control value program's graphics state is the default for every glyph
+                made.state = { ...prep.gs, pv: { ...prep.gs.pv }, fv: { ...prep.gs.fv }, dv: { ...prep.gs.dv } };
+                return true;
+            } catch (err) {
+                if (!(err instanceof HintError)) throw err;
+                return false;
+            }
+        }, false);
 
-        this.sizes.set(ppem, size);
-        return size;
+        if (this.sizes.size >= MAX_SIZES) this.sizes.clear();
+        this.sizes.set(ppem, made);
+        return made;
     }
 
     /**
@@ -275,7 +289,13 @@ export class Hinter {
         if (ppem < 1 || ppem > 1000) return null;
         const state = this.size(ppem);
         if (state.broken) return null;
+        return limited(work => {
+            this.work = work;
+            return this.hinted(glyph, state);
+        }, null);
+    }
 
+    private hinted(glyph: number, state: SizeState): HintedGlyph | null {
         try {
             this.loading.clear();
             this.points = 0;
@@ -312,7 +332,7 @@ export class Hinter {
         if (depth > 8) throw new HintError('composite glyphs nested too deep');
         if (this.loading.has(glyph)) throw new HintError('composite glyph containing itself');
         const font = this.font;
-        const data: GlyfPoints | null = font.glyfPoints(glyph);
+        const data: GlyfPoints | null = font.glyfPoints(glyph, this.work);
         if (!data) return null;
         this.points += data.xs.length;
         if (this.points > MAX_POINTS) throw new HintError('too many points');
@@ -444,12 +464,14 @@ class Execution {
     stack: number[] = [];
     callDepth = 0;
     steps = 0;
+    private work: GlyphWork;
     isGlyph = false;
     /** the 16.16 scale of original distances measured on the unscaled outline: 1 for composites (like FreeType) */
     unitsScale: number;
 
     constructor(hinter: Hinter, size: SizeState, twilight: Zone, glyph: Zone, composite = false) {
         this.hinter = hinter;
+        this.work = hinter.work;
         this.size = size;
         const s = size.state;
         this.gs = { ...s, pv: { ...s.pv }, fv: { ...s.fv }, dv: { ...s.dv } };
@@ -469,6 +491,7 @@ class Execution {
             gs.round = ROUND_GRID;
             // twilight points are reset for every glyph
             const t = this.zones[0];
+            this.work.spend(t.curX.length);
             t.curX.fill(0); t.curY.fill(0); t.orgX.fill(0); t.orgY.fill(0); t.touchX.fill(0); t.touchY.fill(0);
         }
         this.execute(code, 0, code.length);
@@ -486,12 +509,12 @@ class Execution {
     }
 
     private zone(n: number): Zone {
-        if (n !== 0 && n !== 1) throw new SkipInstruction();
+        if (n !== 0 && n !== 1) throw SKIP;
         return this.zones[n];
     }
 
     private point(zone: Zone, p: number): number {
-        if (!(p >= 0 && p < zone.curX.length)) throw new SkipInstruction();
+        if (!(p >= 0 && p < zone.curX.length)) throw SKIP;
         return p;
     }
 
@@ -575,6 +598,7 @@ class Execution {
     private loopCount(): number {
         const n = this.gs.loop;
         this.gs.loop = 1;
+        this.work.spend(4 * n);
         return n;
     }
 
@@ -588,6 +612,7 @@ class Execution {
                 if (depth === 0) return ip;
                 depth--;
             } else if (op === 0x1b && depth === 0 && stopAtElse) return ip;
+            this.work.spend(1);
             ip += instructionLength(code, ip);
         }
         throw new HintError('unterminated block');
@@ -595,6 +620,8 @@ class Execution {
 
     private execute(code: Uint8Array, start: number, end: number): void {
         if (++this.callDepth > 64) throw new HintError('calls nested too deep');
+        // (an empty function called in a loop has no instructions to count)
+        this.work.spend(4);
         const gs = this.gs, size = this.size;
         let ip = start;
 
@@ -603,6 +630,7 @@ class Execution {
             const op = code[ip];
             const length = instructionLength(code, ip);
             if (ip + length > end) throw new HintError('truncated instruction');
+            this.work.spend(length);
             let next = ip + length;
 
             // user defined instructions take precedence
@@ -751,6 +779,7 @@ class Execution {
                     case 0x26: { // MINDEX
                         const k = this.pop();
                         if (k < 1 || k > this.stack.length) throw new HintError('invalid index');
+                        this.work.spend(k >> 2);
                         this.push(this.stack.splice(this.stack.length - k, 1)[0]);
                         break;
                     }
@@ -871,6 +900,7 @@ class Execution {
                         let p = next;
                         while (p < end && code[p] !== 0x2d) {
                             if (code[p] === 0x2c || code[p] === 0x89) throw new HintError('nested definition');
+                            this.work.spend(1);
                             p += instructionLength(code, p);
                         }
                         if (p >= end) throw new HintError('unterminated definition');
@@ -966,11 +996,13 @@ class Execution {
                             const c = this.pop(), z = this.zone(gs.zp2);
                             if (c < 0 || c >= z.ends.length) throw new HintError('invalid contour');
                             const first = c === 0 ? 0 : z.ends[c - 1] + 1;
+                            this.work.spend(Math.max(0, z.ends[c] - first));
                             for (let p = first; p <= z.ends[c]; p++)
                                 if (z !== refZone || p !== ref) shift(z, p, true);
                         } else { // SHZ
                             const z = this.zone(this.pop());
                             const limit = z === this.zones[1] ? z.curX.length - 4 : z.curX.length;
+                            this.work.spend(limit);
                             for (let p = 0; p < limit; p++) if (z !== refZone || p !== ref) shift(z, p, false);
                         }
                         break;
@@ -1047,6 +1079,7 @@ class Execution {
                         const high = this.pop(), low = this.pop(), z = this.zone(gs.zp0);
                         this.point(z, high);
                         this.point(z, low);
+                        this.work.spend(Math.max(0, high - low));
                         for (let p = low; p <= high; p++) z.on[p] = op === 0x81 ? 1 : 0;
                         break;
                     }
@@ -1077,7 +1110,8 @@ class Execution {
                         throw new HintError(`unknown instruction 0x${op.toString(16)}`);
                 }
             } catch (err) {
-                if (!(err instanceof SkipInstruction)) throw err;
+                if (err !== SKIP) throw err;
+                this.work.spend(SKIP_WORK);
             }
 
             ip = next;
@@ -1088,16 +1122,16 @@ class Execution {
 
     private zoneNumber(): number {
         const n = this.pop();
-        if (n !== 0 && n !== 1) throw new SkipInstruction();
+        if (n !== 0 && n !== 1) throw SKIP;
         return n;
     }
 
     private storageIndex(l: number): void {
-        if (!(l >= 0 && l < this.size.storage.length)) throw new SkipInstruction();
+        if (!(l >= 0 && l < this.size.storage.length)) throw SKIP;
     }
 
     private cvtIndex(l: number): void {
-        if (!(l >= 0 && l < this.size.cvt.length)) throw new SkipInstruction();
+        if (!(l >= 0 && l < this.size.cvt.length)) throw SKIP;
     }
 
     // MDRP (0xc0-0xdf) and MIRP (0xe0-0xff): moves a point relative to rp0
@@ -1163,6 +1197,7 @@ class Execution {
     // IUP: points untouched along the axis are interpolated between the touched ones of their contour
     private interpolateUntouched(x: boolean): void {
         const z = this.zones[1];
+        this.work.spend(2 * z.curX.length);
         const cur = x ? z.curX : z.curY, org = x ? z.orgX : z.orgY, orus = x ? z.orusX : z.orusY, touched = x ? z.touchX : z.touchY;
         let first = 0;
 

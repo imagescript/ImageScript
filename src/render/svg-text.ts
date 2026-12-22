@@ -16,6 +16,8 @@ import { loadFont } from './text.ts';
 import { parseColorLayers, parseBitmaps, ColorLayer, BitmapGlyph } from './color.ts';
 import { parsePaintGlyphs, PaintGlyphs } from './colr.ts';
 import { Matrix, multiply } from '../util/matrix.ts';
+import { LimitError } from '../util/limits.ts';
+import { allowFont, chargeFont } from './work.ts';
 
 export interface BBox {
     x: number;
@@ -57,16 +59,21 @@ export interface FontFace {
 
 const faces = new WeakMap<Font, FontFace>();
 
+// the bytes of a font's names that are read: records can share a string of 64 KB (families have dozens of short names)
+const MAX_NAME_BYTES = 2 ** 20;
+
 // the strings of a name table's records with the ids (Windows and Unicode ones in UTF-16, Macintosh ones as Latin-1)
 function names(font: Font, ids: number): string[] {
     const table = font.tables.name;
     if (!table) return [];
     const base = table.offset, count = font.u16(base + 2), strings = base + font.u16(base + 4);
     const out: string[] = [];
+    let left = MAX_NAME_BYTES;
     for (let i = 0; i < count; i++) {
         const record = base + 6 + i * 12;
         const platform = font.u16(record), nameId = font.u16(record + 6), length = font.u16(record + 8), offset = strings + font.u16(record + 10);
         if (nameId !== ids || offset + length > font.data.length) continue;
+        if ((left -= length) < 0) break;
         let name = '';
         if (platform === 0 || platform === 3) for (let k = 0; k + 1 < length; k += 2) name += String.fromCharCode(font.u16(offset + k));
         else if (platform === 1) for (let k = 0; k < length; k++) name += String.fromCharCode(font.u8(offset + k));
@@ -85,7 +92,8 @@ export function fontFace(data: Uint8Array, descriptors?: { family?: string, weig
     let font: Font;
     try {
         font = loadFont(data);
-    } catch {
+    } catch (err) {
+        if (err instanceof LimitError) throw err;
         return null;
     }
     const cached = !descriptors && faces.get(font);
@@ -286,7 +294,10 @@ function svgDocuments(font: Font): ((glyph: number) => Uint8Array | null) | null
     const table = font.tables['SVG '];
     if (!table || table.length < 10) return null;
     const list = table.offset + font.u32(table.offset + 2), count = font.u16(list);
-    return glyph => {
+    // (looked up for each glyph of a text)
+    const found = new Map<number, Uint8Array | null>();
+    const lookup = (glyph: number): Uint8Array | null => {
+        chargeFont(count);
         for (let i = 0; i < count; i++) {
             const e = list + 2 + i * 12;
             if (glyph < font.u16(e) || glyph > font.u16(e + 2)) continue;
@@ -294,6 +305,11 @@ function svgDocuments(font: Font): ((glyph: number) => Uint8Array | null) | null
             return start + length <= font.data.length ? font.data.subarray(start, start + length) : null;
         }
         return null;
+    };
+    return glyph => {
+        let data = found.get(glyph);
+        if (data === undefined) found.set(glyph, data = lookup(glyph));
+        return data;
     };
 }
 
@@ -961,6 +977,7 @@ function rectPath(m: Matrix, x: number, y: number, w: number, h: number): PathCo
  */
 export function layOutText<S>(text: TextInput<S>, fonts: FontFace[]): TextOutput<S> | null {
     if (!fonts.length) return null;
+    for (const { font } of fonts) allowFont(font, font.size);
     const primary = new Map<SpanInput<S>, FontFace>();
     for (const chunk of text.chunks) for (const span of chunk.spans) {
         const face = matchFont(fonts, span.font);

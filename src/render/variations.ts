@@ -2,6 +2,8 @@
 // MVAR chapters): axes and their normalization, tuple and region scalars, item variation stores, the deltas of
 // TrueType glyph points (with the interpolation of untouched points) and of control values
 
+import { GlyphWork, chargeFont } from './work.ts';
+
 /** the bytes of a font's tables, read big endian */
 export interface Reader {
     u8(o: number): number;
@@ -27,6 +29,8 @@ const f2dot14 = (r: Reader, o: number): number => r.i16(o) / 16384;
 export function parseFvar(r: Reader, fvar: number): Axis[] {
     const axesOffset = r.u16(fvar + 4), count = r.u16(fvar + 8), size = r.u16(fvar + 10);
     const axes: Axis[] = [];
+    // (records shorter than an axis overlap: 65535 axes in a few bytes)
+    if (count && size < 20) throw new Error('Font: damaged fvar table');
     for (let i = 0; i < count; i++) {
         const o = fvar + axesOffset + i * size;
         const tag = String.fromCharCode(r.u8(o), r.u8(o + 1), r.u8(o + 2), r.u8(o + 3));
@@ -59,6 +63,7 @@ export function normalize(axes: Axis[], avar: number[][] | null, values: Record<
         const v = Math.min(Math.max(values[axis.tag] ?? axis.default, axis.min), axis.max);
         let n = v < axis.default ? (v - axis.default) / (axis.default - axis.min) : v > axis.default ? (v - axis.default) / (axis.max - axis.default) : 0;
         const map = avar?.[a];
+        chargeFont(4 + (map ? map.length : 0));
         if (map && map.length >= 6) {
             // (piecewise linear between the map's points)
             for (let i = 2; i < map.length; i += 2) {
@@ -77,6 +82,7 @@ export function normalize(axes: Axis[], avar: number[][] | null, values: Record<
  * 0 at its start and end; axes whose peak is 0 (or whose region is invalid) don't take part
  */
 export function scalar(coords: number[], peak: ArrayLike<number>, start: ArrayLike<number> | null, end: ArrayLike<number> | null): number {
+    chargeFont(4 + peak.length);
     let s = 1;
     for (let a = 0; a < peak.length; a++) {
         const p = peak[a];
@@ -93,7 +99,9 @@ export function scalar(coords: number[], peak: ArrayLike<number>, start: ArrayLi
 /** An item variation store: the delta of an item (outer and inner index) at normalized coordinates */
 export class ItemVariationStore {
     private readonly regions: Array<{ peak: number[], start: number[], end: number[] }> = [];
-    private readonly data: Array<{ itemCount: number, wordCount: number, long: boolean, regions: number[], offset: number }> = [];
+    // (regions: how many regions the deltas are for, their indices are at regionsAt. They're read when they're needed: the
+    // data of a damaged font can share one long list, which copied for each ran the process out of memory)
+    private readonly data: Array<{ itemCount: number, wordCount: number, long: boolean, regions: number, regionsAt: number, offset: number }> = [];
     /** the scalars of the regions at the coordinates they were last asked for */
     private scalars: Float64Array | null = null;
     private scalarsFor: number[] | null = null;
@@ -113,25 +121,29 @@ export class ItemVariationStore {
         }
         for (let i = 0; i < count; i++) {
             const o = store + r.u32(store + 8 + i * 4);
-            const words = r.u16(o + 2), regionIndexCount = r.u16(o + 4), regions: number[] = [];
-            for (let k = 0; k < regionIndexCount; k++) regions.push(r.u16(o + 6 + k * 2));
-            this.data.push({ itemCount: r.u16(o), wordCount: words & 0x7fff, long: (words & 0x8000) !== 0, regions, offset: o + 6 + regionIndexCount * 2 });
+            const words = r.u16(o + 2), regions = r.u16(o + 4);
+            this.data.push({ itemCount: r.u16(o), wordCount: words & 0x7fff, long: (words & 0x8000) !== 0, regions, regionsAt: o + 6, offset: o + 6 + regions * 2 });
         }
+    }
+
+    // the scalars of all regions
+    private scalarsAt(coords: number[]): Float64Array {
+        if (!this.scalars || this.scalarsFor !== coords) {
+            this.scalars = Float64Array.from(this.regions, region => scalar(coords, region.peak, region.start, region.end));
+            this.scalarsFor = coords;
+        }
+        return this.scalars;
     }
 
     /** the delta of item (outer, inner), 0 for one that isn't there */
     delta(coords: number[], outer: number, inner: number): number {
         const d = this.data[outer];
         if (!d || inner >= d.itemCount) return 0;
-        if (this.scalarsFor !== coords) {
-            this.scalars = Float64Array.from(this.regions, region => scalar(coords, region.peak, region.start, region.end));
-            this.scalarsFor = coords;
-        }
-        const scalars = this.scalars as Float64Array, r = this.r;
+        const scalars = this.scalarsAt(coords), r = this.r;
         const big = d.long ? 4 : 2, small = d.long ? 2 : 1;
-        let o = d.offset + inner * (d.wordCount * big + (d.regions.length - d.wordCount) * small), delta = 0;
-        for (let k = 0; k < d.regions.length; k++) {
-            const s = scalars[d.regions[k]] ?? 0;
+        let o = d.offset + inner * (d.wordCount * big + (d.regions - d.wordCount) * small), delta = 0;
+        for (let k = 0; k < d.regions; k++) {
+            const s = scalars[r.u16(d.regionsAt + k * 2)] ?? 0;
             let v: number;
             if (k < d.wordCount) {
                 v = d.long ? r.i32(o) : r.i16(o);
@@ -143,6 +155,11 @@ export class ItemVariationStore {
             if (s) delta += s * v;
         }
         return delta;
+    }
+
+    /** how many regions the deltas of the items `outer` are for (what reading one takes) */
+    regionsOf(outer: number): number {
+        return this.data[outer]?.regions ?? 0;
     }
 }
 
@@ -172,10 +189,13 @@ interface Tuple {
 }
 
 // packed point numbers at o: the numbers (null: all points) and where they end
-function readPoints(r: Reader, o: number): [number[] | null, number] {
+// (here and below, the work is counted before it's done: tuples of size 0 share their data, 4095 of them read the same
+// 65535 deltas again and again)
+function readPoints(r: Reader, o: number, work: GlyphWork): [number[] | null, number] {
     let count = r.u8(o++);
     if (count & 0x80) count = (count & 0x7f) << 8 | r.u8(o++);
     if (!count) return [null, o];
+    work.spend(count);
     const points: number[] = [];
     let point = 0;
     while (points.length < count) {
@@ -206,15 +226,16 @@ function readDeltas(r: Reader, o: number, n: number): [Int32Array, number] {
 }
 
 // the tuple variations of serialized variation data (gvar's glyph variation data, cvar): count, data offset, headers
-function readTuples(r: Reader, base: number, header: number, axisCount: number, sharedTuples: number[][]): Tuple[] {
+function readTuples(r: Reader, base: number, header: number, axisCount: number, sharedTuples: number[][], work: GlyphWork): Tuple[] {
     const countField = r.u16(header), count = countField & 0xfff, dataOffset = r.u16(header + 2);
     let h = header + 4, data = base + dataOffset;
     let shared: number[] | null = null;
-    if (countField & 0x8000) [shared, data] = readPoints(r, data);
+    if (countField & 0x8000) [shared, data] = readPoints(r, data, work);
     const tuples: Tuple[] = [];
     for (let i = 0; i < count; i++) {
         const size = r.u16(h), index = r.u16(h + 2);
         h += 4;
+        work.spend(16 + 2 * axisCount);
         let peak: number[];
         if (index & 0x8000) {
             peak = Array.from({ length: axisCount }, (_, a) => f2dot14(r, h + a * 2));
@@ -227,7 +248,7 @@ function readTuples(r: Reader, base: number, header: number, axisCount: number, 
             h += axisCount * 4;
         }
         let points = shared, d = data;
-        if (index & 0x2000) [points, d] = readPoints(r, data);
+        if (index & 0x2000) [points, d] = readPoints(r, data, work);
         tuples.push({ peak, start, end, points, data: d, size: size - (d - data) });
         data += size;
     }
@@ -258,7 +279,7 @@ export class Gvar {
      * coordinates, with the untouched points of a tuple interpolated from the touched ones of their contour (ends:
      * the contours' last points; null for composite glyphs, whose untouched components stay); null without variations
      */
-    deltas(glyph: number, coords: number[], n: number, ends: number[] | null, xs: ArrayLike<number>, ys: ArrayLike<number>): Float64Array | null {
+    deltas(glyph: number, coords: number[], n: number, ends: number[] | null, xs: ArrayLike<number>, ys: ArrayLike<number>, work: GlyphWork): Float64Array | null {
         if (glyph >= this.glyphCount || coords.every(c => c === 0)) return null;
         const r = this.r;
         const offset = (i: number): number => this.long ? r.u32(this.offsets + i * 4) : r.u16(this.offsets + i * 2) * 2;
@@ -267,10 +288,11 @@ export class Gvar {
         const base = this.dataStart + start;
         const out = new Float64Array(2 * n);
         let any = false;
-        for (const t of readTuples(r, base, base, this.axisCount, this.sharedTuples)) {
+        for (const t of readTuples(r, base, base, this.axisCount, this.sharedTuples, work)) {
             const s = scalar(coords, t.peak, t.start, t.end);
             if (!s) continue;
             const count = t.points ? t.points.length : n;
+            work.spend(2 * n + 2 * count);
             const [dx, after] = readDeltas(r, t.data, count), [dy] = readDeltas(r, after, count);
             any = true;
             if (!t.points) {
@@ -333,13 +355,14 @@ function infer(d: Float64Array, c: ArrayLike<number>, a: number, b: number, firs
 }
 
 /** The cvar table: the deltas of the control value table's values at normalized coordinates */
-export function cvarDeltas(r: Reader, cvar: number, axisCount: number, coords: number[], count: number): Float64Array | null {
+export function cvarDeltas(r: Reader, cvar: number, axisCount: number, coords: number[], count: number, work: GlyphWork): Float64Array | null {
     if (coords.every(c => c === 0)) return null;
     const out = new Float64Array(count);
     let any = false;
-    for (const t of readTuples(r, cvar, cvar + 4, axisCount, [])) {
+    for (const t of readTuples(r, cvar, cvar + 4, axisCount, [], work)) {
         const s = scalar(coords, t.peak, t.start, t.end);
         if (!s) continue;
+        work.spend(2 * (t.points ? t.points.length : count));
         const points = t.points ?? Array.from({ length: count }, (_, i) => i);
         const [deltas] = readDeltas(r, t.data, points.length);
         points.forEach((p, k) => {

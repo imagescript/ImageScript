@@ -14,6 +14,7 @@ import {
 import { frameHeader, toc } from './jxl/frame-header.ts';
 import { decodeFrame, DecoderState, type FrameThreads } from './jxl/frame.ts';
 import { ColorOutput } from './jxl/color.ts';
+import { FrameBudget, WorkBudget, FILE_WORK } from './jxl/limits.ts';
 import { ToneMapping } from './hdr.ts';
 import { encodeRGBA } from './jxl/fast-lossless.ts';
 import { encodeModular } from './jxl/modular-lossless.ts';
@@ -139,6 +140,7 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
     const r = new BitReader(d);
     const image = imageHeader(r);
     checkPixels(image.width, image.height, maxPixels);
+    const budget = new FrameBudget(image, maxPixels);
     // the embedded ICC profile: what the pixels are in unless they're XYB (which decodes to sRGB here; its profile only
     // says what the image was before)
     const stream = image.colour.wantICC ? readICC(r) : null;
@@ -154,7 +156,7 @@ export async function* frames(data: Uint8Array, maxPixels = MAX_PIXELS, toneMapp
     }
     const state: DecoderState = {
         image, output: new ColorOutput(image, toneMapping), references: [null, null, null, null], referenceIsXYB: [false, false, false, false],
-        lfFrames: [null, null, null, null], visible: 0, invisible: 0
+        lfFrames: [null, null, null, null], visible: 0, invisible: 0, budget, work: new WorkBudget(FILE_WORK)
     };
     const a = image.animation, tick = a ? 1000 * a.tpsDenominator / a.tpsNumerator : 0;
     // (threads for the frames' groups and filters, see decodeFrame: at most one per 2 megapixels for XYB images (lossy),

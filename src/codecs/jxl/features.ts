@@ -11,6 +11,8 @@ import { ExtraChannel, EXTRA_ALPHA } from './headers.ts';
 import { Blending, performBlending } from './blend.ts';
 import { mirror } from './upsample.ts';
 import type { Planes } from './frame.ts';
+import { LimitError } from '../../util/limits.ts';
+import type { WorkBudget } from './limits.ts';
 
 // ---- patches
 
@@ -24,7 +26,10 @@ export interface Patch {
     targets: { x: number, y: number, blending: Blending[] }[];
 }
 
-export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: number, frameHeight: number): Patch[] {
+// the most places of patches in a frame: they can take no bits each (cjxl finds at most some ten thousand)
+const MAX_PATCHES = 2 ** 20;
+
+export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: number, frameHeight: number, work: WorkBudget): Patch[] {
     const alphas = extra.map((e, i) => e.type === EXTRA_ALPHA ? i : -1).filter(i => i >= 0);
     const dec = new EntropyDecoder(r, 10);
     dec.begin(r);
@@ -32,6 +37,8 @@ export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: num
     const numRefs = dec.read(r, 0);
     if (numRefs > maxRefs) throw new Error('JPEG XL: too many patches');
     const patches: Patch[] = [];
+    // (the ways to blend, shared by the places)
+    const blendings = new Map<number, Blending>();
     let total = 0;
     for (let p = 0; p < numRefs; p++) {
         const ref = dec.read(r, 1);
@@ -39,6 +46,8 @@ export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: num
         const x0 = dec.read(r, 3), y0 = dec.read(r, 3), w = dec.read(r, 2) + 1, h = dec.read(r, 2) + 1, count = dec.read(r, 7) + 1;
         total += count;
         if (total > maxRefs * 4) throw new Error('JPEG XL: too many patches');
+        if (total > MAX_PATCHES) throw new LimitError(`JPEG XL: more than ${MAX_PATCHES} patches`);
+        work.charge(32 + count * (32 + 16 * extra.length));
         const targets: Patch['targets'] = [];
         for (let i = 0; i < count; i++) {
             let x: number, y: number;
@@ -56,7 +65,10 @@ export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: num
                 const alpha = mode >= 4 && alphas.length >= 2 ? dec.read(r, 8) : alphas[0] ?? 0;
                 if (mode >= 4 && alpha >= extra.length) throw new Error('JPEG XL: invalid patch alpha channel');
                 const clamp = mode >= 3 ? dec.read(r, 9) !== 0 : false;
-                blending.push({ mode, alpha, clamp });
+                const key = alpha * 16 + mode * 2 + (clamp ? 1 : 0);
+                let b = blendings.get(key);
+                if (!b) blendings.set(key, b = { mode, alpha, clamp });
+                blending.push(b);
             }
             targets.push({ x, y, blending });
         }
@@ -67,17 +79,21 @@ export function readPatches(r: BitReader, extra: ExtraChannel[], frameWidth: num
 }
 
 /** Blends the patches onto a frame's planes (in place) */
-export function applyPatches(p: Planes, numColor: number, patches: Patch[], references: (Planes | null)[], extra: ExtraChannel[]): void {
+export function applyPatches(p: Planes, numColor: number, patches: Patch[], references: (Planes | null)[], extra: ExtraChannel[], work: WorkBudget): void {
     for (const patch of patches) {
         const ref = references[patch.ref];
         if (!ref) throw new Error('JPEG XL: a patch of a missing reference');
         if (patch.x0 + patch.w > ref.width || patch.y0 + patch.h > ref.height) throw new Error('JPEG XL: a patch outside its reference');
         for (const t of patch.targets) {
             const x0 = Math.max(t.x, 0), x1 = Math.min(t.x + patch.w, p.width);
-            if (x1 <= x0) continue;
-            for (let y = Math.max(t.y, 0); y < Math.min(t.y + patch.h, p.height); y++) {
+            const y0 = Math.max(t.y, 0), y1 = Math.min(t.y + patch.h, p.height);
+            if (x1 <= x0 || y1 <= y0) continue;
+            // (every place can cover the whole frame)
+            work.charge((y1 - y0) * (32 + p.channels.length * (8 + 2 * (x1 - x0))));
+            const ec = t.blending.slice(1);
+            for (let y = y0; y < y1; y++) {
                 const ri = (patch.y0 + y - t.y) * ref.width + patch.x0 + x0 - t.x, i = y * p.width + x0;
-                performBlending(p.channels, i, ref.channels, ri, p.channels, i, x1 - x0, numColor, t.blending[0], t.blending.slice(1), extra);
+                performBlending(p.channels, i, ref.channels, ri, p.channels, i, x1 - x0, numColor, t.blending[0], ec, extra);
             }
         }
     }
@@ -90,12 +106,14 @@ export interface Splines {
     splines: { points: number[], color: Int32Array[], sigma: Int32Array }[];
 }
 
-export function readSplines(r: BitReader, frameWidth: number, frameHeight: number): Splines {
+export function readSplines(r: BitReader, frameWidth: number, frameHeight: number, work: WorkBudget): Splines {
     const dec = new EntropyDecoder(r, 6);
     dec.begin(r);
     const pixels = frameWidth * frameHeight, maxPoints = Math.min(1 << 20, Math.floor(pixels / 2));
     const n = dec.read(r, 2) + 1;
     if (n > maxPoints) throw new Error('JPEG XL: too many splines');
+    // (each has 128 coefficients, which can take no bits; encoders write a few splines, if any)
+    work.charge(4096 * n);
     const starts: number[] = [];
     for (let i = 0; i < n; i++) {
         let x = dec.read(r, 1), y = dec.read(r, 1);
@@ -112,6 +130,8 @@ export function readSplines(r: BitReader, frameWidth: number, frameHeight: numbe
         const count = dec.read(r, 3);
         totalPoints += count;
         if (totalPoints > maxPoints) throw new Error('JPEG XL: too many spline points');
+        // (the curve's 16 points for each)
+        work.charge(256 * count);
         const points = [starts[2 * s], starts[2 * s + 1]];
         let dx = 0, dy = 0;
         for (let i = 0; i < count; i++) {
@@ -133,10 +153,13 @@ const CHANNEL_WEIGHT = [0.0042, 0.075, 0.07, 0.3333];
 // (halves away from zero)
 const llround = (x: number): number => x < 0 ? -Math.round(-x) : Math.round(x);
 
-function continuousIDCT(dct: Float64Array, t: number): number {
-    let sum = 0;
-    for (let i = 0; i < 32; i++) sum += Math.SQRT2 * dct[i] * Math.cos(Math.PI / 32 * i * (t + 0.5));
-    return sum;
+// the values at t of the DCTs of 32 coefficients, into out
+function continuousIDCT(dcts: Float64Array[], t: number, out: Float64Array): void {
+    out.fill(0);
+    for (let i = 0; i < 32; i++) {
+        const cos = Math.cos(Math.PI / 32 * i * (t + 0.5));
+        for (let k = 0; k < dcts.length; k++) out[k] += Math.SQRT2 * dcts[k][i] * cos;
+    }
 }
 
 function erf(x: number): number {
@@ -181,10 +204,51 @@ function catmullRom(p: number[]): number[] {
     return out;
 }
 
-/** Draws the splines onto a frame's XYB channels (in place); baseX, baseB: the color correlation */
-export function renderSplines(p: Planes, s: Splines, baseX: number, baseB: number): void {
+/**
+ * Calls fn with points one apart along the curve (x, y pairs), with how much of a unit length each stands for: all 1 but
+ * the last
+ */
+function walk(curve: number[], fn: (x: number, y: number, intensity: number) => void): void {
+    let px = curve[0], py = curve[1];
+    fn(px, py, 1);
+    for (let next = 0; next < curve.length / 2;) {
+        let prevX = px, prevY = py, along = 0;
+        for (; ;) {
+            if (next >= curve.length / 2) {
+                fn(prevX, prevY, along);
+                return;
+            }
+            const nx = curve[2 * next], ny = curve[2 * next + 1], toNext = Math.sqrt((nx - prevX) ** 2 + (ny - prevY) ** 2);
+            if (along + toNext >= 1) {
+                const m = (1 - along) / toNext;
+                px = prevX + m * (nx - prevX);
+                py = prevY + m * (ny - prevY);
+                fn(px, py, 1);
+                break;
+            }
+            along += toNext;
+            prevX = nx;
+            prevY = ny;
+            next++;
+        }
+    }
+}
+
+// how far from a point of a spline it's drawn
+const reach = (sigma: number, color: number): number => Math.sqrt(-2 * sigma * sigma * (Math.log(0.1) * 3 - Math.log(color)));
+
+// the largest absolute value the DCT of coefficients can have
+const largest = (dct: Float64Array): number => Math.SQRT2 * dct.reduce((sum, v) => sum + Math.abs(v), 0);
+
+/**
+ * Draws the splines onto a frame's XYB channels (in place); baseX, baseB: the color correlation. Their length and the
+ * area they're drawn on are counted: control points can be anywhere, lines of any width (libjxl estimates the area, and
+ * warns above 8 times the frame's and 2^25 pixels)
+ */
+export function renderSplines(p: Planes, s: Splines, baseX: number, baseB: number, work: WorkBudget): void {
     const inv = s.quantAdjust >= 0 ? 1 / (1 + 0.125 * s.quantAdjust) : 1 - 0.125 * s.quantAdjust;
     const [cx, cy, cb] = p.channels, W = p.width, H = p.height;
+    const values = new Float64Array(4);
     for (const spline of s.splines) {
         const color = [0, 1, 2].map(c => Float64Array.from(spline.color[c], (v, i) => v * (i ? 1 : Math.SQRT1_2) * CHANNEL_WEIGHT[c] * inv));
         for (let i = 0; i < 32; i++) {
@@ -192,58 +256,48 @@ export function renderSplines(p: Planes, s: Splines, baseX: number, baseB: numbe
             color[2][i] += baseB * color[1][i];
         }
         const sigmaDct = Float64Array.from(spline.sigma, (v, i) => v * (i ? 1 : Math.SQRT1_2) * CHANNEL_WEIGHT[3] * inv);
-        // points one apart along the curve, with how much of a unit length each stands for
-        const curve = catmullRom(spline.points), points: number[] = [];
-        let px = curve[0], py = curve[1];
-        points.push(px, py, 1);
-        for (let next = 0; next < curve.length / 2;) {
-            let prevX = px, prevY = py, along = 0;
-            for (; ;) {
-                if (next >= curve.length / 2) {
-                    points.push(prevX, prevY, along);
-                    next = Infinity;
-                    break;
-                }
-                const nx = curve[2 * next], ny = curve[2 * next + 1], toNext = Math.sqrt((nx - prevX) ** 2 + (ny - prevY) ** 2);
-                if (along + toNext >= 1) {
-                    const m = (1 - along) / toNext;
-                    px = prevX + m * (nx - prevX);
-                    py = prevY + m * (ny - prevY);
-                    points.push(px, py, 1);
-                    break;
-                }
-                along += toNext;
-                prevX = nx;
-                prevY = ny;
-                next++;
-            }
-        }
-        const count = points.length / 3, arcLength = count - 2 + points[points.length - 1];
+        const curve = catmullRom(spline.points);
+        let length = 0;
+        for (let i = 2; i < curve.length; i += 2) length += Math.sqrt((curve[i] - curve[i - 2]) ** 2 + (curve[i + 1] - curve[i - 1]) ** 2);
+        work.charge(8 * length);
+        let count = 0, last = 0;
+        walk(curve, (_x, _y, intensity) => {
+            count++;
+            last = intensity;
+        });
+        const arcLength = count - 2 + last;
         if (arcLength <= 0) continue;
-        for (let k = 0; k < count; k++) {
-            const x = points[3 * k], y = points[3 * k + 1], intensity = points[3 * k + 2];
+        const dcts = [...color, sigmaDct];
+        // (points further than this outside the frame draw nothing)
+        const margin = reach(largest(sigmaDct), Math.max(0.01, ...color.map(largest))) + 2;
+        let k = -1;
+        walk(curve, (x, y, intensity) => {
+            k++;
+            if (x + margin < 0 || y + margin < 0 || x - margin > W || y - margin > H) return;
             const progress = Math.min(1, k / arcLength);
-            const c = [0, 1, 2].map(ch => continuousIDCT(color[ch], 31 * progress));
-            const sigma = continuousIDCT(sigmaDct, 31 * progress);
-            if (!(Number.isFinite(sigma) && sigma !== 0 && Number.isFinite(1 / sigma) && Number.isFinite(intensity))) continue;
-            let maxColor = 0.01;
-            for (let ch = 0; ch < 3; ch++) maxColor = Math.max(maxColor, Math.abs(c[ch] * intensity));
-            const maxDistance = Math.sqrt(-2 * sigma * sigma * (Math.log(0.1) * 3 - Math.log(maxColor)));
+            work.charge(64);
+            continuousIDCT(dcts, 31 * progress, values);
+            const [c0, c1, c2, sigma] = values;
+            if (!(Number.isFinite(sigma) && sigma !== 0 && Number.isFinite(1 / sigma) && Number.isFinite(intensity))) return;
+            const maxColor = Math.max(0.01, Math.abs(c0 * intensity), Math.abs(c1 * intensity), Math.abs(c2 * intensity));
+            const maxDistance = reach(sigma, maxColor);
             const invSigma = 1 / sigma, k4 = 0.25 * sigma * intensity;
             const y0 = Math.max(llround(y - maxDistance), 0), y1 = Math.min(llround(y + maxDistance) + 1, H);
             const x0 = Math.max(llround(x - maxDistance), 0), x1 = Math.min(llround(x + maxDistance) + 1, W);
+            if (x1 <= x0 || y1 <= y0) return;
+            work.charge(3 * (x1 - x0) * (y1 - y0));
             for (let yy = y0; yy < y1; yy++) {
                 const dy = yy - y;
                 for (let xx = x0; xx < x1; xx++) {
                     const dx = xx - x, distance = Math.sqrt(dx * dx + dy * dy);
                     const f = erf((distance * 0.5 + 0.353553391) * invSigma) - erf((distance * 0.5 - 0.353553391) * invSigma);
                     const local = k4 * f * f, i = yy * W + xx;
-                    cx[i] += c[0] * local;
-                    cy[i] += c[1] * local;
-                    cb[i] += c[2] * local;
+                    cx[i] += c0 * local;
+                    cy[i] += c1 * local;
+                    cb[i] += c2 * local;
                 }
             }
-        }
+        });
     }
 }
 
@@ -334,11 +388,21 @@ export function renderNoise(p: Planes, lut: number[], groupDim: number, visible:
     const conv = rnd.map(src => {
         const out = new Float32Array(W * H);
         for (let y = 0; y < H; y++) {
+            const a = mirror(y - 2, H) * W, b = mirror(y - 1, H) * W, c = y * W, d = mirror(y + 1, H) * W, e = mirror(y + 2, H) * W;
             for (let x = 0; x < W; x++) {
                 let others = 0;
-                for (let dy = -2; dy <= 2; dy++) {
-                    const row = mirror(y + dy, H) * W;
-                    for (let dx = -2; dx <= 2; dx++) if (dx || dy) others += src[row + mirror(x + dx, W)];
+                // (away from the left and right edges without mirroring; in the same order, for the same rounding)
+                if (x >= 2 && x < W - 2) {
+                    others = src[a + x - 2] + src[a + x - 1] + src[a + x] + src[a + x + 1] + src[a + x + 2]
+                        + src[b + x - 2] + src[b + x - 1] + src[b + x] + src[b + x + 1] + src[b + x + 2]
+                        + src[c + x - 2] + src[c + x - 1] + src[c + x + 1] + src[c + x + 2]
+                        + src[d + x - 2] + src[d + x - 1] + src[d + x] + src[d + x + 1] + src[d + x + 2]
+                        + src[e + x - 2] + src[e + x - 1] + src[e + x] + src[e + x + 1] + src[e + x + 2];
+                } else {
+                    for (let dy = -2; dy <= 2; dy++) {
+                        const row = mirror(y + dy, H) * W;
+                        for (let dx = -2; dx <= 2; dx++) if (dx || dy) others += src[row + mirror(x + dx, W)];
+                    }
                 }
                 out[y * W + x] = others * 0.16 - src[y * W + x] * 3.84;
             }

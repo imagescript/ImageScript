@@ -5,6 +5,7 @@
 import { Font, PathCommand } from './font.ts';
 import { parsePalette } from './color.ts';
 import { Matrix, multiply, invert } from '../util/matrix.ts';
+import { GlyphWork, chargeFont, chargeLayers, limited, stopGlyph } from './work.ts';
 
 /** bounds as [xMin, yMin, xMax, yMax] */
 type Box = [number, number, number, number];
@@ -46,6 +47,23 @@ const MAX_DEPTH = 64;
 // samples per pixel axis, fewer where the canvas would get larger than MAX_PIXELS (16 MB per layer)
 const SAMPLES = 4;
 const MAX_PIXELS = 1 << 20;
+// what a paint counts wherever it's visited (see work.ts): paints can share their children, so that each level of a graph
+// doubles the paints of the next. The most complex emoji of Noto Color Emoji takes 2^20 with its outlines, 64 times that
+// is allowed (some 0.3 s)
+const PAINT_WORK = 32, MAX_PAINT_WORK = 2 ** 26;
+// the most pixels of the layers that wait for others while a glyph is drawn: 16 of the largest canvas (256 MB)
+const MAX_WAITING_PIXELS = 16 * MAX_PIXELS;
+// the most pixels the layers of one glyph take in all: 2^24, and 512 times its canvas. The emoji of Noto Color Emoji take 13
+// times theirs in the middle, 75 at most, but for one that takes 180 times
+const MAX_GLYPH_PIXELS = 2 ** 24, MAX_GLYPH_CANVASES = 512;
+// what is left of it for the glyph being drawn
+let glyphPixels = Infinity;
+function chargeGlyphLayers(pixels: number): void {
+    chargeLayers(pixels);
+    if ((glyphPixels -= pixels) < 0) stopGlyph();
+}
+// what a pixel of a gradient (a sweep one), of a Porter-Duff mode and of the blend modes takes, compared to filling one
+const GRADIENT_COST = 4, SWEEP_COST = 8, MODE_COST = 4, SEPARABLE_COST = 12, NON_SEPARABLE_COST = 60;
 
 const around = (cx: number, cy: number, m: Matrix): Matrix => multiply(multiply([1, 0, 0, 1, cx, cy], m), [1, 0, 0, 1, -cx, -cy]);
 
@@ -92,6 +110,8 @@ class Paints {
     layerList: number;
     palette: (index: number) => number | null;
     glyphs: PaintGlyphs;
+    /** the glyphs above the limit of work, which aren't drawn (nor tried again for each time they're in a text) */
+    tooComplex = new Set<number>();
 
     constructor(font: Font, glyphs: PaintGlyphs) {
         this.font = font;
@@ -146,7 +166,8 @@ class Paints {
     }
 
     /** bounds in pixels of what a paint draws (the outlines it masks with), null if unbounded or empty */
-    bounds(paint: number, m: Matrix, outline: (glyph: number) => PathCommand[], depth = 0): Box | null {
+    bounds(paint: number, m: Matrix, outline: (glyph: number) => PathCommand[], work: GlyphWork, depth = 0): Box | null {
+        work.spend(PAINT_WORK);
         if (depth > MAX_DEPTH) return null;
         const font = this.font, format = font.u8(paint);
         const union = (a: Box | null, b: Box | null): Box | null => !a ? b : !b ? a : [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
@@ -154,12 +175,14 @@ class Paints {
             case 1: {
                 let box: Box | null = null;
                 const first = font.u32(paint + 2);
-                for (let i = 0, n = font.u8(paint + 1); i < n; i++) box = union(box, this.bounds(this.layer(first + i), m, outline, depth + 1));
+                for (let i = 0, n = font.u8(paint + 1); i < n; i++) box = union(box, this.bounds(this.layer(first + i), m, outline, work, depth + 1));
                 return box;
             }
             case 10: {
                 let box: Box | null = null;
-                for (const command of outline(font.u16(paint + 4)))
+                const path = outline(font.u16(paint + 4));
+                work.spend(8 * path.length);
+                for (const command of path)
                     for (let i = 1; i < command.length; i += 2) {
                         const x = command[i] as number, y = command[i + 1] as number;
                         const px = m[0] * x + m[2] * y + m[4], py = m[1] * x + m[3] * y + m[5];
@@ -169,11 +192,11 @@ class Paints {
             }
             case 11: {
                 const base = this.glyphs.paint(font.u16(paint + 1));
-                return base === null ? null : this.bounds(base, m, outline, depth + 1);
+                return base === null ? null : this.bounds(base, m, outline, work, depth + 1);
             }
-            case 32: return union(this.bounds(this.child(paint), m, outline, depth + 1), this.bounds(this.child(paint, 5), m, outline, depth + 1));
+            case 32: return union(this.bounds(this.child(paint), m, outline, work, depth + 1), this.bounds(this.child(paint, 5), m, outline, work, depth + 1));
             default:
-                if (format >= 12 && format <= 31) return this.bounds(this.child(paint), multiply(m, this.transform(paint, format)), outline, depth + 1);
+                if (format >= 12 && format <= 31) return this.bounds(this.child(paint), multiply(m, this.transform(paint, format)), outline, work, depth + 1);
                 return null;
         }
     }
@@ -186,15 +209,28 @@ const paintsFor = (font: Font, glyphs: PaintGlyphs): Paints => {
     return paints;
 };
 
+// runs the work on a glyph's paints, null if it's above the limit (and from then on)
+function within<T>(p: Paints, glyph: number, run: (work: GlyphWork) => T): T | null {
+    if (p.tooComplex.has(glyph)) return null;
+    return limited<T | null>(work => {
+        try {
+            return run(work);
+        } finally {
+            if (work.left < 0) p.tooComplex.add(glyph);
+        }
+    }, null, MAX_PAINT_WORK);
+}
+
 /**
  * The horizontal extent of a COLR version 1 glyph in font units (its clip box, else what its outlines cover), null if
- * it draws nothing
+ * it draws nothing (or is above the limit of a glyph's work)
  */
 export function paintExtent(font: Font, glyphs: PaintGlyphs, glyph: number, outline: (glyph: number) => PathCommand[]): { left: number, right: number } | null {
     const clip = glyphs.clip(glyph);
     if (clip) return { left: clip[0], right: clip[2] };
     const root = glyphs.paint(glyph);
-    const box = root === null ? null : paintsFor(font, glyphs).bounds(root, [1, 0, 0, 1, 0, 0], outline);
+    const p = paintsFor(font, glyphs);
+    const box = root === null ? null : within(p, glyph, work => p.bounds(root, [1, 0, 0, 1, 0, 0], outline, work));
     return box && box[2] > box[0] ? { left: box[0], right: box[2] } : null;
 }
 
@@ -205,7 +241,8 @@ export function paintExtent(font: Font, glyphs: PaintGlyphs, glyph: number, outl
  * @param foreground the text color (RGBA, 0xrrggbbaa) for paints in it
  * @param outline the outline of a glyph (font units)
  * @param rasterize coverage of an outline at pixel coordinates (y up), within a clip
- * @return the pixels and their placement relative to the pen position on the baseline (top measured upwards)
+ * @return the pixels and their placement relative to the pen position on the baseline (top measured upwards), null if it
+ *     draws nothing or is above the limit of a glyph's work
  */
 export function renderPaintGlyph(font: Font, glyphs: PaintGlyphs, glyph: number, scale: number, offset: number, foreground: number,
     outline: (glyph: number) => PathCommand[], rasterize: (path: PathCommand[], clip: Clip) => Coverage | null): { data: Uint8ClampedArray, width: number, height: number, left: number, top: number } | null {
@@ -216,7 +253,7 @@ export function renderPaintGlyph(font: Font, glyphs: PaintGlyphs, glyph: number,
     // font units to pixels (y up)
     const base: Matrix = [scale, 0, 0, scale, offset, 0];
     const clip = glyphs.clip(glyph);
-    const box = clip ? [clip[0] * scale + offset, clip[1] * scale, clip[2] * scale + offset, clip[3] * scale] as Box : p.bounds(root, base, outline);
+    const box = clip ? [clip[0] * scale + offset, clip[1] * scale, clip[2] * scale + offset, clip[3] * scale] as Box : within(p, glyph, work => p.bounds(root, base, outline, work));
     if (!box) return null;
     // within two ems around the em box (damaged fonts can have huge clip boxes and transforms)
     const em = font.unitsPerEm * scale;
@@ -228,7 +265,10 @@ export function renderPaintGlyph(font: Font, glyphs: PaintGlyphs, glyph: number,
     // antialiased there, and the ones below would show through
     const S = Math.max(1, Math.min(SAMPLES, Math.floor(Math.sqrt(MAX_PIXELS / (width * height)))));
     const canvas: Canvas = { left: left * S, top: top * S, width: width * S, height: height * S };
-    const layer = render(p, root, [scale * S, 0, 0, scale * S, offset * S, 0], canvas, [0, 0, canvas.width, canvas.height], foreground, outline, rasterize, 0);
+    chargeLayers(canvas.width * canvas.height);
+    glyphPixels = MAX_GLYPH_PIXELS + MAX_GLYPH_CANVASES * canvas.width * canvas.height;
+    const layer = within(p, glyph, work => render(p, root, [scale * S, 0, 0, scale * S, offset * S, 0], canvas, [0, 0, canvas.width, canvas.height], foreground, outline, rasterize, { work, waiting: 0 }, 0));
+    if (!layer && p.tooComplex.has(glyph)) return null;
     const sum = new Float32Array(width * height * 4);
     if (layer) {
         const [x0, y0, x1, y1] = layer.box, stride = x1 - x0;
@@ -252,17 +292,36 @@ interface Layer {
     box: Box;
 }
 
-const blank = (box: Box): Layer => ({ data: new Float32Array((box[2] - box[0]) * (box[3] - box[1]) * 4), box });
+const area = (box: Box): number => (box[2] - box[0]) * (box[3] - box[1]);
+const blank = (box: Box): Layer => {
+    chargeGlyphLayers(area(box));
+    return { data: new Float32Array(area(box) * 4), box };
+};
 const unionBox = (a: Box, b: Box): Box => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
 const empty = (box: Box): boolean => box[0] >= box[2] || box[1] >= box[3];
+
+/** what drawing a glyph takes: its work, and the pixels of the layers waiting for the ones drawn over them */
+interface Progress {
+    work: GlyphWork;
+    waiting: number;
+}
+
+// runs something while a layer (or a mask) waits for it
+function waiting<T>(progress: Progress, pixels: number, run: () => T): T {
+    if ((progress.waiting += pixels) > MAX_WAITING_PIXELS) progress.work.stop();
+    const result = run();
+    progress.waiting -= pixels;
+    return result;
+}
 
 // renders a paint into a new layer, only within the region [x0, y0, x1, y1) of the canvas, null if it draws nothing
 // there
 function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box, foreground: number,
-    outline: (glyph: number) => PathCommand[], rasterize: (path: PathCommand[], clip: Clip) => Coverage | null, depth: number): Layer | null {
+    outline: (glyph: number) => PathCommand[], rasterize: (path: PathCommand[], clip: Clip) => Coverage | null, progress: Progress, depth: number): Layer | null {
+    progress.work.spend(PAINT_WORK);
     if (depth > MAX_DEPTH || empty(region)) return null;
     const font = p.font, format = font.u8(paint);
-    const next = (child: number, matrix: Matrix, r: Box): Layer | null => render(p, child, matrix, canvas, r, foreground, outline, rasterize, depth + 1);
+    const next = (child: number, matrix: Matrix, r: Box): Layer | null => render(p, child, matrix, canvas, r, foreground, outline, rasterize, progress, depth + 1);
 
     switch (format) {
         // layers, drawn over each other
@@ -270,7 +329,7 @@ function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box
             let out: Layer | null = null;
             const first = font.u32(paint + 2);
             for (let i = 0, n = font.u8(paint + 1); i < n; i++) {
-                const layer = next(p.layer(first + i), m, region);
+                const layer: Layer | null = waiting(progress, out ? area(out.box) : 0, () => next(p.layer(first + i), m, region));
                 if (layer) out = out ? composite(3, layer, out) : layer;
             }
             return out;
@@ -279,7 +338,13 @@ function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box
         case 2: case 3: {
             const color = colorOf(p, font.u16(paint + 1), p.f2dot14(paint + 3), foreground);
             const out = blank(region);
-            for (let o = 0; o < out.data.length; o += 4) out.data.set(color, o);
+            const data = out.data, [red, green, blue, alpha] = color;
+            for (let o = 0; o < data.length; o += 4) {
+                data[o] = red;
+                data[o + 1] = green;
+                data[o + 2] = blue;
+                data[o + 3] = alpha;
+            }
             return out;
         }
 
@@ -289,9 +354,12 @@ function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box
         // the child paint within a glyph's outline
         case 10: {
             // rasterized within the region only
-            const path = outline(font.u16(paint + 4)).map(command => transformCommand(command, m));
+            const commands = outline(font.u16(paint + 4));
+            progress.work.spend(16 * commands.length);
+            const path = commands.map(command => transformCommand(command, m));
             const mask = rasterize(path, { left: canvas.left + region[0], right: canvas.left + region[2], top: canvas.top - region[1], bottom: canvas.top - region[3] });
             if (!mask) return null;
+            chargeGlyphLayers(mask.width * mask.height);
             // the mask's pixels on the canvas
             const mx = mask.left - canvas.left, my = canvas.top - mask.top;
             const inner: Box = [Math.max(region[0], mx), Math.max(region[1], my), Math.min(region[2], mx + mask.width), Math.min(region[3], my + mask.height)];
@@ -300,7 +368,7 @@ function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box
             // a solid color (the common case) is the mask in that color, anything else is masked
             const child = p.child(paint), childFormat = font.u8(child);
             const solid = childFormat === 2 || childFormat === 3 ? colorOf(p, font.u16(child + 1), p.f2dot14(child + 3), foreground) : null;
-            const layer = solid ? blank(inner) : next(child, m, inner);
+            const layer = solid ? blank(inner) : waiting(progress, mask.width * mask.height >> 4, () => next(child, m, inner));
             if (!layer) return null;
             const [x0, y0, x1, y1] = layer.box, data = layer.data;
             for (let y = y0, o = 0; y < y1; y++)
@@ -330,7 +398,7 @@ function render(p: Paints, paint: number, m: Matrix, canvas: Canvas, region: Box
         // the source composited over (or with) the backdrop
         case 32: {
             const backdrop = next(p.child(paint, 5), m, region);
-            const source = next(p.child(paint), m, region);
+            const source = waiting(progress, backdrop ? area(backdrop.box) : 0, () => next(p.child(paint), m, region));
             if (!backdrop && !source) return null;
             const box = (backdrop ?? source)!.box;
             return composite(font.u8(paint + 4), source ?? blank(box), backdrop ?? blank(box));
@@ -368,15 +436,16 @@ function gradient(p: Paints, paint: number, format: number, m: Matrix, canvas: C
     // the color line as a lookup table over its stops' range
     const line = p.child(paint), extend = font.u8(line), count = font.u16(line + 1), stride = format & 1 ? 10 : 6;
     if (!count) return null;
+    chargeFont(64 * count);
     const stops = Array.from({ length: count }, (_, i) => {
         const o = line + 3 + i * stride;
         return { offset: p.f2dot14(o), color: colorOf(p, font.u16(o + 2), p.f2dot14(o + 4), foreground) };
     }).sort((a, b) => a.offset - b.offset);
     const start = stops[0].offset, end = stops[stops.length - 1].offset, span = end - start;
     const table = new Float32Array(LUT * 4);
-    for (let i = 0; i < LUT; i++) {
+    for (let i = 0, k = 0; i < LUT; i++) {
+        // (it grows, and so does the stop before it)
         const t = start + span * i / (LUT - 1);
-        let k = 0;
         while (k < stops.length - 2 && stops[k + 1].offset < t) k++;
         const a = stops[k], b = stops[Math.min(k + 1, stops.length - 1)];
         const f = b.offset > a.offset ? Math.min(1, Math.max(0, (t - a.offset) / (b.offset - a.offset))) : t >= b.offset ? 1 : 0;
@@ -425,6 +494,7 @@ function gradient(p: Paints, paint: number, format: number, m: Matrix, canvas: C
         };
     }
 
+    chargeGlyphLayers((format >= 8 ? SWEEP_COST : GRADIENT_COST) * area(region) - area(region));
     const out = blank(region), data = out.data;
     for (let py = region[1], o = 0; py < region[3]; py++)
         for (let px = region[0]; px < region[2]; px++, o += 4) {
@@ -501,6 +571,7 @@ function composite(mode: number, source: Layer, backdrop: Layer): Layer {
     const [sx0, sy0, sx1, sy1] = source.box, sw = sx1 - sx0;
 
     // source over, the common case: only where the source is
+    chargeGlyphLayers(mode === 3 ? area(source.box) : area(box) * (NON_SEPARABLE[mode] ? NON_SEPARABLE_COST : BLEND[mode] ? SEPARABLE_COST : MODE_COST));
     if (mode === 3) {
         for (let y = sy0; y < sy1; y++)
             for (let x = sx0, i = (y - sy0) * sw * 4, o = ((y - box[1]) * ow + sx0 - box[0]) * 4; x < sx1; x++, i += 4, o += 4) {
@@ -519,8 +590,8 @@ function composite(mode: number, source: Layer, backdrop: Layer): Layer {
     for (let y = box[1]; y < box[3]; y++)
         for (let x = box[0], o = (y - box[1]) * ow * 4; x < box[2]; x++, o += 4) {
             // the source pixel, transparent outside of its box
-            if (x >= sx0 && x < sx1 && y >= sy0 && y < sy1) src.set(s.subarray(((y - sy0) * sw + x - sx0) * 4, ((y - sy0) * sw + x - sx0) * 4 + 4));
-            else src.fill(0);
+            const i = x >= sx0 && x < sx1 && y >= sy0 && y < sy1 ? ((y - sy0) * sw + x - sx0) * 4 : -1;
+            for (let c = 0; c < 4; c++) src[c] = i < 0 ? 0 : s[i + c];
             const as = src[3], ab = d[o + 3];
             // Porter-Duff: result = source * fa + backdrop * fb
             let fa = 0, fb = 0;

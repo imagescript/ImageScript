@@ -11,6 +11,7 @@ import {
     isBaseGlyph, isLigature, ligId, ligComp, ligNumComps, ligNumCompsInLigation, setLigPropsForLigature, setLigPropsForMark, isMultiplied, Category,
 } from './buffer.ts';
 import type { Plan, ShapeFont } from './shape.ts';
+import { chargeFont } from './work.ts';
 
 export const enum LookupFlag {
     RightToLeft = 0x01,
@@ -26,6 +27,16 @@ export const enum AttachType { NONE = 0, MARK = 1, CURSIVE = 2 }
 
 const MAX_NESTING_LEVEL = 64;
 const MAX_CONTEXT_LENGTH = 64;
+// how much of a GSUB or GPOS table is parsed at most, in numbers of its rules (a subtable counts 64, a coverage 16): 2^20
+// and 8 for each byte of the font. Its lookups, subtables and rules can overlap: thousands of them take 2 bytes each, and
+// are all as long as the table
+const MAX_PARSED = 2 ** 20, PARSED_PER_BYTE = 8;
+const SUBTABLE_SIZE = 64, COVERAGE_SIZE = 16;
+// the most bytes of what's remembered of the glyphs the lookups cover, a byte for each glyph and lookup: a small font can
+// have thousands of lookups and 65535 glyphs. The fonts of all CJK glyphs take some 3 MB, further lookups look them up again
+const MAX_MEMO_BYTES = 2 ** 25;
+// what applying a subtable to a glyph counts (see work.ts), compared to looking at a glyph
+const SUBTABLE_WORK = 8;
 
 const tagAt = (font: Font, offset: number): string =>
     String.fromCharCode(font.u8(offset), font.u8(offset + 1), font.u8(offset + 2), font.u8(offset + 3));
@@ -194,6 +205,8 @@ class SkippingIterator {
                 return true;
             }
             if (m === Match.NOT_MATCH) return false;
+            // (the glyphs that match are counted with the rule, there's no end to the skipped ones)
+            this.c.steps++;
         }
         return false;
     }
@@ -208,6 +221,8 @@ class SkippingIterator {
                 return true;
             }
             if (m === Match.NOT_MATCH) return false;
+            // (the glyphs that match are counted with the rule, there's no end to the skipped ones)
+            this.c.steps++;
         }
         return false;
     }
@@ -231,12 +246,24 @@ export class ApplyContext {
     readonly iterContext: SkippingIterator;
     readonly direction: Direction;
     randomState = 1;
+    /** the work since it was counted last, see count() */
+    steps = 0;
 
     constructor(readonly tableIndex: 0 | 1, readonly table: LayoutTable | null, readonly buffer: Buffer, readonly gdef: GDEF) {
         this.direction = buffer.direction;
         this.iterInput = new SkippingIterator(this, false);
         this.iterContext = new SkippingIterator(this, true);
         this.initIters();
+    }
+
+    /** adds to the work, and counts it against the render's budget once in a while */
+    count(steps: number): void {
+        if ((this.steps += steps) > 4096) this.flush();
+    }
+
+    flush(): void {
+        chargeFont(this.steps);
+        this.steps = 0;
     }
 
     initIters(): void {
@@ -272,9 +299,12 @@ export class ApplyContext {
         this.setLookupProps(l.props);
         this.matchPositions = [];
         let applied = false;
-        for (const subtable of l.subtables) if (subtable(this)) {
-            applied = true;
-            break;
+        for (const subtable of l.subtables) {
+            this.count(SUBTABLE_WORK);
+            if (subtable(this)) {
+                applied = true;
+                break;
+            }
         }
         this.lookupIndex = savedIndex;
         this.setLookupProps(savedProps);
@@ -364,6 +394,7 @@ function matchInput(c: ApplyContext, count: number, input: ArrayLike<number> | n
                     let found = false, j = buffer.outLen;
                     const out = buffer.outInfo;
                     while (j && ligId(out[j - 1]) === firstLigId) {
+                        c.steps++;
                         if (ligComp(out[j - 1]) === 0) {
                             j--;
                             found = true;
@@ -524,16 +555,29 @@ export class LayoutTable {
     private lookupList = 0;
     readonly lookupCount: number = 0;
     private lookups = new Map<number, Lookup | null>();
+    /** the lookups and subtables by where they are (several can be at the same place) */
+    private lookupsAt = new Map<number, Lookup>();
+    private subtablesAt = new Map<number, Parsed | null>();
+    /** how much of the table may still be parsed */
+    private left: number;
+    /** the bytes the lookups' lists of covered glyphs may still take */
+    private memoBytes = MAX_MEMO_BYTES;
     /** feature tables substituted by the feature variations that apply at the font's coordinates */
     private substitutions = new Map<number, number>();
 
     constructor(readonly font: Font, readonly tag: 'GSUB' | 'GPOS', readonly offset: number) {
         const f = font;
+        this.left = MAX_PARSED + PARSED_PER_BYTE * f.size;
         this.scriptList = offset + f.u16(offset + 4);
         this.featureList = offset + f.u16(offset + 6);
         this.lookupList = offset + f.u16(offset + 8);
         this.lookupCount = f.u16(this.lookupList);
         if (f.u16(offset + 2) >= 1 && f.u16(offset) === 1 && f.u32(offset + 10)) this.featureVariations(offset + f.u32(offset + 10));
+    }
+
+    // counts what's about to be parsed (reading past the end throws a RangeError too: the font is damaged)
+    private take(size: number): void {
+        if ((this.left -= size) < 0) throw new RangeError(`Font: damaged ${this.tag} table (its lookups overlap)`);
     }
 
     // the first feature variation record whose conditions hold at the font's coordinates (its instance's, or all axes at
@@ -546,6 +590,7 @@ export class LayoutTable {
             let matches = true;
             if (conditions) {
                 const set = table + conditions;
+                chargeFont(4 * f.u16(set));
                 for (let j = 0, n = f.u16(set); j < n && matches; j++) {
                     const condition = set + f.u32(set + 2 + j * 4);
                     // format 1: an axis's range (F2DOT14)
@@ -568,6 +613,7 @@ export class LayoutTable {
 
     findScript(tag: string): number {
         const f = this.font;
+        chargeFont(4 * f.u16(this.scriptList));
         for (let i = 0, count = f.u16(this.scriptList); i < count; i++)
             if (tagAt(f, this.scriptList + 2 + i * 6) === tag) return i;
         return -1;
@@ -590,6 +636,7 @@ export class LayoutTable {
         const f = this.font;
         const required = f.u16(langSys + 2);
         const count = f.u16(langSys + 4);
+        chargeFont(16 * count);
         for (let i = count; i; i--) {
             const index = f.u16(langSys + 6 + (i - 1) * 2);
             features.set(this.featureTag(index), index);
@@ -612,7 +659,10 @@ export class LayoutTable {
         const f = this.font;
         if (index < 0 || index >= f.u16(this.featureList)) return [];
         const feature = this.substitutions.get(index) ?? this.featureList + f.u16(this.featureList + 2 + index * 6 + 4);
-        return Array.from({ length: f.u16(feature + 2) }, (_, j) => f.u16(feature + 4 + j * 2));
+        const count = f.u16(feature + 2);
+        // (the lists of a shaping plan's features are merged later)
+        chargeFont(16 * count);
+        return Array.from({ length: count }, (_, j) => f.u16(feature + 4 + j * 2));
     }
 
     lookup(index: number): Lookup | null {
@@ -621,6 +671,12 @@ export class LayoutTable {
         if (l !== undefined) return l;
         const f = this.font;
         const offset = this.lookupList + f.u16(this.lookupList + 2 + index * 2);
+        l = this.lookupsAt.get(offset);
+        if (l) {
+            this.lookups.set(index, l);
+            return l;
+        }
+        this.take(SUBTABLE_SIZE);
         const lookupType = f.u16(offset), flag = f.u16(offset + 2), count = f.u16(offset + 4);
         const props = flag & LookupFlag.UseMarkFilteringSet ? flag + (f.u16(offset + 6 + count * 2) << 16) : flag;
         const subtables: Subtable[] = [], coverages: Array<(glyph: number) => boolean> = [], woulds: Array<Parsed['would']> = [];
@@ -633,31 +689,50 @@ export class LayoutTable {
                 type = f.u16(subtable + 2);
                 subtable += f.u32(subtable + 4);
             }
-            const parsed = this.tag === 'GSUB' ? this.gsubSubtable(type, subtable) : this.gposSubtable(type, subtable);
+            const key = type * 2 ** 32 + subtable;
+            this.take(COVERAGE_SIZE);
+            let parsed = this.subtablesAt.get(key);
+            if (parsed === undefined) {
+                this.take(SUBTABLE_SIZE);
+                this.subtablesAt.set(key, parsed = this.tag === 'GSUB' ? this.gsubSubtable(type, subtable) : this.gposSubtable(type, subtable));
+            }
             if (!parsed) continue;
             subtables.push(parsed.apply);
             coverages.push(parsed.coverage);
             woulds.push(parsed.would);
         }
         // per glyph: 0 unknown, 1 not covered, 2 covered
-        const memo = new Uint8Array(f.numGlyphs);
+        let memo: Uint8Array | null = null;
+        if (this.memoBytes >= f.numGlyphs) {
+            this.memoBytes -= f.numGlyphs;
+            memo = new Uint8Array(f.numGlyphs);
+        }
         const covers = (glyph: number): boolean => {
-            if (glyph >= memo.length) return coverages.some(c => c(glyph));
-            if (!memo[glyph]) memo[glyph] = coverages.some(c => c(glyph)) ? 2 : 1;
-            return memo[glyph] === 2;
+            if (memo && memo[glyph]) return memo[glyph] === 2;
+            chargeFont(SUBTABLE_WORK * coverages.length);
+            const covered = coverages.some(c => c(glyph));
+            if (memo && glyph < memo.length) memo[glyph] = covered ? 2 : 1;
+            return covered;
         };
-        const would = (glyphs: number[], zeroContext: boolean): boolean =>
-            glyphs.length > 0 && covers(glyphs[0]) && woulds.some(w => w !== undefined && w(glyphs, zeroContext));
+        const would = (glyphs: number[], zeroContext: boolean): boolean => {
+            if (!glyphs.length || !covers(glyphs[0])) return false;
+            chargeFont(SUBTABLE_WORK * woulds.length);
+            return woulds.some(w => w !== undefined && w(glyphs, zeroContext));
+        };
         l = { type, props, subtables, covers, would, reverse: this.tag === 'GSUB' && type === 8 };
         this.lookups.set(index, l);
+        this.lookupsAt.set(offset, l);
         return l;
     }
 
     // contexts: matchers per class definition or coverage, and the rules
     private context(offset: number, chained: boolean): Parsed | null {
         const f = this.font, format = f.u16(offset);
-        const records = (o: number, count: number): number[] => Array.from({ length: count * 2 }, (_, j) => f.u16(o + j * 2));
-        const values = (o: number, count: number): number[] => Array.from({ length: count }, (_, j) => f.u16(o + j * 2));
+        const values = (o: number, count: number): number[] => {
+            this.take(count);
+            return Array.from({ length: count }, (_, j) => f.u16(o + j * 2));
+        };
+        const records = (o: number, count: number): number[] => values(o, count * 2);
 
         const rule = (o: number): Rule => {
             if (!chained) {
@@ -690,6 +765,7 @@ export class LayoutTable {
 
         const applyRule = (c: ApplyContext, r: Rule, match: [MatchFunc, MatchFunc, MatchFunc]): boolean => {
             const inputCount = r.input.length + 1, end = [0];
+            c.count(SUBTABLE_WORK + inputCount + r.backtrack.length + r.lookahead.length);
             if (inputCount > MAX_CONTEXT_LENGTH) return false;
             if (!chained) {
                 if (!matchInput(c, inputCount, r.input, match[1], end)) return false;
@@ -727,6 +803,7 @@ export class LayoutTable {
                 let rules = cache.get(k);
                 if (!rules) {
                     const set = offset + f.u16(sets + k * 2);
+                    this.take(COVERAGE_SIZE * f.u16(set));
                     cache.set(k, rules = Array.from({ length: f.u16(set) }, (_, j) => rule(set + f.u16(set + 2 + j * 2))));
                 }
                 return rules;
@@ -742,13 +819,15 @@ export class LayoutTable {
                 would: (glyphs, zeroContext) => {
                     const index = coverage(glyphs[0]);
                     if (format === 1 && index < 0) return false;
-                    return rulesOf(format === 1 ? index : classes[1](glyphs[0])).some(r => wouldRule(glyphs, zeroContext, r, match[1]));
+                    const rules = rulesOf(format === 1 ? index : classes[1](glyphs[0]));
+                    chargeFont(SUBTABLE_WORK * rules.length);
+                    return rules.some(r => wouldRule(glyphs, zeroContext, r, match[1]));
                 },
             };
         }
 
         if (format === 3) {
-            const { coverages, matchCoverage, tests } = coverageList(f, offset);
+            const { coverages, matchCoverage, tests } = coverageList(f, offset, count => this.take(COVERAGE_SIZE * count));
             let r: Rule, first: number;
             if (!chained) {
                 const inputCount = f.u16(offset + 2), recordCount = f.u16(offset + 4);
@@ -856,8 +935,10 @@ export class LayoutTable {
                         let list = sets.get(index);
                         if (!list) {
                             const set = offset + f.u16(offset + 6 + index * 2);
+                            this.take(COVERAGE_SIZE * f.u16(set));
                             list = Array.from({ length: f.u16(set) }, (_, i) => {
                                 const ligature = set + f.u16(set + 2 + i * 2), components = f.u16(ligature + 2);
+                                this.take(components);
                                 return [f.u16(ligature), components, values16(f, ligature + 4, Math.max(0, components - 1))];
                             });
                             sets.set(index, list);
@@ -867,11 +948,14 @@ export class LayoutTable {
                     return { coverage: has, would: glyphs => {
                         const index = coverage(glyphs[0]);
                         if (index < 0 || index >= f.u16(offset + 4)) return false;
-                        return ligatures(index).some(([, components, input]) => components === glyphs.length && input.every((g, k) => glyphs[k + 1] === g));
+                        const list = ligatures(index);
+                        chargeFont(SUBTABLE_WORK * list.length);
+                        return list.some(([, components, input]) => components === glyphs.length && input.every((g, k) => glyphs[k + 1] === g));
                     }, apply: c => {
                         const index = coverage(c.buffer.cur().codepoint);
                         if (index < 0 || index >= f.u16(offset + 4)) return false;
                         for (const [glyph, components, input] of ligatures(index)) {
+                            c.count(SUBTABLE_WORK + components);
                             if (!components || components > MAX_CONTEXT_LENGTH) continue;
                             if (components === 1) {
                                 c.replaceGlyph(glyph);
@@ -889,7 +973,7 @@ export class LayoutTable {
                 // reverse chaining single
                 case 8: {
                     const backtrackCount = f.u16(offset + 4);
-                    const { coverages: list, matchCoverage } = coverageList(f, offset);
+                    const { coverages: list, matchCoverage } = coverageList(f, offset, count => this.take(COVERAGE_SIZE * count));
                     const backtrack = list(offset + 6, backtrackCount);
                     let p = offset + 6 + backtrackCount * 2;
                     const lookaheadCount = f.u16(p);
@@ -1081,6 +1165,7 @@ export class LayoutTable {
                         c.lastBase = -1;
                     }
                     for (let j = buffer.idx; j > c.lastBaseUntil; j--) {
+                        c.steps++;
                         let m = it.match(info[j - 1]);
                         if (m === Match.MATCH && !accept(info, j - 1) && baseCoverage(info[j - 1].codepoint) < 0) m = Match.SKIP;
                         if (m === Match.MATCH) {
@@ -1172,12 +1257,16 @@ export function applySynthetic(buffer: Buffer, gdef: GDEF, l: Lookup, mask: numb
 
 // coverage tables of a subtable (offsets from it) as numbered tests for the matching of contexts: coverages() reads a
 // list of offsets and returns their numbers, matchCoverage() matches a glyph against a number
-function coverageList(f: Font, subtable: number): { coverages: (o: number, count: number) => number[], matchCoverage: MatchFunc, tests: Array<(glyph: number) => boolean> } {
+// (`take` is told the count of each list before it's read)
+function coverageList(f: Font, subtable: number, take: (count: number) => void): { coverages: (o: number, count: number) => number[], matchCoverage: MatchFunc, tests: Array<(glyph: number) => boolean> } {
     const tests: Array<(glyph: number) => boolean> = [];
-    const coverages = (o: number, count: number): number[] => Array.from({ length: count }, (_, j) => {
-        tests.push(covered(f, subtable + f.u16(o + j * 2)));
-        return tests.length - 1;
-    });
+    const coverages = (o: number, count: number): number[] => {
+        take(count);
+        return Array.from({ length: count }, (_, j) => {
+            tests.push(covered(f, subtable + f.u16(o + j * 2)));
+            return tests.length - 1;
+        });
+    };
     return { coverages, matchCoverage: (info, value) => tests[value](info.codepoint), tests };
 }
 
@@ -1241,7 +1330,7 @@ function markAttach(f: Font, c: ApplyContext, markArray: number, markIndex: numb
     if (!o) return false;
     const [markX, markY] = anchor(f, markAnchor), [baseX, baseY] = anchor(f, anchors + o);
 
-    const baseOffset = resolveCrossOffset(info, glyphPos);
+    const baseOffset = resolveCrossOffset(c, info, glyphPos);
     const mark = buffer.cur();
     mark.attachChain = glyphPos - buffer.idx;
     mark.attachType = AttachType.MARK;
@@ -1253,9 +1342,10 @@ function markAttach(f: Font, c: ApplyContext, markArray: number, markIndex: numb
 }
 
 // the cross-stream offset of a glyph including the cursive chain it hangs on
-function resolveCrossOffset(info: GlyphInfo[], glyphPos: number): number {
+function resolveCrossOffset(c: ApplyContext, info: GlyphInfo[], glyphPos: number): number {
     let offset = info[glyphPos].yOffset;
     while (info[glyphPos].attachType & AttachType.CURSIVE) {
+        c.steps++;
         const chain = info[glyphPos].attachChain;
         if (!chain) break;
         const parent = glyphPos + chain;
@@ -1279,10 +1369,35 @@ function reverseCursiveMinorOffset(info: GlyphInfo[], i: number, newParent: numb
     info[j].attachType = type;
 }
 
+// the glyphs between an attached one and its base that are added up one by one
+const MAX_ATTACH_DISTANCE = 1024;
+
 /** adds the offsets of the glyphs attached glyphs hang on (GPOS::position_finish_offsets) */
 export function propagateAttachmentOffsets(buffer: Buffer): void {
     if (!buffer.hasAttachment) return;
     const info = buffer.info, len = info.length, forward = buffer.direction === Direction.LTR;
+    // the sums of the advances before each glyph, for marks far from their base (thousands of marks on one took quadratic
+    // time)
+    let sums: { x: Float64Array, y: Float64Array } | null = null;
+    // adds the advances of the glyphs from start to end (exclusive) to a glyph's offsets, or subtracts them
+    const shift = (glyph: GlyphInfo, start: number, end: number, sign: number): void => {
+        if (end - start > MAX_ATTACH_DISTANCE) {
+            if (!sums) {
+                sums = { x: new Float64Array(len + 1), y: new Float64Array(len + 1) };
+                for (let k = 0; k < len; k++) {
+                    sums.x[k + 1] = sums.x[k] + info[k].xAdvance;
+                    sums.y[k + 1] = sums.y[k] + info[k].yAdvance;
+                }
+            }
+            glyph.xOffset += sign * (sums.x[end] - sums.x[start]);
+            glyph.yOffset += sign * (sums.y[end] - sums.y[start]);
+            return;
+        }
+        for (let k = start; k < end; k++) {
+            glyph.xOffset += sign * info[k].xAdvance;
+            glyph.yOffset += sign * info[k].yAdvance;
+        }
+    };
     const propagate = (i: number, level: number): void => {
         const chain = info[i].attachChain, type = info[i].attachType;
         info[i].attachChain = 0;
@@ -1293,24 +1408,10 @@ export function propagateAttachmentOffsets(buffer: Buffer): void {
         else {
             info[i].xOffset += info[j].xOffset;
             if (j < i) {
-                if (forward) for (let k = j; k < i; k++) {
-                    info[i].xOffset -= info[k].xAdvance;
-                    info[i].yOffset -= info[k].yAdvance;
-                }
-                else for (let k = j + 1; k < i + 1; k++) {
-                    info[i].xOffset += info[k].xAdvance;
-                    info[i].yOffset += info[k].yAdvance;
-                }
-            } else {
-                if (forward) for (let k = i; k < j; k++) {
-                    info[i].xOffset += info[k].xAdvance;
-                    info[i].yOffset += info[k].yAdvance;
-                }
-                else for (let k = i + 1; k < j + 1; k++) {
-                    info[i].xOffset -= info[k].xAdvance;
-                    info[i].yOffset -= info[k].yAdvance;
-                }
-            }
+                if (forward) shift(info[i], j, i, -1);
+                else shift(info[i], j + 1, i + 1, 1);
+            } else if (forward) shift(info[i], i, j, 1);
+            else shift(info[i], i + 1, j + 1, -1);
         }
     };
     if (forward) {
@@ -1444,6 +1545,7 @@ export class OTMap {
 
 function applyString(c: ApplyContext, l: Lookup, table: 0 | 1): void {
     const buffer = c.buffer;
+    c.count(4 * buffer.len);
     if (!l.reverse) {
         if (table === 0) buffer.clearOutput();
         buffer.idx = 0;
@@ -1453,11 +1555,15 @@ function applyString(c: ApplyContext, l: Lookup, table: 0 | 1): void {
             while (j < buffer.len && !(l.covers(info[j].codepoint) && info[j].mask & c.lookupMask && c.checkGlyphProperty(info[j], c.lookupProps))) j++;
             if (j > buffer.idx) buffer.nextGlyphs(j - buffer.idx);
             if (buffer.idx >= buffer.len) break;
-            let applied = false;
-            for (const subtable of l.subtables) if (subtable(c)) {
-                applied = true;
-                break;
+            let applied = false, tried = 0;
+            for (const subtable of l.subtables) {
+                tried++;
+                if (subtable(c)) {
+                    applied = true;
+                    break;
+                }
             }
+            c.count(SUBTABLE_WORK * tried);
             if (!applied) buffer.nextGlyph();
         }
         if (table === 0) buffer.sync();
@@ -1466,10 +1572,14 @@ function applyString(c: ApplyContext, l: Lookup, table: 0 | 1): void {
         do {
             const cur = buffer.cur();
             if (l.covers(cur.codepoint) && cur.mask & c.lookupMask && c.checkGlyphProperty(cur, c.lookupProps))
-                for (const subtable of l.subtables) if (subtable(c)) break;
+                for (const subtable of l.subtables) {
+                    c.count(SUBTABLE_WORK);
+                    if (subtable(c)) break;
+                }
             buffer.idx--;
         } while (buffer.idx >= 0);
     }
+    c.flush();
 }
 
 /** collects the features of a shaping plan (hb_ot_map_builder_t) */

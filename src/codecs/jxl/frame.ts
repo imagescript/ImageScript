@@ -18,6 +18,7 @@ import { runChunks, shared, sharedOf, type ChunkTask, type Thread } from '../../
 import { Patch, Splines, readPatches, applyPatches, readSplines, renderSplines, readNoise, renderNoise } from './features.ts';
 import { byte, ColorOutput, xybToBytes } from './color.ts';
 import { littleEndian } from '../../util/alpha.ts';
+import { FrameBudget, WorkBudget, groupBudget } from './limits.ts';
 import { Blending, performBlending, PB_REPLACE, PB_ADD, PB_BLEND_ABOVE, PB_ADD_ABOVE, PB_MUL } from './blend.ts';
 
 /** Float planes: the 3 color channels (or 1), then the extra channels */
@@ -40,6 +41,9 @@ export interface DecoderState {
     /** the frames shown so far, and those not since */
     visible: number;
     invisible: number;
+    /** what the frames may take in pixels and in other work */
+    budget: FrameBudget;
+    work: WorkBudget;
 }
 
 /** A decoded frame */
@@ -96,6 +100,9 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     const image = state.image;
     const f = frameHeader(r, image);
     const t = toc(r, f);
+    // (before anything of the frame's size is allocated)
+    const work = state.work;
+    state.budget.take(f, Math.min(t.end, d.length) - at, work);
     const sections = new Sections(d, t);
     // (the index among the visible frames, and the invisible ones since, seed the noise)
     if ((f.isLast || f.duration > 0) && (f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE)) {
@@ -105,20 +112,20 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     const useLfFrame = (f.flags & FLAG_USE_LF_FRAME) !== 0;
 
     // LfGlobal
-    const lf = lfGlobal(sections.get(0), f, image);
+    const lf = lfGlobal(sections.get(0), f, image, work);
     const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, image.bitDepth.bits) : null;
     // LF groups
     const lfGroupDim = f.groupDim * 8;
     for (let g = 0; g < f.numLfGroups; g++) {
         const gr = sections.get(1 + g);
-        if (vardct && !useLfFrame) vardct.readLfCoefficients(gr, g, lf.tree);
+        if (vardct && !useLfFrame) vardct.readLfCoefficients(gr, g, lf.tree, work);
         const x = (g % f.lfGroupsPerRow) * lfGroupDim, y = Math.floor(g / f.lfGroupsPerRow) * lfGroupDim;
         decodeModularGroup(gr, lf, f, x, y, lfGroupDim, 3, 1000, 1 + f.numLfGroups + g);
-        vardct?.readHfMetadata(gr, g, lf.tree);
+        vardct?.readHfMetadata(gr, g, lf.tree, work);
     }
     // HfGlobal
     if (vardct) {
-        vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree);
+        vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree, work);
         const lfFrame = useLfFrame ? state.lfFrames[f.lfLevel] : null;
         if (useLfFrame && !lfFrame) throw new Error('JPEG XL: no LF frame');
         // (in shared memory, for threads)
@@ -173,9 +180,9 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     planes = await threaded(pool, planes.width * planes.height, threads => filterThreaded(planes, f, image, sigma, vardct ? vardct.bw : 0, threads), () => filter(planes, f, image, sigma, vardct ? vardct.bw : 0));
     // patches and splines (before upsampling), noise (after)
     const numColor = planes.channels.length - image.extraChannels.length;
-    if (lf.patches) applyPatches(planes, numColor, lf.patches, state.references, image.extraChannels);
+    if (lf.patches) applyPatches(planes, numColor, lf.patches, state.references, image.extraChannels, work);
     const baseX = lf.vardct ? lf.vardct.baseX : 0, baseB = lf.vardct ? lf.vardct.baseB : 1;
-    if (lf.splines && numColor === 3) renderSplines(planes, lf.splines, baseX, baseB);
+    if (lf.splines && numColor === 3) renderSplines(planes, lf.splines, baseX, baseB, work);
     planes = upsamplePlanes(planes, f, image);
     if (lf.noise && numColor === 3) renderNoise(planes, lf.noise, f.groupDim, state.visible, state.invisible, baseX, baseB);
     const frame = await render(planes, f, state, pool);
@@ -213,11 +220,13 @@ export interface GroupTask extends ChunkTask {
 /** In a thread: the decoding of pass groups (the chunks) of a frame, reading its headers and HfGlobal again */
 export function groupChunks(task: GroupTask): (g: number) => void {
     const r = new BitReader(task.data, task.at), f = frameHeader(r, task.image), sections = new Sections(task.data, toc(r, f));
-    const lf = lfGlobal(sections.get(0), f, task.image, task);
+    // (counted in the calling thread already)
+    const work = new WorkBudget(Infinity);
+    const lf = lfGlobal(sections.get(0), f, task.image, work, task);
     const vardct = lf.vardct ? new VarDCT(f, lf.vardct, lf.lfDequant, task.image.bitDepth.bits) : null;
     if (vardct) {
         vardct.adopt(task.vardct as VarDCTShared, task.planes as Float32Array[]);
-        vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree);
+        vardct.readHfGlobal(sections.get(1 + f.numLfGroups), lf.tree, work);
     }
     const coeffs = vardct ? [0, 1, 2].map(() => new Int32Array(f.groupDim * f.groupDim)) : [];
     return g => decodeGroup(g, f, sections, lf, vardct, coeffs);
@@ -257,9 +266,9 @@ function chromaUpsample(src: Float32Array, sw: number, sh: number, w: number, h:
 }
 
 // (given the global Modular image's channels, in a thread, without reading them)
-function lfGlobal(r: BitReader, f: FrameHeader, image: ImageHeader, given?: { channels: Channel[], nbMeta: number }): LfGlobal {
-    const patches = f.flags & FLAG_PATCHES ? readPatches(r, image.extraChannels, f.width, f.height) : null;
-    const splines = f.flags & FLAG_SPLINES ? readSplines(r, f.width, f.height) : null;
+function lfGlobal(r: BitReader, f: FrameHeader, image: ImageHeader, work: WorkBudget, given?: { channels: Channel[], nbMeta: number }): LfGlobal {
+    const patches = f.flags & FLAG_PATCHES ? readPatches(r, image.extraChannels, f.width, f.height, work) : null;
+    const splines = f.flags & FLAG_SPLINES ? readSplines(r, f.width, f.height, work) : null;
     const noise = f.flags & FLAG_NOISE ? readNoise(r) : null;
     const lfDequant = r.bool() ? [1 / 32, 1 / 4, 1 / 2] : [r.f16(), r.f16(), r.f16()];
     if (lfDequant.some(v => v / 128 < 1e-8)) throw new Error('JPEG XL: invalid LF dequantization');
@@ -292,7 +301,7 @@ function lfGlobal(r: BitReader, f: FrameHeader, image: ImageHeader, given?: { ch
         list.push(channel(Math.ceil(f.upsampledWidth / up), Math.ceil(f.upsampledHeight / up), shift, shift));
     }
     const modular = new ModularImage(list, image.bitDepth.bits);
-    decodeModular(r, modular, 0, tree, f.groupDim, false);
+    decodeModular(r, modular, 0, tree, f.groupDim, false, work);
     return { patches, splines, noise, lfDequant, vardct, tree, modular };
 }
 
@@ -313,7 +322,7 @@ function decodeModularGroup(r: BitReader, lf: LfGlobal, f: FrameHeader, x0: numb
     }
     if (!channels.length) return;
     const gi = new ModularImage(channels, lf.modular.bitDepth);
-    decodeModular(r, gi, stream, lf.tree, Infinity, true);
+    decodeModular(r, gi, stream, lf.tree, Infinity, true, groupBudget(channels.reduce((n, c) => n + c.w * c.h, 0)));
     parts.forEach(([fc, x, y], i) => {
         const g = gi.channels[i];
         for (let row = 0; row < g.h; row++) fc.data.set(g.data.subarray(row * g.w, (row + 1) * g.w), (y + row) * fc.w + x);

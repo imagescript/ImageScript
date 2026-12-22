@@ -1,5 +1,6 @@
 import { decompress } from '../codecs/zlib.ts';
 import { type Axis, Gvar, ItemVariationStore, cvarDeltas, deltaSetIndexMap, normalize, parseAvar, parseFvar } from './variations.ts';
+import { COMMAND_WORK, GlyphWork, chargeFont, limited } from './work.ts';
 
 
 /**
@@ -43,8 +44,26 @@ interface VariationTables {
     gdef: ItemVariationStore | null;
 }
 
+/** a component of a composite glyph */
+interface Component {
+    glyph: number;
+    flags: number;
+    arg1: number;
+    arg2: number;
+    matrix: [number, number, number, number];
+}
+
+// what a component of a composite glyph counts, and an outline that's read, besides its points (see work.ts)
+const COMPONENT_WORK = 64, OUTLINE_WORK = 64;
+// the most path commands of outlines a font (each instance of a variable one) keeps: 2^16, some 10 MB, and 2 a byte of
+// the font, more than all of its glyphs have (a glyph of 100000 commands takes a few hundred bytes of subroutines). The
+// others are made again when they're needed, which counts against the render's budget
+const KEPT_COMMANDS = 2 ** 16, KEPT_COMMANDS_PER_BYTE = 2;
+
 // the most path commands of a glyph outline
 const MAX_COMMANDS = 100000;
+// the most operators and operands a glyph's charstring runs (subroutines of damaged fonts can call each other endlessly)
+const MAX_CHARSTRING_STEPS = 1000000;
 
 /**
  * Parses TrueType (glyf) and OpenType (CFF) fonts, including the first font of a collection
@@ -52,6 +71,8 @@ const MAX_COMMANDS = 100000;
 export class Font {
     data: Uint8Array;
     view: DataView;
+    /** the bytes of the font's file (twice those of a WOFF, about what it compresses) */
+    size: number;
     tables: Record<string, { offset: number, length: number }>;
     unitsPerEm: number;
     indexToLocFormat: number;
@@ -65,6 +86,11 @@ export class Font {
     cff: CFF | null = null;
     cmap: (codepoint: number) => number;
     outlineCache: Map<number, PathCommand[]>;
+    /** the path commands in the outline cache */
+    private outlineCommands = 0;
+    /** the advance widths of an instance of a variable font, and the ink boxes of outlines, by glyph */
+    private advances = new Map<number, number>();
+    private boxes = new Map<number, { xMin: number, yMin: number, xMax: number, yMax: number }>();
     /** the kern table's kerning between two glyphs in font units (null without one) */
     kernTable: ((left: number, right: number) => number) | null;
     /** glyphs for variation sequences (cmap format 14): the glyph, -1 for the default one, 0 if the font has none */
@@ -74,12 +100,15 @@ export class Font {
     /** the normalized coordinates of this instance of a variable font, empty for its default instance */
     coords: number[] = [];
     private variationTables: VariationTables | null = null;
+    /** why they can't be read, if they are damaged */
+    private variationError: Error | null = null;
     /** a variable font's instances by their coordinates (kept on the font they come from) */
     private instances: Map<string, Font> | null = null;
 
     constructor(data: Uint8Array) {
         // 'wOFF': the TrueType or OpenType font it compresses; 'wOF2' (Brotli) isn't everywhere yet
         const woff = data.length >= 4 ? (data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3]) >>> 0 : 0;
+        this.size = woff === 0x774f4646 ? 2 * data.length : data.length;
         if (woff === 0x774f4646) data = fromWOFF(data);
         else if (woff === 0x774f4632) throw new Error('Font: WOFF2 fonts are not supported, only WOFF');
         this.data = data;
@@ -133,6 +162,24 @@ export class Font {
     /** the variation tables, parsed the first time */
     private get vary(): VariationTables {
         if (this.variationTables) return this.variationTables;
+        if (this.variationError) throw this.variationError;
+        const base = this.base;
+        try {
+            return base.variationTables = this.readVariationTables();
+        } catch (err) {
+            // (not read again for each text)
+            base.variationError = err as Error;
+            throw err;
+        }
+    }
+
+    // the font an instance of a variable font comes from, else the font itself
+    get base(): Font {
+        const base: unknown = Object.getPrototypeOf(this);
+        return base instanceof Font ? base : this;
+    }
+
+    private readVariationTables(): VariationTables {
         const t = this.tables, at = (tag: string): number => t[tag].offset;
         const hvar = t.HVAR ? (() => {
             const o = at('HVAR'), map = this.u32(o + 8);
@@ -147,14 +194,11 @@ export class Font {
             return { store: new ItemVariationStore(this, o + this.u16(o + 10)), records };
         })() : null;
         const gdef = t.GDEF && this.u16(at('GDEF') + 2) >= 3 && this.u32(at('GDEF') + 14) ? new ItemVariationStore(this, at('GDEF') + this.u32(at('GDEF') + 14)) : null;
-        // (shared by the instances: stored on the font they come from)
-        const base = Object.getPrototypeOf(this) instanceof Font ? Object.getPrototypeOf(this) as Font : this;
-        base.variationTables = {
+        return {
             avar: t.avar ? parseAvar(this, at('avar'), this.axes.length) : null,
             gvar: t.gvar && this.outlines === 'glyf' ? new Gvar(this, at('gvar')) : null,
             hvar, mvar, gdef,
         };
-        return base.variationTables;
     }
 
     /**
@@ -173,6 +217,9 @@ export class Font {
         (base.instances ??= new Map()).set(key, instance);
         instance.coords = coords;
         instance.outlineCache = new Map();
+        instance.outlineCommands = 0;
+        instance.advances = new Map();
+        instance.boxes = new Map();
         // (the metrics MVAR varies)
         const metric = (tag: string, value: number): number => {
             const item = this.vary.mvar?.records.get(tag);
@@ -186,12 +233,16 @@ export class Font {
 
     /** the delta of GDEF's item (outer, inner) at this instance's coordinates (for GPOS's device tables), 0 without */
     variationDelta(outer: number, inner: number): number {
-        return this.coords.length && this.vary.gdef ? this.vary.gdef.delta(this.coords, outer, inner) : 0;
+        const gdef = this.coords.length ? this.vary.gdef : null;
+        if (!gdef) return 0;
+        chargeFont(gdef.regionsOf(outer));
+        return gdef.delta(this.coords, outer, inner);
     }
 
     /** the deltas of the control values (cvar) at this instance's coordinates, null without */
     cvtDeltas(count: number): Float64Array | null {
-        return this.coords.length && this.tables.cvar ? cvarDeltas(this, this.tables.cvar.offset, this.axes.length, this.coords, count) : null;
+        const cvar = this.tables.cvar;
+        return this.coords.length && cvar ? limited(work => cvarDeltas(this, cvar.offset, this.axes.length, this.coords, count, work), null) : null;
     }
 
     u8(o: number): number { return this.data[o]; }
@@ -218,38 +269,44 @@ export class Font {
         const index = Math.min(glyph, this.numberOfHMetrics - 1);
         const advance = this.u16(hmtx + index * 4);
         if (!this.coords.length) return advance;
-        // (varied: by HVAR, else by gvar's phantom points)
+        // (varied: by HVAR, else by gvar's phantom points; once a glyph, not for each time it's in a text)
+        let varied = this.advances.get(glyph);
+        if (varied !== undefined) return varied;
         const hvar = this.vary.hvar;
         if (hvar) {
             const [outer, inner] = hvar.advances ? hvar.advances(glyph) : [0, glyph];
-            return advance + hvar.store.delta(this.coords, outer, inner);
+            chargeFont(hvar.store.regionsOf(outer));
+            varied = advance + hvar.store.delta(this.coords, outer, inner);
+        } else {
+            const phantom = this.phantomDeltas(glyph);
+            varied = phantom ? advance + phantom[2] - phantom[0] : advance;
         }
-        const phantom = this.phantomDeltas(glyph);
-        return phantom ? advance + phantom[2] - phantom[0] : advance;
+        this.advances.set(glyph, varied);
+        return varied;
     }
 
     // the deltas (x, y) of a glyph's 4 phantom points (origin, advance, top, bottom) at this instance's coordinates
     private phantomDeltas(glyph: number): Float64Array | null {
-        const varied = this.varied(glyph);
+        const varied = limited(work => this.varied(glyph, work), null);
         return varied && varied.deltas && varied.deltas.subarray(2 * varied.count);
     }
 
     // a TrueType glyph's points (or its components' offsets) at this instance's coordinates: the default ones and their
     // deltas (count points, then the 4 phantom ones); null for empty or damaged glyphs
-    private varied(glyph: number): { count: number, deltas: Float64Array | null, simple: { xs: Int32Array, ys: Int32Array, flags: Uint8Array, ends: number[], instructions: Uint8Array } | null } | null {
+    private varied(glyph: number, work: GlyphWork): { count: number, deltas: Float64Array | null, simple: { xs: Int32Array, ys: Int32Array, flags: Uint8Array, ends: number[], instructions: Uint8Array } | null } | null {
         if (this.outlines !== 'glyf' || glyph >= this.numGlyphs) return null;
         const offset = this.glyfOffset(glyph);
         const gvar = this.coords.length ? this.vary.gvar : null;
-        if (offset < 0) return { count: 0, deltas: gvar ? gvar.deltas(glyph, this.coords, 4, null, [], []) : null, simple: null };
+        if (offset < 0) return { count: 0, deltas: gvar ? gvar.deltas(glyph, this.coords, 4, null, [], [], work) : null, simple: null };
         const contours = this.i16(offset);
         if (contours < 0) {
-            const count = this.components(offset).components.length;
-            return { count, deltas: gvar ? gvar.deltas(glyph, this.coords, count + 4, null, [], []) : null, simple: null };
+            const count = this.components(offset, work).components.length;
+            return { count, deltas: gvar ? gvar.deltas(glyph, this.coords, count + 4, null, [], [], work) : null, simple: null };
         }
-        const simple = this.simplePoints(offset, contours);
+        const simple = this.simplePoints(offset, contours, work);
         if (!simple) return null;
         const count = simple.xs.length;
-        return { count, deltas: gvar ? gvar.deltas(glyph, this.coords, count + 4, simple.ends, simple.xs, simple.ys) : null, simple };
+        return { count, deltas: gvar ? gvar.deltas(glyph, this.coords, count + 4, simple.ends, simple.xs, simple.ys, work) : null, simple };
     }
 
     /** the glyph for a variation sequence, 0 if the font has none */
@@ -266,6 +323,8 @@ export class Font {
             if (o < 0) return { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
             return { xMin: this.i16(o + 2), yMin: this.i16(o + 4), xMax: this.i16(o + 6), yMax: this.i16(o + 8) };
         }
+        const cached = this.boxes.get(glyph);
+        if (cached) return cached;
         let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
         for (const command of this.outline(glyph))
             for (let i = 1; i < command.length; i += 2) {
@@ -275,7 +334,9 @@ export class Font {
                 yMin = Math.min(yMin, y);
                 yMax = Math.max(yMax, y);
             }
-        return xMax >= xMin ? { xMin, yMin, xMax, yMax } : { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
+        const box = xMax >= xMin ? { xMin, yMin, xMax, yMax } : { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
+        this.boxes.set(glyph, box);
+        return box;
     }
 
     /** left side bearing in font units */
@@ -288,7 +349,7 @@ export class Font {
     /**
      * A TrueType glyph's points and instructions (null for empty glyphs or CFF fonts)
      */
-    glyfPoints(glyph: number): GlyfPoints | null {
+    glyfPoints(glyph: number, work: GlyphWork): GlyfPoints | null {
         if (this.outlines !== 'glyf' || glyph >= this.numGlyphs) return null;
         const offset = this.glyfOffset(glyph);
         if (offset < 0) return null;
@@ -297,12 +358,12 @@ export class Font {
 
         // (varied: the points and component offsets moved by their deltas, rounded to font units like FreeType does,
         // the origin by the first phantom point's)
-        const varied = this.coords.length ? this.varied(glyph) : null, d = varied?.deltas;
+        const varied = this.coords.length ? this.varied(glyph, work) : null, d = varied?.deltas;
         const at = (i: number, axis: number): number => d ? Math.round(d[2 * i + axis]) : 0;
         const origin = d && varied ? at(varied.count, 0) : 0;
 
         if (contourCount < 0) {
-            const { components, end } = this.components(offset);
+            const { components, end } = this.components(offset, work);
             const instructions = components[components.length - 1].flags & 0x100 ? this.data.subarray(end + 2, end + 2 + this.u16(end)) : new Uint8Array(0);
             return {
                 xs: [], ys: [], on: [], ends: [], instructions, xMin: xMin + origin,
@@ -313,7 +374,7 @@ export class Font {
             };
         }
 
-        const points = this.simplePoints(offset, contourCount);
+        const points = this.simplePoints(offset, contourCount, work);
         if (!points) return null;
         const { xs, ys, flags, ends, instructions } = points;
         return {
@@ -334,14 +395,16 @@ export class Font {
      * A simple glyph's points: coordinates, flags, the last point of every contour and the instructions; null for
      * damaged glyphs whose contours don't end at increasing points (FreeType rejects them)
      */
-    private simplePoints(offset: number, contourCount: number): { xs: Int32Array, ys: Int32Array, flags: Uint8Array, ends: number[], instructions: Uint8Array } | null {
+    private simplePoints(offset: number, contourCount: number, work: GlyphWork): { xs: Int32Array, ys: Int32Array, flags: Uint8Array, ends: number[], instructions: Uint8Array } | null {
         const ends: number[] = [];
+        work.spend(OUTLINE_WORK + contourCount);
         for (let i = 0; i < contourCount; i++) {
             const end = this.u16(offset + 10 + i * 2);
             if (i && end <= ends[i - 1]) return null;
             ends.push(end);
         }
         const pointCount = contourCount ? ends[contourCount - 1] + 1 : 0;
+        work.spend(4 * pointCount);
 
         let p = offset + 10 + contourCount * 2;
         const instructionLength = this.u16(p);
@@ -374,11 +437,13 @@ export class Font {
     }
 
     /** a composite glyph's components (flags, arguments and transform), and where its instructions start */
-    private components(offset: number): { components: Array<{ glyph: number, flags: number, arg1: number, arg2: number, matrix: [number, number, number, number] }>, end: number } {
-        const components = [];
+    private components(offset: number, work: GlyphWork): { components: Component[], end: number } {
+        const components: Component[] = [];
         const f2dot14 = (o: number): number => this.i16(o) / 16384;
         let p = offset + 10, flags = 0;
         do {
+            // (each component counts wherever it's visited, also one without an outline: nested composites multiply them)
+            work.spend(COMPONENT_WORK);
             flags = this.u16(p);
             const glyph = this.u16(p + 2);
             p += 4;
@@ -411,30 +476,36 @@ export class Font {
 
     /**
      * @param {number} glyph
-     * @return {Array} path commands in font units
+     * @return {Array} path commands in font units, none for damaged glyphs and ones above the limits
      */
     outline(glyph: number): PathCommand[] {
         if (glyph >= this.numGlyphs) glyph = 0;
         let path = this.outlineCache.get(glyph);
         if (!path) {
-            path = this.outlines === 'glyf' ? this.glyfOutline(glyph, { expanding: new Set(), budget: MAX_COMMANDS }) : this.outlines === 'cff' ? this.cffOutline(glyph) : [];
-            this.outlineCache.set(glyph, path);
+            const index = glyph;
+            path = this.outlines === 'glyf' ? limited(work => this.glyfOutline(index, { expanding: new Set(), budget: MAX_COMMANDS, work, lists: new Map() }), []) : this.outlines === 'cff' ? this.cffOutline(glyph) : [];
+            chargeFont(COMMAND_WORK * path.length);
+            if (this.outlineCommands + path.length <= KEPT_COMMANDS + KEPT_COMMANDS_PER_BYTE * this.size) {
+                this.outlineCommands += path.length;
+                this.outlineCache.set(glyph, path);
+            }
         }
         return path;
     }
 
     /**
      * @param expanding the composite glyphs being expanded (a glyph doesn't contain itself), and how many commands are
-     *     left (damaged composites can multiply each other's components endlessly)
+     *     left (damaged composites can multiply each other's components endlessly), the glyph's work, and the components of the
+     *     composites visited so far, by where they are
      */
-    glyfOutline(glyph: number, expanding: { expanding: Set<number>, budget: number }): PathCommand[] {
+    glyfOutline(glyph: number, expanding: { expanding: Set<number>, budget: number, work: GlyphWork, lists: Map<number, Component[]> }): PathCommand[] {
         if (expanding.expanding.has(glyph) || expanding.expanding.size > 8 || expanding.budget <= 0) return [];
         const offset = this.glyfOffset(glyph);
         if (offset < 0) return [];
         const contours = this.i16(offset);
 
         if (contours >= 0) {
-            const path = this.simpleGlyph(offset, contours, glyph);
+            const path = this.simpleGlyph(offset, contours, glyph, expanding.work);
             expanding.budget -= path.length;
             return expanding.budget >= 0 ? path : [];
         }
@@ -444,13 +515,19 @@ export class Font {
         return path;
     }
 
-    simpleGlyph(offset: number, contourCount: number, glyph: number): PathCommand[] {
+    simpleGlyph(offset: number, contourCount: number, glyph: number, work: GlyphWork): PathCommand[] {
+        // (nothing to allocate for: damaged composites can have thousands of empty components. The glyph may still be cut off)
+        if (!contourCount) {
+            work.spend(OUTLINE_WORK);
+            this.u16(offset + 10);
+            return [];
+        }
         // (damaged glyphs are left empty)
-        const points = this.simplePoints(offset, contourCount);
+        const points = this.simplePoints(offset, contourCount, work);
         if (!points) return [];
         let xs: ArrayLike<number> = points.xs, ys: ArrayLike<number> = points.ys;
         // (varied: the points moved by their deltas)
-        const d = this.coords.length ? this.varied(glyph)?.deltas : null;
+        const d = this.coords.length ? this.varied(glyph, work)?.deltas : null;
         if (d) {
             xs = Float64Array.from(points.xs, (x, i) => x + d[2 * i]);
             ys = Float64Array.from(points.ys, (y, i) => y + d[2 * i + 1]);
@@ -464,14 +541,20 @@ export class Font {
         return path;
     }
 
-    compositeGlyph(offset: number, expanding: { expanding: Set<number>, budget: number }, composite: number): PathCommand[] {
+    compositeGlyph(offset: number, expanding: { expanding: Set<number>, budget: number, work: GlyphWork, lists: Map<number, Component[]> }, composite: number): PathCommand[] {
         const path: PathCommand[] = [];
         // (varied: the components' offsets moved by their deltas)
-        const deltas = this.coords.length ? this.varied(composite)?.deltas : null;
-        for (const [k, { glyph, flags, arg1, arg2, matrix: [a, b, c, d] }] of this.components(offset).components.entries()) {
+        const deltas = this.coords.length ? this.varied(composite, expanding.work)?.deltas : null;
+        let list = expanding.lists.get(offset);
+        if (list) expanding.work.spend(COMPONENT_WORK * list.length);
+        else expanding.lists.set(offset, list = this.components(offset, expanding.work).components);
+        for (const [k, { glyph, flags, arg1, arg2, matrix: [a, b, c, d] }] of list.entries()) {
             // point matching (ARGS_ARE_XY_VALUES unset) is rare, treated as no offset
             const dx = flags & 2 ? arg1 + (deltas ? deltas[2 * k] : 0) : 0, dy = flags & 2 ? arg2 + (deltas ? deltas[2 * k + 1] : 0) : 0;
-            for (const command of this.glyfOutline(glyph, expanding)) {
+            const outline = this.glyfOutline(glyph, expanding);
+            // (transformed once for each level)
+            expanding.work.spend(8 * outline.length);
+            for (const command of outline) {
                 const transformed: PathCommand = [command[0]];
                 for (let i = 1; i < command.length; i += 2) {
                     const x = command[i] as number, y = command[i + 1] as number;
@@ -742,6 +825,7 @@ function parseKern(font: Font, kern: number): ((left: number, right: number) => 
     return (left, right) => {
         const key = (left << 16 | right) >>> 0;
         let total = 0;
+        chargeFont(16 * tables.length);
         for (const { pairs, start } of tables) {
             let lo = 0, hi = pairs - 1;
             while (lo <= hi) {
@@ -767,9 +851,21 @@ function parseKern(font: Font, kern: number): ((left: number, right: number) => 
 function parseCFF(font: Font, base: number): CFF {
     const data = font.data;
 
+    // the items of all INDEXes: each takes a byte of the font at least, unless they overlap (a font of 200 KB could have
+    // 65535 private dicts with the same 65535 subroutines)
+    let entries = 2 ** 18 + 2 * font.size;
+    // (the dicts of a damaged font can overlap: they are never more than the font has altogether)
+    let budget = data.length;
+    const readDict = (bytes: Uint8Array): Dict => {
+        budget -= bytes.length;
+        if (budget < 0) throw new Error('Font: damaged CFF font (its dicts are larger than the font)');
+        return parseDict(bytes);
+    };
+
     const readIndex = (offset: number): { items: Uint8Array[], end: number } => {
         const count = font.u16(offset);
         if (count === 0) return { items: [], end: offset + 2 };
+        if ((entries -= count) < 0) throw new Error('Font: damaged CFF font (its data overlaps)');
 
         const offSize = data[offset + 2];
         const readOffset = (o: number): number => {
@@ -795,7 +891,7 @@ function parseCFF(font: Font, base: number): CFF {
     const strings = readIndex(topDicts.end);
     const globalSubrs = readIndex(strings.end).items;
 
-    const top = parseDict(topDicts.items[0]);
+    const top = readDict(topDicts.items[0]);
     if (!top[17]) throw new Error('Font: CFF font has no charstrings');
 
     const charStrings = readIndex(base + top[17][0]).items;
@@ -803,7 +899,7 @@ function parseCFF(font: Font, base: number): CFF {
     const readPrivate = (entry: number[] | undefined): { subrs: Uint8Array[] } => {
         if (!entry) return { subrs: [] };
         const [size, offset] = entry;
-        const dict = parseDict(data.subarray(base + offset, base + offset + size));
+        const dict = readDict(data.subarray(base + offset, base + offset + size));
         const subrs = dict[19] ? readIndex(base + offset + dict[19][0]).items : [];
         return { subrs };
     };
@@ -811,13 +907,14 @@ function parseCFF(font: Font, base: number): CFF {
     // CID-keyed fonts select a private dict per glyph
     let privateFor: CFF['privateFor'];
     if (top[1236]) {
-        const fdArray = readIndex(base + top[1236][0]).items.map(dict => readPrivate(parseDict(dict)[18]));
+        const fdArray = readIndex(base + top[1236][0]).items.map(dict => readPrivate(readDict(dict)[18]));
         const fdSelect = base + top[1237][0];
         const format = data[fdSelect];
 
         privateFor = glyph => {
             if (format === 0) return fdArray[data[fdSelect + 1 + glyph]];
             const ranges = font.u16(fdSelect + 1);
+            chargeFont(ranges);
             for (let i = 0; i < ranges; i++) {
                 const r = fdSelect + 3 + i * 3;
                 const next = font.u16(r + 3);
@@ -885,25 +982,29 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
     const localBias = subrBias(subrs.length);
 
     const path: PathCommand[] = [];
+    // (a step can draw a line of 150 bytes: a million of them for each glyph)
+    const add = (command: PathCommand): void => {
+        if (path.push(command) > MAX_COMMANDS) throw new Error('Font: damaged CFF font (a glyph draws too many lines and curves)');
+    };
     const stack: number[] = [];
     let x = 0, y = 0;
     let stems = 0;
     let open = false;
     let widthParsed = false;
-    let depth = 0;
+    let depth = 0, steps = 0;
 
     const moveTo = (dx: number, dy: number): void => {
-        if (open) path.push(['Z']);
+        if (open) add(['Z']);
         x += dx;
         y += dy;
-        path.push(['M', x, y]);
+        add(['M', x, y]);
         open = true;
     };
 
     const lineTo = (dx: number, dy: number): void => {
         x += dx;
         y += dy;
-        path.push(['L', x, y]);
+        add(['L', x, y]);
     };
 
     const curveTo = (dx1: number, dy1: number, dx2: number, dy2: number, dx3: number, dy3: number): void => {
@@ -911,7 +1012,7 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
         const c2x = c1x + dx2, c2y = c1y + dy2;
         x = c2x + dx3;
         y = c2y + dy3;
-        path.push(['C', c1x, c1y, c2x, c2y, x, y]);
+        add(['C', c1x, c1y, c2x, c2y, x, y]);
     };
 
     // the first stack clearing operator may carry the advance width as an extra argument
@@ -924,6 +1025,7 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
         if (++depth > 10) return true;
 
         for (let i = 0; i < code.length;) {
+            if (++steps > MAX_CHARSTRING_STEPS) throw new Error('Font: damaged CFF font (a glyph runs too many operators)');
             const b0 = code[i++];
 
             if (b0 >= 32 || b0 === 28) {
@@ -1102,6 +1204,7 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
     };
 
     run(code);
+    chargeFont(2 * steps);
     if (open) path.push(['Z']);
     return path;
 }
@@ -1117,8 +1220,10 @@ function fromWOFF(data: Uint8Array): Uint8Array {
     for (let i = 0; i < count; i++) {
         const e = 44 + i * 20, offset = view.getUint32(e + 4), compressed = view.getUint32(e + 8), length = view.getUint32(e + 12);
         if (offset + compressed > data.length) throw new Error('Font: damaged or truncated font data');
-        if (length > budget) throw new Error('Font: WOFF tables are too large');
-        budget -= length;
+        // (one that isn't compressed is as large as its data, whatever it says)
+        const size = Math.max(length, compressed);
+        if (size > budget) throw new Error('Font: WOFF tables are too large');
+        budget -= size;
         const raw = data.subarray(offset, offset + compressed);
         let table = raw;
         if (compressed < length) {
@@ -1128,6 +1233,7 @@ function fromWOFF(data: Uint8Array): Uint8Array {
         tables.push({ tag: view.getUint32(e), checksum: view.getUint32(e + 16), data: table });
     }
     const header = 12 + count * 16;
+    chargeFont((1 << 27) - budget);
     let size = header;
     for (const t of tables) size += t.data.length + 3 & ~3;
     const out = new Uint8Array(size), o = new DataView(out.buffer);

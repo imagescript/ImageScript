@@ -5,6 +5,7 @@
  */
 import { BitReader, extensions, unpackSigned } from './bits.ts';
 import { EntropyDecoder } from './entropy.ts';
+import { LimitError } from '../../util/limits.ts';
 
 export interface BitDepth {
     float: boolean;
@@ -244,6 +245,8 @@ export function imageHeader(r: BitReader): ImageHeader {
 export function readICC(r: BitReader): Uint8Array {
     const size = r.u64();
     if (size > 1 << 28) throw new Error('JPEG XL: ICC profile too large');
+    // (its bytes can take no bits: 1 MB in any file, more only in files that are large too; profiles compress to a half)
+    if (size > 2 ** 20 + 64 * (r.end - r.start)) throw new LimitError(`JPEG XL: an ICC profile of ${size} bytes is too large for the file`);
     const dec = new EntropyDecoder(r, 41);
     dec.begin(r);
     const kind = (b: number): number => b >= 97 && b <= 122 || b >= 65 && b <= 90 ? 0 : b >= 48 && b <= 57 || b === 46 || b === 44 ? 1 : -1;
@@ -296,7 +299,8 @@ export function decodeICC(stream: Uint8Array): Uint8Array | null {
         let data = stream.subarray(at + commandsSize);
         const headerSize = Math.min(outputSize, 128);
         if (data.length < headerSize) fail();
-        const out = new Uint8Array(outputSize);
+        // (a byte of the stream becomes at most 36 of the profile, by a command for three tags)
+        const out = new Uint8Array(Math.min(outputSize, 512 + 36 * stream.length));
         let o = 0;
         const push = (...bytes: number[]): void => pushBytes(bytes);
         const pushBytes = (bytes: ArrayLike<number>): void => {
