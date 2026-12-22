@@ -43,6 +43,27 @@ const cmap14 = name => {
     panic(`${name} has no cmap format 14`);
 };
 
+// a font with CFF2 outlines with some bytes changed, at an offset that `where` picks from the table's parts
+const withBytes = (name, where, bytes) => {
+    const data = Buffer.from(fs.readFileSync(fonts + name)), table = tableOffset(data, 'CFF2');
+    // (the Top DICT comes after the 5 bytes of the header: numbers and operators, 17 is the one of the charstrings' offset)
+    let charStrings = 0;
+    for (let i = table + 5, value = 0; !charStrings; ) {
+        const b = data[i++];
+        if (b === 17) charStrings = table + value;
+        else if (b === 12) i++;
+        else if (b === 28) [value, i] = [data.readInt16BE(i), i + 2];
+        else if (b === 29) [value, i] = [data.readInt32BE(i), i + 4];
+        else if (b >= 247 && b <= 250) value = (b - 247) * 256 + data[i++] + 108;
+        else if (b >= 32 && b <= 246) value = b - 139;
+    }
+    // (the INDEX: a 32-bit count, the size of its offsets, count + 1 offsets, the first glyph)
+    const notdef = charStrings + 5 + (data.readUInt32BE(charStrings) + 1) * data[charStrings + 4];
+    const topDictEnd = table + 5 + data.readUInt16BE(table + 3);
+    data.set(bytes, where({table, topDictEnd, charStrings, notdef}));
+    return data;
+};
+
 const cases = {
     // the CFF table's Top DICT INDEX is empty (the offset of the table after the head is moved)
     'cff without a top dict': patched('sourcesans3 regular.otf', [[0x27, 216, 88]]),
@@ -53,6 +74,34 @@ const cases = {
     'cff real number without a terminator': fs.readFileSync(fonts + 'damaged/cff-real-operand.bin'),
     // a CID-keyed CFF font whose FDSelect names a private dict past the FDArray: an internal TypeError
     'cff fdselect past the fdarray': fs.readFileSync(fonts + 'damaged/cff-fdselect-past-fdarray.bin'),
+    // subroutines that call each other 40 times, 8 levels deep: a glyph that never ended (a 1 KB font), in CFF and CFF2
+    'cff subroutines calling each other': fs.readFileSync(fonts + 'damaged/cff-subr-calls.bin'),
+    'cff2 subroutines calling each other': fs.readFileSync(fonts + 'damaged/cff2-subr-calls.bin'),
+    // CFF2: .notdef starts with a blend that has no operands, the charstrings' INDEX claims 0xffffffff glyphs, and an
+    // INDEX has offsets of 0 bytes
+    'cff2 blend without operands': withBytes('cff2 features.otf', cff2 => cff2.notdef, [16]),
+    'cff2 vsindex outside of the store': withBytes('cff2 features.otf', cff2 => cff2.notdef, [246, 15, 139, 140, 16]),
+    'cff2 with a huge glyph count': withBytes('cff2 features.otf', cff2 => cff2.charStrings, [0xff, 0xff, 0xff, 0xff]),
+    'cff2 index with offsets of 0 bytes': withBytes('cff2 features.otf', cff2 => cff2.charStrings, [0xff, 0xff, 0xff, 0xff, 0]),
+    // the Top DICT ends with the store's offset (one byte) and its operator, 24: the operator twice has no offset, and NaN
+    // read the regions from the font's start, until the process ran out of memory
+    'cff2 store without an offset': withBytes('cff2 features.otf', cff2 => cff2.topDictEnd - 2, [24]),
+    'cff2 table cut off': withBytes('cff2 features.otf', cff2 => cff2.table + 3, [0xff, 0xff]),
+    // an HVAR table (at the font's end, 460 KB) of 65535 item variation data that share one list of 65535 regions: the
+    // lists were copied for each, which ran the process out of memory
+    'hvar with shared region lists': (() => {
+        const font = Buffer.from(fs.readFileSync(fonts + 'resvg/RobotoFlex.subset.ttf')), count = 0xffff, store = 20;
+        const list = 8 + count * 4, data = list + 4, hvar = Buffer.alloc(store + data + 6 + count * 2);
+        hvar.writeUInt32BE(0x10000, 0);
+        hvar.writeUInt32BE(store, 4);
+        hvar.writeUInt16BE(1, store);
+        hvar.writeUInt32BE(list, store + 2);
+        hvar.writeUInt16BE(count, store + 6);
+        for (let i = 0; i < count; i++) hvar.writeUInt32BE(data, store + 8 + i * 4);
+        hvar.writeUInt16BE(count, store + data + 4);
+        for (let i = 0; i < font.readUInt16BE(4); i++) if (font.toString('latin1', 12 + i * 16, 16 + i * 16) === 'HVAR') font.writeUInt32BE(font.length, 20 + i * 16);
+        return Buffer.concat([font, hvar]);
+    })(),
     // the CBLC table (its offset is moved) holds a strike count of 0x0c000000 and more: a list of that many strikes
     // ran the process out of memory (a count too big for the sbix table's reads is caught when they leave the font)
     // a 1.5 KB font with a cmap format 12 subtable that claims 0xffffffff groups: the binary search over them, with a

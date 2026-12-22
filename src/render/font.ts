@@ -24,10 +24,28 @@ export interface GlyfPoints {
     components: Array<{ glyph: number, dx: number, dy: number, matrix: [number, number, number, number], round: boolean, match: [number, number] | null, useMetrics: boolean }> | null;
 }
 
+/** the byte strings of a CFF INDEX, read when they are asked for (undefined for one that isn't there) */
+interface CFFIndex {
+    count: number;
+    item: (i: number) => Uint8Array | undefined;
+    /** where the data after the INDEX starts */
+    end: number;
+}
+
+interface CFFPrivate {
+    subrs: CFFIndex;
+    /** CFF2: the item variation data the blends of its glyphs use unless they select another one */
+    vsindex: number;
+}
+
 interface CFF {
-    charStrings: Uint8Array[];
-    globalSubrs: Uint8Array[];
-    privateFor: (glyph: number) => { subrs: Uint8Array[] };
+    charStrings: CFFIndex;
+    globalSubrs: CFFIndex;
+    privateFor: (glyph: number) => CFFPrivate;
+    /** 2 for CFF2 (variable fonts) */
+    version: 1 | 2;
+    /** CFF2: the regions its charstrings' deltas are for (null for one without variations) */
+    store: ItemVariationStore | null;
 }
 
 type Dict = Record<number, number[]>;
@@ -66,7 +84,7 @@ const MAX_COMMANDS = 100000;
 const MAX_CHARSTRING_STEPS = 1000000;
 
 /**
- * Parses TrueType (glyf) and OpenType (CFF) fonts, including the first font of a collection
+ * Parses TrueType (glyf) and OpenType (CFF, CFF2) fonts, including the first font of a collection
  */
 export class Font {
     data: Uint8Array;
@@ -146,11 +164,10 @@ export class Font {
         this.numGlyphs = this.u16(this.tables.maxp.offset + 4);
 
         if (this.tables.glyf && this.tables.loca) this.outlines = 'glyf';
-        else if (this.tables['CFF ']) {
+        else if (this.tables.CFF2 || this.tables['CFF ']) {
             this.outlines = 'cff';
-            this.cff = parseCFF(this, this.tables['CFF '].offset);
-        } else if (this.tables.CFF2) throw new Error('Font: CFF2 outlines are not supported');
-        else if (this.tables.CBDT && this.tables.CBLC || this.tables.sbix) this.outlines = 'none';
+            this.cff = parseCFF(this, (this.tables.CFF2 || this.tables['CFF ']).offset, this.tables.CFF2 ? 2 : 1);
+        } else if (this.tables.CBDT && this.tables.CBLC || this.tables.sbix) this.outlines = 'none';
         else throw new Error('Font: no supported glyph outlines');
 
         this.cmap = parseCmap(this, this.tables.cmap.offset);
@@ -588,7 +605,7 @@ export class Font {
     }
 
     cffOutline(glyph: number): PathCommand[] {
-        return cffCharString(this.cff as CFF, glyph);
+        return cffCharString(this.cff as CFF, glyph, this.coords);
     }
 }
 
@@ -866,15 +883,34 @@ function parseKern(font: Font, kern: number): ((left: number, right: number) => 
 }
 
 // ---------------------------------------------------------------------------
-// CFF
+// CFF and CFF2
 // ---------------------------------------------------------------------------
 
-function parseCFF(font: Font, base: number): CFF {
+const NO_ITEMS: CFFIndex = { count: 0, item: () => undefined, end: 0 };
+
+function parseCFF(font: Font, base: number, version: 1 | 2): CFF {
     const data = font.data;
 
-    // the items of all INDEXes: each takes a byte of the font at least, unless they overlap (a font of 200 KB could have
-    // 65535 private dicts with the same 65535 subroutines)
-    let entries = 2 ** 18 + 2 * font.size;
+    // (an INDEX of CFF2 has a 32-bit count)
+    const readIndex = (offset: number): CFFIndex => {
+        const count = version === 2 ? font.u32(offset) : font.u16(offset);
+        const start = offset + (version === 2 ? 5 : 3);
+        if (count === 0) return { ...NO_ITEMS, end: start - 1 };
+
+        const offSize = data[start - 1];
+        if (version === 2) {
+            if (offSize < 1 || offSize > 4) throw new Error('Font: damaged CFF2 table');
+            font.count(count + 1, start, offSize, 'CFF2 table');
+        }
+        const dataStart = start + (count + 1) * offSize - 1;
+        const at = (i: number): number => {
+            let v = 0;
+            for (let k = 0; k < offSize; k++) v = v * 256 + data[start + i * offSize + k];
+            return dataStart + v;
+        };
+        return { count, item: i => i >= 0 && i < count && Number.isInteger(i) ? data.subarray(at(i), at(i + 1)) : undefined, end: at(count) };
+    };
+
     // (the dicts of a damaged font can overlap: they are never more than the font has altogether)
     let budget = data.length;
     const readDict = (bytes: Uint8Array): Dict => {
@@ -883,80 +919,85 @@ function parseCFF(font: Font, base: number): CFF {
         return parseDict(bytes);
     };
 
-    const readIndex = (offset: number): { items: Uint8Array[], end: number } => {
-        const count = font.u16(offset);
-        if (count === 0) return { items: [], end: offset + 2 };
-        if ((entries -= count) < 0) throw new Error('Font: damaged CFF font (its data overlaps)');
-
-        const offSize = data[offset + 2];
-        const readOffset = (o: number): number => {
-            let v = 0;
-            for (let i = 0; i < offSize; i++) v = v * 256 + data[o + i];
-            return v;
-        };
-
-        const dataStart = offset + 3 + (count + 1) * offSize - 1;
-        const items: Uint8Array[] = [];
-        for (let i = 0; i < count; i++) {
-            const start = dataStart + readOffset(offset + 3 + i * offSize);
-            const end = dataStart + readOffset(offset + 3 + (i + 1) * offSize);
-            items.push(data.subarray(start, end));
-        }
-
-        return { items, end: dataStart + readOffset(offset + 3 + count * offSize) };
+    // the offset a dict's operator gives, from `start` (one without its number would be NaN, which a DataView reads as 0)
+    const offsetOf = (operands: number[], start = base): number => {
+        const offset = start + operands[operands.length - 1];
+        if (!(offset >= 0 && offset <= data.length)) throw new Error('Font: damaged CFF table');
+        return offset;
     };
 
     const headerSize = data[base + 2];
-    const names = readIndex(base + headerSize);
-    const topDicts = readIndex(names.end);
-    const strings = readIndex(topDicts.end);
-    const globalSubrs = readIndex(strings.end).items;
+    let topDict: Uint8Array | undefined, globalSubrs: CFFIndex;
+    if (version === 2) {
+        const start = base + headerSize, end = start + font.u16(base + 3);
+        topDict = data.subarray(start, end);
+        globalSubrs = readIndex(end);
+    } else {
+        const names = readIndex(base + headerSize);
+        const topDicts = readIndex(names.end);
+        const strings = readIndex(topDicts.end);
+        globalSubrs = readIndex(strings.end);
+        topDict = topDicts.item(0);
+    }
 
-    if (!topDicts.items.length) throw new Error('Font: CFF font has no Top DICT');
-    const top = readDict(topDicts.items[0]);
+    if (!topDict) throw new Error('Font: CFF font has no Top DICT');
+    const top = readDict(topDict);
     if (!top[17]) throw new Error('Font: CFF font has no charstrings');
 
-    const charStrings = readIndex(base + top[17][0]).items;
+    const charStrings = readIndex(offsetOf(top[17]));
+    // (the store comes after its length)
+    const store = version === 2 && top[24] ? new ItemVariationStore(font, offsetOf(top[24]) + 2) : null;
 
-    const readPrivate = (entry: number[] | undefined): { subrs: Uint8Array[] } => {
-        if (!entry) return { subrs: [] };
-        const [size, offset] = entry;
-        const dict = readDict(data.subarray(base + offset, base + offset + size));
-        const subrs = dict[19] ? readIndex(base + offset + dict[19][0]).items : [];
-        return { subrs };
+    const readPrivate = (entry: number[] | undefined): CFFPrivate => {
+        if (!entry) return { subrs: NO_ITEMS, vsindex: 0 };
+        // (its size, then its offset)
+        const start = offsetOf(entry), dict = readDict(data.subarray(start, start + entry[0]));
+        return { subrs: dict[19] ? readIndex(offsetOf(dict[19], start)) : NO_ITEMS, vsindex: dict[22]?.[0] ?? 0 };
     };
 
-    // CID-keyed fonts select a private dict per glyph
+    // CID-keyed fonts select a private dict per glyph, and CFF2 ones with more than one
     let privateFor: CFF['privateFor'];
     if (top[1236]) {
-        if (!top[1237]) throw new Error('Font: CID-keyed CFF font has no FDSelect');
-        const fdArray = readIndex(base + top[1236][0]).items.map(dict => readPrivate(readDict(dict)[18]));
-        const fdSelect = base + top[1237][0];
-        const format = data[fdSelect];
+        if (!top[1237] && version === 1) throw new Error('Font: CID-keyed CFF font has no FDSelect');
+        const fdIndex = readIndex(offsetOf(top[1236]));
+        const fdArray = Array.from({ length: fdIndex.count }, (_, i) => readPrivate(readDict(fdIndex.item(i) as Uint8Array)[18]));
 
         // (an FDSelect that names a private dict the FDArray doesn't have is damaged data)
-        const fd = (index: number): { subrs: Uint8Array[] } => {
+        const fd = (index: number): CFFPrivate => {
             const dict = fdArray[index];
             if (!dict) throw new Error(`Font: damaged CFF font (glyph selects private dict ${index} of ${fdArray.length})`);
             return dict;
         };
+        const fdSelect = top[1237] ? offsetOf(top[1237]) : -1;
+        const format = fdSelect < 0 ? -1 : data[fdSelect];
+        // (format 4, of CFF2, is format 3 with 32-bit glyphs and 16-bit private dicts; the last range ends at a glyph after it)
+        const long = version === 2 && format === 4, rangeSize = long ? 6 : 3, rangesAt = fdSelect + (long ? 5 : 3);
+        const ranges = format <= 0 ? 0 : long ? font.u32(fdSelect + 1) : font.u16(fdSelect + 1);
+        if (long) font.count(ranges, rangesAt, rangeSize, 'CFF2 table');
+        const firstOf = (i: number): number => long ? font.u32(rangesAt + i * rangeSize) : font.u16(rangesAt + i * rangeSize);
         privateFor = glyph => {
+            if (format < 0) return fd(0);
             if (format === 0) return fd(data[fdSelect + 1 + glyph]);
-            const ranges = font.u16(fdSelect + 1);
-            chargeFont(ranges);
-            for (let i = 0; i < ranges; i++) {
-                const r = fdSelect + 3 + i * 3;
-                const next = font.u16(r + 3);
-                if (glyph >= font.u16(r) && glyph < next) return fd(data[r + 2]);
+            // (sorted by their first glyph: the last range that starts at the glyph or before has it)
+            let low = 0, high = ranges;
+            while (low < high) {
+                const middle = (low + high) >>> 1;
+                if (firstOf(middle) <= glyph) low = middle + 1;
+                else high = middle;
+            }
+            if (low && glyph < firstOf(low)) {
+                const r = rangesAt + (low - 1) * rangeSize;
+                return fd(long ? font.u16(r + 4) : data[r + 2]);
             }
             return fd(0);
         };
     } else {
+        if (version === 2) throw new Error('Font: damaged CFF2 table (no FDArray)');
         const shared = readPrivate(top[18]);
         privateFor = () => shared;
     }
 
-    return { charStrings, globalSubrs, privateFor };
+    return { charStrings, globalSubrs, privateFor, version, store };
 }
 
 // returns operator (escaped operators as 1200 + n) -> operands
@@ -967,7 +1008,8 @@ function parseDict(bytes: Uint8Array): Dict {
     for (let i = 0; i < bytes.length;) {
         const b0 = bytes[i++];
 
-        if (b0 <= 21) {
+        // (22 to 24 are CFF2's vsindex, blend and vstore: the blended values are all for hinting, which isn't used)
+        if (b0 <= 24) {
             const op = b0 === 12 ? 1200 + bytes[i++] : b0;
             dict[op] = operands.splice(0);
         } else if (b0 === 28) {
@@ -1003,14 +1045,14 @@ function subrBias(count: number): number {
     return count < 1240 ? 107 : count < 33900 ? 1131 : 32768;
 }
 
-// Type 2 charstring interpreter
-function cffCharString(cff: CFF, glyph: number): PathCommand[] {
-    const code = cff.charStrings[glyph];
+// Type 2 charstring interpreter, and CFF2's: without widths, with blend (values varied by the coordinates)
+function cffCharString(cff: CFF, glyph: number, coords: number[]): PathCommand[] {
+    const code = cff.charStrings.item(glyph);
     if (!code) return [];
 
-    const { subrs } = cff.privateFor(glyph);
-    const globalBias = subrBias(cff.globalSubrs.length);
-    const localBias = subrBias(subrs.length);
+    const { subrs, vsindex } = cff.privateFor(glyph);
+    const globalBias = subrBias(cff.globalSubrs.count);
+    const localBias = subrBias(subrs.count);
 
     const path: PathCommand[] = [];
     // (a step can draw a line of 150 bytes: a million of them for each glyph)
@@ -1021,8 +1063,9 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
     let x = 0, y = 0;
     let stems = 0;
     let open = false;
-    let widthParsed = false;
+    let widthParsed = cff.version === 2;
     let depth = 0, steps = 0;
+    let variation = vsindex, scalars: number[] | null = null;
 
     const moveTo = (dx: number, dy: number): void => {
         if (open) add(['Z']);
@@ -1179,8 +1222,36 @@ function cffCharString(cff: CFF, glyph: number): PathCommand[] {
                 case 10: case 29: { // callsubr, callgsubr
                     const local = b0 === 10;
                     const index = (stack.pop() as number) + (local ? localBias : globalBias);
-                    const subr = (local ? subrs : cff.globalSubrs)[index];
+                    const subr = (local ? subrs : cff.globalSubrs).item(index);
                     if (subr && run(subr)) return true;
+                    break;
+                }
+
+                case 15: // vsindex (CFF2)
+                    if (cff.version === 2) {
+                        variation = stack[0];
+                        scalars = null;
+                    }
+                    stack.length = 0;
+                    break;
+
+                case 16: { // blend (CFF2): n values, then the deltas of each for every region, then n
+                    if (cff.version !== 2) {
+                        stack.length = 0;
+                        break;
+                    }
+                    if (!scalars) {
+                        scalars = cff.store?.scalarsOf(coords, variation) ?? null;
+                        steps += scalars?.length ?? 0;
+                    }
+                    const n = stack.pop() as number, first = scalars ? stack.length - n * (scalars.length + 1) : -1;
+                    if (!scalars || !(n >= 0) || !Number.isInteger(n) || first < 0) throw new Error('Font: damaged CFF2 font (a blend without its values)');
+                    // (each value and delta is a step: without regions, the values stay for the next blend)
+                    steps += n * (scalars.length + 1);
+                    if (coords.length)
+                        for (let j = 0, delta = first + n; j < n; j++)
+                            for (const s of scalars) stack[first + j] += s * stack[delta++];
+                    stack.length = first + n;
                     break;
                 }
 

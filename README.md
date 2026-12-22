@@ -102,8 +102,7 @@ from its headers, without decoding it. For thumbnails, the
 or lossy JPEG XL straight to 1/2, 1/4 or 1/8 of its size, in a fraction of the time and memory.
 
 - [Text rendering](https://imagescript.dev/classes/Image.html#rendertext) with TrueType, OpenType and WOFF fonts
-  (not WOFF2; some OpenType outline formats are unsupported): right-to-left text and scripts where letters connect or
-  combine, plus color emoji and variable TrueType fonts
+  (not WOFF2): right-to-left text and scripts where letters connect or combine, plus color emoji and variable fonts
 - [SVG rendering](https://imagescript.dev/classes/Image.html#rendersvg), including text (with fonts you pass
   or fonts embedded in the SVG); no automatic fetching of external images or fonts
 - [Resizing](https://imagescript.dev/classes/Image.html#resize),

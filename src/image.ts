@@ -567,7 +567,7 @@ export interface SVGResourceOptions {
      */
     maxImagePixels?: number;
     /**
-     * Fonts for `<text>` (TrueType, OpenType or WOFF; not WOFF2 or some newer OpenType outline formats such as CFF2):
+     * Fonts for `<text>` (TrueType, OpenType or WOFF; not WOFF2):
      * each text gets the face its `font-family`, `font-weight`, `font-style`
      * and `font-stretch` match best among them, by the names, weights and styles in the fonts (like browsers match
      * installed fonts). Generic families (`serif`, `sans-serif`, `monospace`, ...) are the first font that fits them,
@@ -631,8 +631,7 @@ export type RenderSVGOptions = SVGResourceOptions & ({
  */
 export interface RenderTextOptions extends TextStyleOptions, TextLayoutOptions {
     /**
-     * TrueType (ttf/ttc), OpenType (otf) or WOFF font buffer to use (not WOFF2 or some newer OpenType outline formats
-     * such as CFF2), or several by priority: every character comes
+     * TrueType (ttf/ttc), OpenType (otf) or WOFF font buffer to use (not WOFF2), or several by priority: every character comes
      * from the first font that has it (e.g. `[text, emoji]`), the first one sets the line height. Color glyphs (COLR
      * layers and paints, CBDT and sbix bitmaps, as in emoji fonts) keep their colors. Shaping includes bidirectional
      * layout, Arabic joining, and script-specific OpenType shapers for Indic scripts, Hebrew, Thai/Lao, Hangul, Khmer,

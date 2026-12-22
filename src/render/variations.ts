@@ -135,6 +135,14 @@ export class ItemVariationStore {
         return this.scalars;
     }
 
+    /** the scalars of the regions of the item variation data `outer` (CFF2 keeps the deltas itself), null without it */
+    scalarsOf(coords: number[], outer: number): number[] | null {
+        const d = this.data[outer];
+        if (!d) return null;
+        const scalars = this.scalarsAt(coords);
+        return Array.from({ length: d.regions }, (_, k) => scalars[this.r.u16(d.regionsAt + k * 2)] ?? 0);
+    }
+
     /** the delta of item (outer, inner), 0 for one that isn't there */
     delta(coords: number[], outer: number, inner: number): number {
         const d = this.data[outer];

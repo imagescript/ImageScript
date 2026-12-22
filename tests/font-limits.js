@@ -65,6 +65,25 @@ const composite = (n, glyph) => [...u16(0xffff, 0, 0, 0, 0), ...times(n, i => [.
 const points = (n, instructions = []) => [...u16(1, 0, 0, 500, 500, n - 1, instructions.length), ...instructions,
     ...times(Math.ceil(n / 256), i => [0x39, Math.min(255, n - 1 - i * 256)])];
 
+// a variable font with CFF2 outlines: glyphs of the same charstring, private dicts chosen by a number of ranges (of which
+// only the last has the glyphs) and variation data without regions
+const cff2 = (code, glyphs, ranges) => {
+    const index = items => {
+        let end = 1;
+        return [...u32(items.length), 4, ...u32(1), ...items.flatMap(item => u32(end += item.length)), ...items.flat()];
+    };
+    const number = v => [29, ...u32(v)];
+    const top = (chars, store, dicts, select) => [...number(chars), 17, ...number(store), 24, ...number(dicts), 12, 36, ...number(select), 12, 37];
+    const chars = index([[], ...Array.from({length: glyphs}, () => code)]), start = 5 + top(0, 0, 0, 0).length + 4;
+    const regions = [...u16(1, 1), ...u16(0, 0x4000, 0x4000)];
+    const store = [...u16(1), ...u32(12), ...u16(1), ...u32(12 + regions.length), ...regions, ...u16(1, 0, 0)];
+    const dicts = index([[...number(0), ...number(0), 18]]);
+    const select = [4, ...u32(ranges), ...times(ranges - 1, () => [...u32(0), 0, 0]), ...u32(0), 0, 0, ...u32(glyphs + 1)];
+    const storeAt = start + chars.length, dictsAt = storeAt + 2 + store.length, header = top(start, storeAt, dictsAt, dictsAt + dicts.length);
+    const parts = [[2, 0, 5, ...u16(header.length)], header, u32(0), chars, u16(store.length), store, dicts, select];
+    return sfnt({...required(glyphs + 1), CFF2: Buffer.concat(parts.map(part => Buffer.from(part))), fvar: WEIGHT}, 0x4f54544f);
+};
+
 // a CFF font of glyphs that call the first of `levels` global subroutines, which each call the next one `calls` times
 const cff = (calls, levels, leaf, glyphs = 1) => {
     const index = items => {
@@ -202,8 +221,13 @@ const isEmpty = image => image.bitmap.every(v => v === 0);
     await both('subroutines of many glyphs', 'LimitError', cff(45, 3, times(20, () => [140, 140, 5]), 100), textOf(100));
     await expect('subroutines below the limits', 'image', () => Image.renderText(textOf(1), {font: cff(10, 3, [140, 140, 5]), size: 32}));
     // (an SVG doesn't use a font that doesn't load)
-    await expect('shared private dicts (text)', 'Error', () => Image.renderText(textOf(1), {font: privateDicts(4000, 60000), size: 32}));
+    // (their subroutines are only read when they're called)
+    await expect('shared private dicts (text)', 'image', () => Image.renderText(textOf(1), {font: privateDicts(4000, 60000), size: 32}));
     await expect('shared private dicts (svg)', 'image', () => Image.renderSVG(svgOf(privateDicts(4000, 60000), textOf(1))));
+
+    // CFF2: blends of values without any deltas, which all stay for the next one, and a font of many ranges of private dicts
+    await both('blends without regions', 'Error', cff2([...times(4000, () => [139]), ...times(4000, () => [28, ...u16(4000), 16])], 1, 1), textOf(1), {variations: {weight: 700}});
+    await expect('many ranges of private dicts', 'image', () => Image.renderText(textOf(20000), {font: cff2([139, 139, 21], 20000, 200000), size: 16}));
 
     // composite glyphs: components without an outline multiply too. The glyph is left empty, also where it's repeated
     {
