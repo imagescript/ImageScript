@@ -39,7 +39,8 @@ jobs:
       with:
         node-version: ${{ matrix.version }}
 
-    - run: npm install
+    # (only the tests run here: the linter's dependencies want a newer Node than the oldest one supported)
+    - run: npm install --engine-strict=false
     - run: npm test
 
   lint:
