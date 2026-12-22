@@ -6,6 +6,7 @@
 
 - `scale()` of images, frames and animations no longer loses a pixel to floating point error: 100 pixels scaled by 0.29 are 29 pixels, not 28, and by 1.15 they are 115, not 114
 - `Image.renderText` draws a tab as a space instead of the font's missing-glyph box
+- `Image.renderText` wraps lines by their visible width, as the width of text without a `width` is measured: text given its own width stays on its lines instead of breaking into one more. At other widths, a line can hold a word more where it fits, or one less where its last letter was cut off at the edge
 
 ## 4.4.2
 

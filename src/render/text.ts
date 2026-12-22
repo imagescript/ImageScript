@@ -426,9 +426,10 @@ const CONTEXT = 5;
 
 /**
  * Shapes the characters start to end of a paragraph with the given embedding levels: runs of one level, script and
- * font, in visual order. The glyphs are placed from x = 0; advances is the width by cluster (its first character)
+ * font, in visual order. The glyphs are placed from x = 0; advances is the width by cluster (its first character), and
+ * overhangs how far the ink of a left-to-right cluster reaches past its advance (negative: how much earlier it ends)
  */
-function shapeRange(p: Paragraph, start: number, end: number, levels: ArrayLike<number>, font: (i: number) => SizedFont, size: number, features: Features): { glyphs: PlacedGlyph[], width: number, advances: Map<number, number> } {
+function shapeRange(p: Paragraph, start: number, end: number, levels: ArrayLike<number>, font: (i: number) => SizedFont, size: number, features: Features): { glyphs: PlacedGlyph[], width: number, advances: Map<number, number>, overhangs: Map<number, number> } {
     // runs: [start, end, level], characters removed by bidi rule X9 take the level before them
     const runs: Array<[number, number, number]> = [];
     let lastLevel = p.bidi.level;
@@ -460,7 +461,7 @@ function shapeRange(p: Paragraph, start: number, end: number, levels: ArrayLike<
             i = j;
         }
 
-    const glyphs: PlacedGlyph[] = [], advances = new Map<number, number>();
+    const glyphs: PlacedGlyph[] = [], advances = new Map<number, number>(), overhangs = new Map<number, number>();
     // hinted glyphs: their hinted advances, with the positioning's adjustments rounded as they add up (so that a
     // kerning split between two glyphs is rounded once)
     let x = 0, adjustment = 0;
@@ -484,9 +485,24 @@ function shapeRange(p: Paragraph, start: number, end: number, levels: ArrayLike<
             }
             advances.set(info.cluster, (advances.get(info.cluster) ?? 0) + advance);
             x += advance;
+            if (!(level & 1)) {
+                // (relative to the end of the cluster so far, which this glyph moved by its advance)
+                const before = (overhangs.get(info.cluster) ?? -Infinity) - advance, { dx } = glyphs[glyphs.length - 1];
+                overhangs.set(info.cluster, g.ink ? Math.max(before, dx + g.ink.right - advance) : before);
+            }
         }
     }
-    return { glyphs, width: x, advances };
+    return { glyphs, width: x, advances, overhangs };
+}
+
+// the right and left edges of the glyphs' ink
+function inkEdges(glyphs: PlacedGlyph[]): { extent: number, left: number } {
+    let extent = 0, left = Infinity;
+    for (const { x, dx, glyph } of glyphs) if (glyph.ink) {
+        extent = Math.max(extent, x + dx + glyph.ink.right);
+        left = Math.min(left, x + dx + glyph.ink.left);
+    }
+    return { extent, left };
 }
 
 // whitespace that hangs at the end of a line (not counted when it fits)
@@ -509,16 +525,27 @@ function layOutParagraph(p: Paragraph, layout: Layout, font: (i: number) => Size
     }
     // (characters the shaping removed belong to the cluster before them)
     starts[0] = 1;
+    // how far each cluster reaches past its advance when it ends a line: a line fits by its ink, like the width of text
+    // without a given one is measured. Right-to-left text, whose last character isn't the rightmost, by its advances
+    const reach = new Float64Array(n).fill(-Infinity);
+    for (const cluster of whole.advances.keys())
+        reach[cluster] = (rtl ? undefined : whole.overhangs.get(cluster)) ?? (isSpace(p.codepoints[cluster]) ? -Infinity : 0);
 
     // where lines can end: break opportunities (or graphemes, for char wrapping) at cluster starts
     const canBreak = (i: number): boolean => starts[i] === 1 && (layout.wrapStyle === 'char' ? p.graphemes[i] === 1 : p.breaks[i] !== Break.None);
     const ranges: Array<[number, number]> = [];
     let lineStart = 0;
+    // (a paragraph that fits as a whole is one line in any direction)
+    const mandatory = p.breaks.indexOf(Break.Mandatory, 1);
+    if ((mandatory < 0 || mandatory >= n) && inkEdges(whole.glyphs).extent <= (layout.width ?? Infinity)) {
+        ranges.push([0, n]);
+        lineStart = n;
+    }
     while (lineStart < n) {
-        let fit = -1, emergency = -1, used = 0, trailing = 0;
+        let fit = -1, emergency = -1, used = 0, right = 0;
         for (let i = lineStart; i < n; i++) {
             used += width[i];
-            trailing = isSpace(p.codepoints[i]) ? trailing + width[i] : 0;
+            right = Math.max(right, used + reach[i]);
             const end = i + 1;
             if (!starts[end]) continue;
             // mandatory breaks (line separators) end the line
@@ -526,7 +553,7 @@ function layOutParagraph(p: Paragraph, layout: Layout, font: (i: number) => Size
                 fit = end;
                 break;
             }
-            const fits = used - trailing <= (layout.width ?? Infinity);
+            const fits = right <= (layout.width ?? Infinity);
             if (!fits) break;
             if (canBreak(end)) fit = end;
             if (p.graphemes[end]) emergency = end;
@@ -550,11 +577,7 @@ function layOutParagraph(p: Paragraph, layout: Layout, font: (i: number) => Size
         const levels = lineLevels(p.bidi, start, end);
         shifted.set(levels, start);
         const { glyphs } = ranges.length === 1 ? whole : shapeRange(p, start, end, shifted, font, size, features);
-        let extent = 0, left = Infinity;
-        for (const { x, dx, glyph } of glyphs) if (glyph.ink) {
-            extent = Math.max(extent, x + dx + glyph.ink.right);
-            left = Math.min(left, x + dx + glyph.ink.left);
-        }
+        const { extent, left } = inkEdges(glyphs);
         return { glyphs, extent, start: rtl && left < Infinity ? Math.max(0, left) : 0, rtl };
     });
 }
