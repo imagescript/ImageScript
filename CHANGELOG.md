@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.20.7
+
+### Security
+
+- An SVG of 3 KB could block `Image.renderSVG()` for seconds: an `@font-face` with an unclosed `url(` followed by white space took cubic time (GHSA-4qw5-vxpg-6hf5, reported by F1Security Team HLML)
+- Other small files that made ImageScript hang or run out of memory end quickly now. They render or decode, are refused as damaged, or throw a `RangeError`:
+  - SVGs: selectors, namespaces, style sheets, gradients and patterns with many entries, and compressed SVGs embedded in them
+  - Fonts, in `renderText` and in SVGs: subroutines, composite glyphs, color glyphs, variation data and damaged tables
+  - JPEG XL: frames larger than the pixel limit, frames that aren't shown, splines and patches
+
+  An SVG that embeds a compressed SVG over the limit fails as a whole; the embedded one was left out before. SVGs with very many masks, clip paths or reused texts can still take long, 4.x has limits for those
+
 ## 3.20.6
 
 ### Fixes
