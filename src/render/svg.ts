@@ -37,7 +37,7 @@ const INHERITED = new Set(['fill', 'fill-opacity', 'fill-rule', 'stroke', 'strok
 
 // elements a switch may choose from
 // properties that aren't presentation attributes
-const CSS_ONLY = new Set(['font-kerning']);
+const CSS_ONLY = new Set(['font-kerning', 'mix-blend-mode', 'isolation', 'background-color']);
 
 // the elements of SVG 1.1 and 2 (a tref only shows the text of these)
 const SVG_ELEMENTS = new Set(['a', 'altGlyph', 'altGlyphDef', 'altGlyphItem', 'animate', 'animateColor', 'animateMotion', 'animateTransform', 'circle',
@@ -53,7 +53,11 @@ const NOT_RENDERED = new Set(['defs', 'symbol', 'clipPath', 'mask', 'marker', 'p
 const SWITCHABLE = new Set(['svg', 'g', 'a', 'switch', 'use', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'foreignObject']);
 
 const PROPERTIES = new Set([...INHERITED, 'opacity', 'display', 'clip-path', 'mask', 'stop-color', 'stop-opacity', 'transform', 'transform-origin', 'filter', 'flood-color',
-    'flood-opacity', 'lighting-color', 'text-decoration', 'baseline-shift', 'alignment-baseline']);
+    'flood-opacity', 'lighting-color', 'text-decoration', 'baseline-shift', 'alignment-baseline', 'mask-type', 'mix-blend-mode', 'isolation', 'background-color']);
+// the keywords every property takes
+const CSS_WIDE = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+// properties with names, strings or functions whose case matters
+const CASE_SENSITIVE = new Set(['font', 'font-family', 'font-variation-settings', 'transform']);
 
 interface XNode {
     name: string;
@@ -147,11 +151,11 @@ const DEFAULTS: Record<string, string> = {
     'stroke-linecap': 'butt', 'stroke-linejoin': 'miter', 'stroke-miterlimit': '4', 'stroke-dasharray': 'none', 'stroke-dashoffset': '0',
     'color': 'black', 'visibility': 'visible', 'clip-rule': 'nonzero', 'font-size': '16', 'opacity': '1', 'display': 'inline',
     'stop-color': 'black', 'stop-opacity': '1', 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none',
-    'image-rendering': 'auto', 'filter': 'none', 'flood-color': 'black', 'flood-opacity': '1', 'color-interpolation-filters': 'linearRGB',
+    'image-rendering': 'auto', 'filter': 'none', 'flood-color': 'black', 'flood-opacity': '1', 'color-interpolation-filters': 'linearrgb',
     'lighting-color': 'white', 'shape-rendering': 'auto', 'font-weight': '400', 'font-style': 'normal', 'font-stretch': 'normal',
     'font-variation-settings': 'normal', 'font-optical-sizing': 'auto',
     'font-variant': 'normal', 'text-anchor': 'start', 'letter-spacing': 'normal', 'word-spacing': 'normal', 'dominant-baseline': 'auto',
-    'writing-mode': 'lr-tb', 'text-rendering': 'auto'
+    'writing-mode': 'lr-tb', 'text-rendering': 'auto', 'font-family': '', 'font-kerning': 'auto', 'kerning': 'auto', 'paint-order': 'normal'
 };
 
 const SAMPLES = 16; // sub-scanlines per pixel
@@ -677,6 +681,18 @@ function parseSelector(selector: string): { specificity: number, match: (node: X
     return { specificity, match: node => matchAt(node, compounds.length - 1) };
 }
 
+// a property's value with its keywords, functions and units in lowercase (CSS ignores their case, the code compares with
+// lowercase ones: currentcolor), but not what's in url(...). Only the values of known properties are changed
+function lowerKeywords(name: string, value: string): string {
+    if (!/[A-Z]/.test(value)) return value;
+    if (CASE_SENSITIVE.has(name)) {
+        const lower = value.toLowerCase();
+        return CSS_WIDE.has(lower) ? lower : value;
+    }
+    if (!PROPERTIES.has(name) && name !== 'marker') return value;
+    return value.replace(/url\(([^)]*)|[a-z]+/gi, (word, url?: string) => url === undefined ? word.toLowerCase() : `url(${url}`);
+}
+
 // returns {normal: {name: value}, important: {name: value}}
 function parseDeclarations(text: string): Declarations {
     const declarations: Declarations = { normal: {}, important: {} };
@@ -706,7 +722,7 @@ function parseDeclarations(text: string): Declarations {
         let value = part.slice(colon + 1).trim();
         const important = /!\s*important\s*$/i.test(value);
         if (important) value = value.replace(/!\s*important\s*$/i, '').trim();
-        if (name && value) (important ? declarations.important : declarations.normal)[name] = value;
+        if (name && value) (important ? declarations.important : declarations.normal)[name] = lowerKeywords(name, value);
     }
 
     return declarations;
@@ -714,14 +730,15 @@ function parseDeclarations(text: string): Declarations {
 
 // rejects values that would be ignored by the cascade
 function validProperty(name: string, value: string): boolean {
+    if (CSS_WIDE.has(value)) return true;
     switch (name) {
         case 'fill': case 'stroke':
-            return value === 'none' || value === 'currentColor' || value === 'inherit' || /^context-(fill|stroke)$/.test(value)
+            return value === 'none' || value === 'currentcolor' || /^context-(fill|stroke)$/.test(value)
                 || /^url\(/.test(value) || parseColor(value) !== null;
         case 'color': case 'stop-color': case 'flood-color':
-            return value === 'currentColor' || value === 'inherit' || parseColor(value) !== null;
+            return value === 'currentcolor' || parseColor(value) !== null;
         case 'opacity': case 'fill-opacity': case 'stroke-opacity': case 'stop-opacity': case 'flood-opacity':
-            return value === 'inherit' || parseStrictNumber(value) !== null;
+            return parseStrictNumber(value) !== null;
         default:
             return true;
     }
@@ -846,7 +863,7 @@ class Document {
             const href = this.href(node)?.trim(), target = href?.startsWith('#') ? this.reference(href) : null;
             if (!target) continue;
             const inline = target.attrs.style ? parseDeclarations(target.attrs.style) : null;
-            const filter = inline?.important.filter ?? inline?.normal.filter ?? target.attrs.filter;
+            const filter = inline?.important.filter ?? inline?.normal.filter ?? lowerKeywords('filter', target.attrs.filter ?? '');
             if (filter && [...filter.matchAll(/url\(\s*['"]?#([^'")\s]+)/g)].some(m => m[1] === node.parent?.attrs.id)) this.unpaint(target, 'filter');
         }
     }
@@ -854,9 +871,9 @@ class Document {
     // like resvg: in document order, a pattern's descendant painted with the pattern itself, or a descendant of the
     // pattern it's painted with painted with the first pattern, paints nothing (instead of recursing)
     breakPatternCycles(name: string): void {
-        const paintOf = (node: XNode): string | undefined => {
+        const paintOf = (node: XNode): string => {
             const inline = node.attrs.style ? parseDeclarations(node.attrs.style) : null;
-            return inline?.important[name] ?? inline?.normal[name] ?? node.attrs[name];
+            return inline?.important[name] ?? inline?.normal[name] ?? lowerKeywords(name, node.attrs[name] ?? '');
         };
         const descendants = (node: XNode): XNode[] => {
             // (in document order: each element, then its descendants, then its next sibling; a stack instead of
@@ -900,18 +917,31 @@ class Document {
         if (node.computed && node.computedParent === parent) return node.computed;
 
         const own: Record<string, string> = {};
+        const set = (name: string, value: string): void => {
+            // (the initial origin is the center: the one at 0 0 without a transform-origin is from the browser's own style sheet)
+            if (name === 'transform-origin' && (value === 'initial' || value === 'unset')) value = '50% 50%';
+            // (there's no other style sheet to revert to, and a color of currentcolor is the parent's)
+            else if (value === 'unset' || value === 'revert') value = INHERITED.has(name) ? 'inherit' : 'initial';
+            else if (name === 'color' && value === 'currentcolor') value = 'inherit';
+            own[name] = value;
+        };
         const apply = (declarations: Record<string, string>): void => {
             for (const name in declarations) {
+                const value = declarations[name];
+                // (what the declaration overrides stays)
+                if (value === 'revert-layer') continue;
                 // (the marker shorthand only exists in CSS, not as an attribute)
-                if (name === 'marker') for (const kind of ['marker-start', 'marker-mid', 'marker-end']) own[kind] = declarations[name];
-                else if (name === 'font') Object.assign(own, fontShorthand(declarations[name]) ?? {});
-                else if (validProperty(name, declarations[name])) own[name] = declarations[name];
+                if (name === 'marker') for (const kind of ['marker-start', 'marker-mid', 'marker-end']) set(kind, value);
+                else if (name === 'font') {
+                    const font = fontShorthand(value);
+                    for (const part in font) set(part, font[part]);
+                } else if (validProperty(name, value)) set(name, value);
             }
         };
 
         const presentation: Record<string, string> = {};
         // presentation attributes are CSS values, with the spaces around them insignificant
-        for (const name in node.attrs) if (PROPERTIES.has(name) && !CSS_ONLY.has(name)) presentation[name] = node.attrs[name].trim();
+        for (const name in node.attrs) if (PROPERTIES.has(name) && !CSS_ONLY.has(name)) presentation[name] = lowerKeywords(name, node.attrs[name].trim());
         apply(presentation);
 
         const rules = this.rules.filter(rule => rule.match(node));
@@ -923,7 +953,6 @@ class Document {
 
         const style: Style = {};
         for (const name of PROPERTIES) {
-            if (name === 'transform' || name === 'transform-origin') continue;
             let value: string | undefined = own[name];
             if (value === 'inherit' || (value === undefined && INHERITED.has(name))) value = parent ? parent[name] : DEFAULTS[name];
             if (value === undefined || value === 'initial') value = DEFAULTS[name];
@@ -932,21 +961,15 @@ class Document {
 
         // font sizes in pixels (relative ones to the parent's), weights as numbers (bolder and lighter like usvg's)
         const parentSize = parent ? parseFloat(parent['font-size'] as string) : 16;
-        style['font-size'] = String(own['font-size'] !== undefined && own['font-size'] !== 'inherit' ? fontSize(own['font-size'], parentSize) : parentSize);
+        const size = own['font-size'];
+        style['font-size'] = String(size === undefined || size === 'inherit' ? parentSize : fontSize(size === 'initial' ? 'medium' : size, parentSize));
         const parentWeight = parent ? Number(parent['font-weight']) : 400, weight = own['font-weight'];
-        style['font-weight'] = String(weight === undefined || weight === 'inherit' ? parentWeight : weight === 'normal' ? 400 : weight === 'bold' ? 700
+        style['font-weight'] = String(weight === undefined || weight === 'inherit' ? parentWeight : weight === 'normal' || weight === 'initial' ? 400 : weight === 'bold' ? 700
             : weight === 'bolder' ? Math.min(900, parentWeight + (parentWeight === 400 ? 300 : 100))
                 : weight === 'lighter' ? Math.max(100, parentWeight - (parentWeight === 400 ? 200 : 100))
                     : /^[1-9]00$/.test(weight) ? Number(weight) : parentWeight);
 
-        // currentColor resolves to the color of the element using it
-        style['mask-type'] = own['mask-type'] || node.attrs['mask-type'];
-        // (only properties in CSS, not attributes)
-        style['mix-blend-mode'] = own['mix-blend-mode'];
-        style.isolation = own.isolation;
-        style['background-color'] = own['background-color'];
-        style.transform = own.transform;
-        style['transform-origin'] = own['transform-origin'];
+        // (currentcolor is kept: it resolves to the color of the element using it)
         node.computed = style;
         node.computedParent = parent;
         return style;
@@ -1084,7 +1107,7 @@ class Document {
         const y = parseLength(node.attrs.y, ctx.viewport, 16, 'y');
         const matrix = multiply(ctx.matrix, [1, 0, 0, 1, x, y]);
         // (its bounding box is that of its content, in its coordinates)
-        let content: Matrix = target.attrs.transform ? originTransform(target.attrs.transform, target.attrs['transform-origin'], ctx.viewport) : [1, 0, 0, 1, 0, 0];
+        let content: Matrix = target.attrs.transform ? originTransform(target.attrs.transform, lowerKeywords('transform-origin', target.attrs['transform-origin'] ?? ''), ctx.viewport) : [1, 0, 0, 1, 0, 0];
         const contextElement: ContextElement = { style: ctx.style as Style, matrix, viewport: ctx.viewport, bbox: () => this.groupBoundingBox(target, ctx.viewport, content), outer: ctx.contextElement };
 
         if (target.name === 'symbol' || target.name === 'svg') {
@@ -1397,9 +1420,9 @@ class Document {
         // (the scale in the document, like usvg's)
         const m = ctx.matrix, layout = this.textOf(node, ctx.style as Style, ctx.viewport, Math.sqrt(Math.hypot(m[0], m[1]) * Math.hypot(m[2], m[3])) / this.outputScale);
         if (!layout) return;
-        const crisp = (ctx.style as Style)['text-rendering'] === 'optimizeSpeed';
+        const crisp = (ctx.style as Style)['text-rendering'] === 'optimizespeed';
         const paint = (path: PathCommand[], style: Style, order: string | undefined): void => {
-            const textStyle: Style = { ...style, 'fill-rule': 'nonzero', 'paint-order': order, 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none', 'shape-rendering': crisp ? 'crispEdges' : 'auto', visibility: 'visible' };
+            const textStyle: Style = { ...style, 'fill-rule': 'nonzero', 'paint-order': order, 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none', 'shape-rendering': crisp ? 'crispedges' : 'auto', visibility: 'visible' };
             this.paintPath(path, node, { ...ctx, style: textStyle }, layout.bbox);
         };
         for (const span of layout.spans) {
@@ -1425,7 +1448,7 @@ class Document {
     renderColorGlyph(g: SpanOutput<Style>['colors'][number], style: Style, node: XNode, ctx: Context, paint: (path: PathCommand[], style: Style, order: string) => void): void {
         const font = g.face.font, tables = colorTablesOf(font);
         const m = multiply(ctx.matrix, g.matrix);
-        const fill = parseColor(style.fill === 'currentColor' ? style.color : style.fill) ?? [0, 0, 0, 1];
+        const fill = parseColor(style.fill === 'currentcolor' ? style.color : style.fill) ?? [0, 0, 0, 1];
         const foreground = (Math.round(fill[0] * 255) << 24 | Math.round(fill[1] * 255) << 16 | Math.round(fill[2] * 255) << 8 | Math.round(fill[3] * 255)) >>> 0;
         const hex = (color: number): string => '#' + color.toString(16).padStart(8, '0');
         const image = (raster: RasterImage, matrix: Matrix): void => drawRaster(ctx.layer, raster, matrix, 2);
@@ -1540,7 +1563,7 @@ class Document {
                 return;
             }
             const rendering = style['image-rendering'];
-            drawRaster(layer, raster as RasterImage, matrix, /^(optimizeSpeed|crisp-edges|pixelated)$/i.test(rendering || '') ? 0 : rendering === 'smooth' ? 1 : 2);
+            drawRaster(layer, raster as RasterImage, matrix, /^(optimizespeed|crisp-edges|pixelated)$/.test(rendering || '') ? 0 : rendering === 'smooth' ? 1 : 2);
         };
 
         // (slice overflows the rectangle, it's clipped to it)
@@ -1794,7 +1817,7 @@ class Document {
             if (!color || color === 'none') return null;
         }
 
-        const parsed = parseColor(color === 'currentColor' ? style.color : color);
+        const parsed = parseColor(color === 'currentcolor' ? style.color : color);
         if (!parsed || parsed[3] * opacity <= 0) return null;
         return solidPaint([parsed[0], parsed[1], parsed[2], parsed[3] * opacity]);
     }
@@ -1820,7 +1843,7 @@ class Document {
                 if (own.length) stops = own.map(stop => {
                     const style = this.styleOf(stop);
                     const offset = clamp01(parseStrictNumber(stop.attrs.offset) || 0);
-                    const color = parseColor(style['stop-color'] === 'currentColor' ? style.color : style['stop-color']) || [0, 0, 0, 1];
+                    const color = parseColor(style['stop-color'] === 'currentcolor' ? style.color : style['stop-color']) || [0, 0, 0, 1];
                     return { offset, color: [color[0], color[1], color[2], color[3] * clamp01(parseNumber(style['stop-opacity'], 1))] };
                 });
             }
@@ -2060,13 +2083,13 @@ class Document {
     // (only invalid references), null if they can't be applied (primitives that aren't supported)
     filtersOf(node: XNode, style: Style, viewport: Viewport): Filter[] | 'invalid' | null {
         const value = (style.filter || '').trim();
-        const items = [...value.matchAll(/url\([^)]*\)|[a-z-]+\([^)]*\)/gi)];
+        const items = functionList(value);
         // (a list that doesn't parse is ignored)
-        if (value.replace(/url\([^)]*\)|[a-z-]+\([^)]*\)/gi, '').trim()) return [];
+        if (!items) return [];
         const bbox = this.objectBoundingBox(node, viewport);
         const filters: Filter[] = [];
         let invalid = false;
-        for (const [item] of items) {
+        for (const item of items) {
             if (/^url\(/i.test(item)) {
                 const target = this.reference(item);
                 const filter = target && target.name === 'filter' ? this.filterOf(target, bbox, viewport) : 'invalid';
@@ -2158,7 +2181,7 @@ class Document {
                 do result = `result${index++}`; while (names.has(result));
             }
             const interpolation = this.styleOf(child)['color-interpolation-filters'];
-            primitives.push({ rect: region, linear: interpolation !== 'sRGB', result, kind });
+            primitives.push({ rect: region, linear: interpolation !== 'srgb', result, kind });
         }
         return primitives.length ? { rect, primitives } : 'invalid';
     }
@@ -2181,7 +2204,7 @@ class Document {
         };
         const flood = (): { color: number[], opacity: number } => {
             const style = this.styleOf(node);
-            const c = parseColor(style['flood-color'] === 'currentColor' ? style.color : style['flood-color']) || [0, 0, 0, 1];
+            const c = parseColor(style['flood-color'] === 'currentcolor' ? style.color : style['flood-color']) || [0, 0, 0, 1];
             return { color: [Math.round(c[0] * 255), Math.round(c[1] * 255), Math.round(c[2] * 255)], opacity: c[3] * clamp01(parseNumber(style['flood-opacity'], 1)) };
         };
 
@@ -2267,7 +2290,7 @@ class Document {
                         exponent: e !== null && e > 0 ? e : 1, cone: parsePlainNumber(source.attrs.limitingConeAngle) };
                 }
                 const style = this.styleOf(node), value = style['lighting-color'];
-                const c = (value === 'currentColor' ? parseColor(style.color) : parseColor(value)) || [1, 1, 1, 1];
+                const c = (value === 'currentcolor' ? parseColor(style.color) : parseColor(value)) || [1, 1, 1, 1];
                 return { type: 'lighting', specular, input: input('in'), surfaceScale: number('surfaceScale', 1),
                     constant: number(specular ? 'specularConstant' : 'diffuseConstant', 1), exponent, color: [Math.round(c[0] * 255), Math.round(c[1] * 255), Math.round(c[2] * 255)], light };
             }
@@ -2330,9 +2353,7 @@ class Document {
 
     // a filter function as a filter of one primitive, like usvg's ('invalid' drops the whole list, null skips it)
     filterFunction(item: string, style: Style, bbox: BBox | null, viewport: Viewport): Filter | 'invalid' | null {
-        const m = /^([a-z-]+)\(([^)]*)\)$/i.exec(item);
-        if (!m) return 'invalid';
-        const name = m[1].toLowerCase(), args = m[2].trim();
+        const open = item.indexOf('('), name = item.slice(0, open), args = item.slice(open + 1, -1).trim();
         const amount = (fallback: number): number | null => {
             if (!args) return fallback;
             const v = /%$/.test(args) ? parseStrictNumber(args.slice(0, -1)) : parseStrictNumber(args);
@@ -2341,20 +2362,21 @@ class Document {
         };
         // (lengths, not percentages, relative to the element's font size)
         const fontSize = parseNumber(style['font-size'], 16);
-        const length = (v: string): number => /%$/.test(v) ? NaN : parseLength(v, viewport, fontSize, 'x');
+        const length = (v: string): number => /%$/.test(v) || !LENGTH.test(v) ? NaN : parseLength(v, viewport, fontSize, 'x');
         let kind: Kind;
         if (name === 'blur') {
             const d = args ? length(args) : 0;
             if (!(d >= 0)) return 'invalid';
             kind = { type: 'blur', input: 'SourceGraphic', sx: d, sy: d };
         } else if (name === 'drop-shadow') {
-            if (args.includes(',') && !/\([^)]*,/.test(args)) return 'invalid';
-            const parts = args.match(/[a-z]+\([^)]*\)|#[0-9a-f]+|[^\s]+/gi) || [];
+            // (commas only separate the components of a color)
+            if (args.replace(/\([^()]*\)/g, '').includes(',')) return 'invalid';
+            const parts = args.match(/(?:[^\s()]|\([^()]*\))+|[()]/g) || [];
             const lengths: number[] = [];
             let color = null;
             for (const part of parts) {
-                const c = part === 'currentColor' ? parseColor(style.color) : parseColor(part);
-                if (c && !/^[+-]?[\d.]/.test(part)) color = c;
+                const c = part === 'currentcolor' ? parseColor(style.color) : parseColor(part);
+                if (c && !c.some(isNaN)) color = c;
                 else lengths.push(length(part));
             }
             if (lengths.length < 2 || lengths.length > 3 || lengths.some(l => !isFinite(l))) return 'invalid';
@@ -3172,7 +3194,7 @@ const scratch = (() => {
  */
 // shapes rendered without antialiasing: pixels are covered or not
 function crisp(coverage: Coverage, style: Style): Coverage {
-    if (style['shape-rendering'] !== 'crispEdges' && style['shape-rendering'] !== 'optimizeSpeed') return coverage;
+    if (style['shape-rendering'] !== 'crispedges' && style['shape-rendering'] !== 'optimizespeed') return coverage;
     const { data } = coverage;
     for (let i = 0; i < data.length; i++) data[i] = data[i] >= 0.5 ? 1 : 0;
     return coverage;
@@ -4015,10 +4037,14 @@ function parseTransform(value: string): Matrix {
 // ignored line height) and families; null if invalid
 function fontShorthand(value: string): Record<string, string> | null {
     const out: Record<string, string> = { 'font-style': 'normal', 'font-variant': 'normal', 'font-weight': 'normal', 'font-stretch': 'normal', 'font-kerning': 'auto' };
+    if (CSS_WIDE.has(value)) {
+        for (const name of [...Object.keys(out), 'font-size', 'font-family']) out[name] = value;
+        return out;
+    }
     const tokens = value.trim().split(/\s+/);
     let i = 0;
     for (; i < tokens.length; i++) {
-        const t = tokens[i];
+        const t = tokens[i].toLowerCase();
         if (t === 'normal') continue;
         if (t === 'italic' || t === 'oblique') out['font-style'] = t;
         else if (t === 'small-caps') out['font-variant'] = t;
@@ -4026,7 +4052,7 @@ function fontShorthand(value: string): Record<string, string> | null {
         else if (/^(ultra|extra|semi)?-?(condensed|expanded)$/.test(t)) out['font-stretch'] = t;
         else break;
     }
-    const size = tokens[i]?.split('/')[0];
+    const size = tokens[i]?.split('/')[0].toLowerCase();
     const family = tokens.slice(i + 1).join(' ');
     if (!size || !family || !(LENGTH.test(size) || /^(xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/.test(size))) return null;
     out['font-size'] = size;
@@ -4059,7 +4085,7 @@ function embeddedFonts(css: string): FontFace[] {
         const family = parseFontFamilies(d['font-family'] ?? '')[0];
         const weight = d['font-weight'] === 'bold' ? 700 : /^\d+$/.test(d['font-weight'] ?? '') ? Number(d['font-weight']) : 400;
         const style = d['font-style'] === 'italic' || d['font-style'] === 'oblique' ? d['font-style'] as FontStyle : 'normal';
-        if (family) for (const [, , url] of (d.src ?? '').matchAll(/url\(\s*(['"]?)([^'")]*)\1\s*\)/g)) {
+        if (family) for (const [, , url] of (d.src ?? '').matchAll(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi)) {
             const uri = dataURI(url);
             if (!uri) continue;
             const face = fontFace(uri.data, { family, weight, style });
@@ -4072,6 +4098,26 @@ function embeddedFonts(css: string): FontFace[] {
         at = next < 0 ? -1 : end + 1 + next;
     }
     return faces;
+}
+
+// the functions of a list like 'url(#id) drop-shadow(1px 1px rgb(0, 0, 255))', null if there's anything else in it or one
+// isn't closed. Scanned once, nested parentheses are counted (a url ends at the first closing one)
+function functionList(value: string): string[] | null {
+    const items: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+        if (/\s/.test(value[i])) continue;
+        const start = i;
+        while (i < value.length && /[a-z-]/.test(value[i])) i++;
+        if (i === start || value[i] !== '(') return null;
+        if (value.slice(start, i) === 'url') i = value.indexOf(')', i);
+        else for (let depth = 0; i < value.length; i++) {
+            if (value[i] === '(') depth++;
+            else if (value[i] === ')' && !--depth) break;
+        }
+        if (i < 0 || i >= value.length) return null;
+        items.push(value.slice(start, i + 1));
+    }
+    return items;
 }
 
 // an element's transform around its transform-origin
@@ -4115,12 +4161,12 @@ function paintOrder(value: string | undefined): ('fill' | 'stroke' | 'markers')[
 // whether an element's content isn't clipped to its viewport (inherit takes the parent's value: by default hidden for
 // elements establishing viewports except the root, visible for others)
 function overflowVisible(node: XNode): boolean {
-    let value = node.attrs.overflow?.trim();
+    let value = node.attrs.overflow?.trim().toLowerCase();
     for (let p = node.parent; value === 'inherit'; p = p.parent) {
         if (!p || p.name === '#root') return true;
-        value = p.attrs.overflow?.trim() ?? (/^(svg|symbol|marker|pattern)$/.test(p.name) && p.parent && p.parent.name !== '#root' ? 'hidden' : 'visible');
+        value = p.attrs.overflow?.trim().toLowerCase() ?? (/^(svg|symbol|marker|pattern)$/.test(p.name) && p.parent && p.parent.name !== '#root' ? 'hidden' : 'visible');
     }
-    return value === 'visible' || value === 'auto';
+    return value === 'visible' || value === 'auto' || value === 'initial' || value === 'unset';
 }
 
 function parseViewBox(value: string | undefined): number[] | null {
@@ -4236,7 +4282,9 @@ function parseColor(value: string | undefined): Color | null {
             return [channel(parts[0]), channel(parts[1]), channel(parts[2]), alpha];
         }
 
-        const h = (((parseFloat(parts[0]) % 360) + 360) % 360) / 360;
+        // (a hue without a unit is in degrees)
+        const angle = /(turn|rad)$/.test(parts[0]) ? parseAngleStrict(parts[0]) ?? NaN : parseFloat(parts[0]);
+        const h = (((angle % 360) + 360) % 360) / 360;
         const s = clamp01(parseFloat(parts[1]) / 100), l = clamp01(parseFloat(parts[2]) / 100);
         const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
         const hue = (t: number): number => {

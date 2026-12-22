@@ -9,6 +9,7 @@
 - `Image.renderText` wraps lines by their visible width, as the width of text without a `width` is measured: text given its own width stays on its lines instead of breaking into one more. At other widths, a line can hold a word more where it fits, or one less where its last letter was cut off at the edge
 - TIFFs with JPEG compression decode correctly when they have separate planes (only the first one was read, as gray), alpha or other extra samples (RGBA was read as CMYK) or inverted gray (WhiteIsZero)
 - Palette TIFFs whose color map holds 8-bit values no longer decode to black
+- SVGs: `drop-shadow()` takes colors like `rgb(0, 0, 255)` (the whole filter was left out), `initial`, `unset` and `revert` work for fills, colors, opacities and the other properties, `hsl()` hues can be in `turn`, `grad` and `rad`, and CSS keywords are read in any letter case (`currentcolor`, `NONE`)
 
 ## 4.4.2
 
