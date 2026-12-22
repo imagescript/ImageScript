@@ -253,6 +253,16 @@ export class Font {
     i32(o: number): number { return this.view.getInt32(o); }
 
     /**
+     * A count read from the font (`what` is the table it is in, for the error), checked against the font: it can't be
+     * more than the records of `size` bytes that fit after `start`. Counts of damaged fonts can be up to 2^32 - 1, which
+     * made searches over them endless and lists of them run out of memory
+     */
+    count(count: number, start: number, size: number, what: string): number {
+        if (start + count * size > this.data.length) throw new Error(`Font: damaged ${what}`);
+        return count;
+    }
+
+    /**
      * @param {number} codepoint
      * @return {number} glyph index, 0 (.notdef) if the font has no glyph for it
      */
@@ -673,7 +683,7 @@ function parseCmap(font: Font, offset: number): (codepoint: number) => number {
             // binary search over segment end codes
             let lo = 0, hi = segments - 1;
             while (lo < hi) {
-                const mid = lo + hi >> 1;
+                const mid = lo + hi >>> 1;
                 if (font.u16(ends + mid * 2) < c) lo = mid + 1;
                 else hi = mid;
             }
@@ -689,11 +699,11 @@ function parseCmap(font: Font, offset: number): (codepoint: number) => number {
             return glyph ? glyph + delta & 0xffff : 0;
         };
     } else {
-        const groups = font.u32(table + 12);
+        const groups = font.count(font.u32(table + 12), table + 16, 12, 'cmap table');
         lookup = (c: number): number => {
             let lo = 0, hi = groups - 1;
             while (lo <= hi) {
-                const mid = lo + hi >> 1;
+                const mid = lo + hi >>> 1;
                 const group = table + 16 + mid * 12;
                 if (c < font.u32(group)) hi = mid - 1;
                 else if (c > font.u32(group + 4)) lo = mid + 1;
@@ -720,20 +730,20 @@ function parseVariations(font: Font, offset: number): ((codepoint: number, selec
     }
     if (table < 0) return null;
     const u24 = (o: number): number => font.u8(o) << 16 | font.u16(o + 1);
-    const records = font.u32(table + 6);
+    const records = font.count(font.u32(table + 6), table + 10, 11, 'cmap table');
     return (codepoint, selector) => {
         let lo = 0, hi = records - 1;
         while (lo <= hi) {
-            const mid = lo + hi >> 1, record = table + 10 + mid * 11, vs = u24(record);
+            const mid = lo + hi >>> 1, record = table + 10 + mid * 11, vs = u24(record);
             if (vs < selector) lo = mid + 1;
             else if (vs > selector) hi = mid - 1;
             else {
                 const defaults = font.u32(record + 3), others = font.u32(record + 7);
                 if (others) {
                     const o = table + others;
-                    let l = 0, h = font.u32(o) - 1;
+                    let l = 0, h = font.count(font.u32(o), o + 4, 5, 'cmap table') - 1;
                     while (l <= h) {
-                        const m = l + h >> 1, u = u24(o + 4 + m * 5);
+                        const m = l + h >>> 1, u = u24(o + 4 + m * 5);
                         if (u < codepoint) l = m + 1;
                         else if (u > codepoint) h = m - 1;
                         else return font.u16(o + 4 + m * 5 + 3);
@@ -741,9 +751,9 @@ function parseVariations(font: Font, offset: number): ((codepoint: number, selec
                 }
                 if (defaults) {
                     const o = table + defaults;
-                    let l = 0, h = font.u32(o) - 1;
+                    let l = 0, h = font.count(font.u32(o), o + 4, 4, 'cmap table') - 1;
                     while (l <= h) {
-                        const m = l + h >> 1, start = u24(o + 4 + m * 4);
+                        const m = l + h >>> 1, start = u24(o + 4 + m * 4);
                         if (codepoint < start) h = m - 1;
                         else if (codepoint > start + font.u8(o + 4 + m * 4 + 3)) l = m + 1;
                         else return -1;
@@ -767,7 +777,7 @@ export function parseCoverage(font: Font, table: number): (glyph: number) => num
     return glyph => {
         let lo = 0, hi = count - 1;
         while (lo <= hi) {
-            const mid = lo + hi >> 1;
+            const mid = lo + hi >>> 1;
             if (format === 1) {
                 const value = font.u16(table + 4 + mid * 2);
                 if (value < glyph) lo = mid + 1;
@@ -796,7 +806,7 @@ export function parseClassDef(font: Font, table: number): (glyph: number) => num
     return glyph => {
         let lo = 0, hi = count - 1;
         while (lo <= hi) {
-            const mid = lo + hi >> 1;
+            const mid = lo + hi >>> 1;
             const range = table + 4 + mid * 6;
             if (font.u16(range + 2) < glyph) lo = mid + 1;
             else if (font.u16(range) > glyph) hi = mid - 1;
@@ -829,7 +839,7 @@ function parseKern(font: Font, kern: number): ((left: number, right: number) => 
         for (const { pairs, start } of tables) {
             let lo = 0, hi = pairs - 1;
             while (lo <= hi) {
-                const mid = lo + hi >> 1;
+                const mid = lo + hi >>> 1;
                 const pair = start + mid * 6;
                 const value = font.u32(pair);
                 if (value < key) lo = mid + 1;
@@ -950,6 +960,8 @@ function parseDict(bytes: Uint8Array): Dict {
         } else if (b0 === 30) {
             let s = '';
             for (let done = false; !done;) {
+                // (a number that runs past the dict has no terminator: it can't be read)
+                if (i >= bytes.length) throw new Error('Font: damaged CFF dict (a real number without its end)');
                 const byte = bytes[i++];
                 for (const nibble of [byte >> 4, byte & 15]) {
                     if (nibble === 15) {
