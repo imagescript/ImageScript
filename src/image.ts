@@ -29,7 +29,7 @@ import { encode as utf8 } from './util/utf8.ts';
 import { resample, BOX, TRIANGLE, CUBIC, type Region } from './util/resample.ts';
 import { gaussianBlur, boxBlurRGBA, premultiply, unpremultiply } from './util/blur.ts';
 import { Colors, wrapHue, hue2rgb } from './colors.ts';
-import { allocate, scaleFactor, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
+import { allocate, scaleFactor, scaledSide, instance, shown, isOptions, checkOptions, finite, nonNegative, atLeast, positive, pixels, coordinate, cropBounds, unitInterval, oneOf, pixelLimit, checkThreads, gainMapEmbed, sizeHint, boolean, color as checkColor, quality as checkQuality, effort as checkEffort, compressionLevel } from './util/options.ts';
 import { orientPixels } from './util/orient.ts';
 import { MAX_PIXELS, LimitError, decoding, checkGrowth, checkFormatSize } from './util/limits.ts';
 import { GainMap } from './gainmap.ts';
@@ -1276,7 +1276,7 @@ export class Image {
     protected __scale__(factor: number, mode: ResizeMode = 'bilinear'): Image {
         if (factor === 1) return this;
         // (a side doesn't shrink below one pixel, like resize({ width }) keeping the aspect ratio)
-        const size = (side: number): number => factor > 0 ? Math.max(1, side * factor) : side * factor;
+        const size = (side: number): number => factor > 0 ? Math.max(1, scaledSide(side, factor)) : side * factor;
         return this.__resize__(size(this.width), size(this.height), mode);
     }
 

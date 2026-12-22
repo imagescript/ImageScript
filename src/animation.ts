@@ -12,7 +12,7 @@ import { ImageType } from './image-type.ts';
 import { optimize, OptimizeOptions, OptimizedFrame, Compositor } from './util/optimize.ts';
 import { paletteOptions } from './codecs/quantize.ts';
 import { resolveMetadata, pngText, exifData, gifComments } from './metadata.ts';
-import { shown, scaleFactor, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, sizeHint, boolean, color as checkColor } from './util/options.ts';
+import { shown, scaleFactor, scaledSide, checkOptions, oneOf, pixelLimit, checkThreads, pixels, canvasSize, cropBounds, compressionLevel, loopCount, toPlays, fromPlays, fitLoops, fitDuration, maxDuration, sizeHint, boolean, color as checkColor } from './util/options.ts';
 import { MAX_PIXELS, decoding, checkPixels, checkFormatSize } from './util/limits.ts';
 import { AnimationEncoder, webpFrame } from './animation-encoder.ts';
 import { describe } from './util/inspect.ts';
@@ -409,7 +409,7 @@ export class Animation {
     scale(factor: number, options?: ResizeOptions): this {
         scaleFactor(factor, this.width, this.height);
         // (a side doesn't shrink below one pixel, like Image.scale())
-        return this.resize(Math.max(1, this.width * factor), Math.max(1, this.height * factor), options);
+        return this.resize(Math.max(1, scaledSide(this.width, factor)), Math.max(1, scaledSide(this.height, factor)), options);
     }
 
     /**

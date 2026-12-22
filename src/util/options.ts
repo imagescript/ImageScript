@@ -161,6 +161,15 @@ export function scaleFactor(factor: number, width: number, height: number): numb
     return factor;
 }
 
+/**
+ * A side scaled by a factor. Products that come out just below a whole number only by floating point error are that
+ * number (100 * 0.29 is 28.999999999999996, which lost a pixel when truncated)
+ */
+export function scaledSide(side: number, factor: number): number {
+    const scaled = side * factor, whole = Math.round(scaled);
+    return whole > scaled && whole - scaled < whole * 1e-12 ? whole : scaled;
+}
+
 export function nonNegative(value: number, name: string): number {
     finite(value, name);
     if (value < 0) throw new RangeError(`${name} must be 0 or more, not ${value}`);
