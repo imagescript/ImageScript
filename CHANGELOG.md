@@ -5,6 +5,7 @@
 ### Fixes
 
 - `scale()` of images, frames and animations no longer loses a pixel to floating point error: 100 pixels scaled by 0.29 are 29 pixels, not 28, and by 1.15 they are 115, not 114
+- `Image.renderText` draws a tab as a space instead of the font's missing-glyph box
 
 ## 4.4.2
 

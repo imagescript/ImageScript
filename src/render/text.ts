@@ -373,7 +373,10 @@ interface Paragraph {
  * before an emoji variation selector and others before a text one
  */
 function analyze(text: string, count: number, font: (i: number) => SizedFont): Paragraph {
-    const codepoints = Array.from(text, char => char.codePointAt(0) as number);
+    // (a tab is drawn as a space: fonts rarely have a glyph for it, and the missing-glyph box showed. It keeps its own
+    // bidirectional class and line breaks)
+    const characters = Array.from(text, char => char.codePointAt(0) as number);
+    const codepoints = characters.map(c => c === 0x09 ? 0x20 : c);
     const n = codepoints.length;
     const has = (f: SizedFont, codepoint: number): boolean => f.font.glyphIndex(codepoint) !== 0;
     const isColor = (f: SizedFont, codepoint: number): boolean => {
@@ -412,9 +415,9 @@ function analyze(text: string, count: number, font: (i: number) => SizedFont): P
 
     return {
         codepoints, fontOf, graphemes,
-        bidi: resolve(codepoints.map(classOf), codepoints),
+        bidi: resolve(characters.map(classOf), characters),
         scripts: scripts(codepoints),
-        breaks: lineBreaks(codepoints),
+        breaks: lineBreaks(characters),
     };
 }
 
