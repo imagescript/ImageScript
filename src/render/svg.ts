@@ -21,9 +21,10 @@ import { Matrix, multiply, invert } from '../util/matrix.ts';
 import { BLEND_MODES, blendPixel } from './blend.ts';
 import { FontFace, FontStyle, fontFace, givenFontFace, damaged, layOutText, parseFontFamilies, parseVariationSettings, pathLength, placeOutline, colorTablesOf, TextInput, ChunkInput, SpanInput, TextOutput, SpanOutput, Baseline } from './svg-text.ts';
 import { rasterizeGlyph } from './text.ts';
-import { renderPaintGlyph } from './colr.ts';
+import { PaintGlyphs, renderPaintGlyph } from './colr.ts';
+import { newFontWork, useFontWork, chargeFont } from './work.ts';
 import { decodeSync as decodePNG } from '../codecs/png.ts';
-import { bitmapPixels, MAX_BITMAP_GLYPH_PIXELS } from './color.ts';
+import { bitmapPixels, LAYER_WORK, MAX_BITMAP_GLYPH_PIXELS } from './color.ts';
 import { MAX_PIXELS, LimitError } from '../util/limits.ts';
 
 const UNSUPPORTED = new Set(['filter', 'pattern', 'marker', 'foreignObject', 'script', 'style', 'title', 'desc', 'metadata',
@@ -218,6 +219,8 @@ export function render(source: string | Uint8Array, mode: 'scale' | 'width' | 'h
     }
     // (a nested render, of an SVG embedded as an image, shares the allowance: the outer paths stay kept meanwhile)
     if (!previousPaths) cachedCommands = 0;
+    const previousFontWork = previousPaths ? null : useFontWork(newFontWork(outWidth * outHeight)), previousPaints = paintGlyphs;
+    paintGlyphs ??= { rasters: new WeakMap(), pixels: 0 };
     try {
         const canvas = new Layer(outWidth, outHeight);
         // (a transform on the root element (SVG 2) applies before the viewBox mapping)
@@ -233,6 +236,8 @@ export function render(source: string | Uint8Array, mode: 'scale' | 'width' | 'h
         decodedBitmaps = previousBitmaps;
         if (!previousBitmaps) decodedBitmapPixels = previousBitmapPixels;
         cachedCommands = previousCached;
+        if (!previousPaths) useFontWork(previousFontWork);
+        paintGlyphs = previousPaints;
     }
 }
 
@@ -1455,18 +1460,17 @@ class Document {
 
         if (g.kind === 'layers') {
             for (const layer of tables.layers?.(g.glyph) ?? []) {
-                const path: PathCommand[] = [];
-                placeOutline(path, font.outline(layer.glyph), g.matrix);
+                const path: PathCommand[] = [], outline = font.outline(layer.glyph);
+                chargeFont(LAYER_WORK + 8 * outline.length);
+                placeOutline(path, outline, g.matrix);
                 paint(path, { ...style, fill: hex(layer.color ?? foreground), 'fill-opacity': '1', stroke: 'none' }, 'normal');
             }
         } else if (g.kind === 'paint' && tables.paints) {
             const s = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
             if (!(s > 0)) return;
-            const bitmap = renderPaintGlyph(font, tables.paints, g.glyph, s, 0, foreground, glyph => font.outline(glyph), (path, clip) => rasterizeGlyph(path, 1, 0, clip));
+            const bitmap = paintGlyphRaster(font, tables.paints, g.glyph, s, foreground);
             if (!bitmap) return;
-            const premultiplied = new Float32Array(bitmap.data.length);
-            for (let i = 0; i < premultiplied.length; i++) premultiplied[i] = bitmap.data[i] / 255;
-            image({ width: bitmap.width, height: bitmap.height, pixels: bitmap.data, premultiplied }, multiply(m, [1 / s, 0, 0, -1 / s, bitmap.left / s, bitmap.top / s]));
+            image(bitmap.image, multiply(m, [1 / s, 0, 0, -1 / s, bitmap.left / s, bitmap.top / s]));
         } else if (g.kind === 'bitmap') {
             // (from the strike for the size in pixels)
             const s = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
@@ -1480,7 +1484,9 @@ class Document {
             // (like usvg)
             if (font.tables.sbix && !font.tables.CBDT) {
                 let xMin = Infinity, yMin = Infinity;
-                for (const c of font.outline(g.glyph)) for (let i = 1; i + 1 < c.length; i += 2) {
+                const outline = font.outline(g.glyph);
+                chargeFont(4 * outline.length);
+                for (const c of outline) for (let i = 1; i + 1 < c.length; i += 2) {
                     xMin = Math.min(xMin, c[i] as number);
                     yMin = Math.min(yMin, c[i + 1] as number);
                 }
@@ -3520,6 +3526,35 @@ function decodedBitmap(png: Uint8Array): RasterImage | null {
 }
 const MAX_CACHED_COMMANDS = 2 ** 20;
 
+/** a COLR version 1 glyph drawn, and its place (see renderPaintGlyph()) */
+interface PaintGlyphRaster { image: RasterImage, left: number, top: number }
+// the ones drawn in the render that runs, by font, then glyph, scale and text color (null: nothing to draw), and their
+// pixels: a glyph is drawn once, not for each time it's in a text
+let paintGlyphs: { rasters: WeakMap<Font, Map<string, PaintGlyphRaster | null>>, pixels: number } | null = null;
+// the most pixels of them that are kept (20 bytes each, some 40 MB)
+const MAX_KEPT_PAINT_PIXELS = 2 ** 21;
+
+function paintGlyphRaster(font: Font, paints: PaintGlyphs, glyph: number, scale: number, foreground: number): PaintGlyphRaster | null {
+    const key = `${glyph}:${scale}:${foreground}`;
+    let kept = paintGlyphs?.rasters.get(font);
+    const cached = kept?.get(key);
+    if (cached !== undefined) return cached;
+    const bitmap = renderPaintGlyph(font, paints, glyph, scale, 0, foreground, g => font.outline(g), (path, clip) => rasterizeGlyph(path, 1, 0, clip));
+    let made: PaintGlyphRaster | null = null;
+    if (bitmap) {
+        const premultiplied = new Float32Array(bitmap.data.length);
+        for (let i = 0; i < premultiplied.length; i++) premultiplied[i] = bitmap.data[i] / 255;
+        made = { image: { width: bitmap.width, height: bitmap.height, pixels: bitmap.data, premultiplied }, left: bitmap.left, top: bitmap.top };
+    }
+    const pixels = bitmap ? bitmap.width * bitmap.height : 0;
+    if (paintGlyphs && paintGlyphs.pixels + pixels <= MAX_KEPT_PAINT_PIXELS) {
+        paintGlyphs.pixels += pixels;
+        if (!kept) paintGlyphs.rasters.set(font, kept = new Map<string, PaintGlyphRaster | null>());
+        kept.set(key, made);
+    }
+    return made;
+}
+
 /** counts the points of one path against the render's budget and the limit of a path */
 function pointCounter(): (points: number) => void {
     let pathPoints = 0;
@@ -4074,9 +4109,14 @@ function fontSize(value: string, parent: number): number {
     return match[2] === '%' ? n * parent / 100 : match[2] === 'em' ? n * parent : match[2] === 'ex' ? n * parent / 2 : parseLength(v, null, parent);
 }
 
+// the most bytes the WOFF fonts of a document may decompress to (the largest fonts, of all CJK glyphs, have some 30 MB)
+const MAX_FONT_BYTES = 2 ** 28;
+
 // the fonts of @font-face rules: TrueType, OpenType and WOFF ones in data: URIs, with their family, weight and style
 function embeddedFonts(css: string): FontFace[] {
     const faces: FontFace[] = [];
+    // (what WOFFs decompress to, in all: each can be 1000 times its size)
+    let expanded = 0;
     css = stripComments(css);
     for (let at = css.search(/@font-face\s*\{/i); at >= 0;) {
         const open = css.indexOf('{', at), end = blockEnd(css, open);
@@ -4090,6 +4130,8 @@ function embeddedFonts(css: string): FontFace[] {
             if (!uri) continue;
             const face = fontFace(uri.data, { family, weight, style });
             if (face) {
+                if ((expanded += Math.max(0, face.font.data.length - uri.data.length)) > MAX_FONT_BYTES)
+                    throw new LimitError(`SVG too complex: its fonts decompress to more than ${MAX_FONT_BYTES} bytes`);
                 faces.push(face);
                 break;
             }

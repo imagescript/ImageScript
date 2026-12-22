@@ -15,6 +15,7 @@ import { GDEF, LayoutTable, MapBuilder, OTMap, FeatureFlags, LookupFlag, ApplyCo
 import { generalCategory as gcTable, combiningClass as cccTable, script as scriptTable, extendedPictographic, decompositions as decompositionData } from './unicode-data.ts';
 import { value, valueIndex, varints } from './unicode.ts';
 import { mirror } from './bidi.ts';
+import { allowCharacters } from './work.ts';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // unicode functions (hb-unicode)
@@ -753,6 +754,7 @@ function kernTable(plan: Plan, buffer: Buffer): void {
         }
         idx = it.idx;
     }
+    c.flush();
 }
 
 // fallback mark positioning by combining class (without GPOS)
@@ -982,6 +984,7 @@ export function shapeRun(font: ShapeFont, codepoints: ArrayLike<number>, script:
     }
     buffer.limit();
     if (!buffer.len) return [];
+    allowCharacters(buffer.len);
 
     const plan = font.plan(script, direction, features);
     const targetDirection = buffer.direction;

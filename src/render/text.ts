@@ -5,7 +5,7 @@
 
 import { Font, PathCommand } from './font.ts';
 import { Hinter } from './hinting.ts';
-import { ColorLayer, BitmapGlyph, parseColorLayers, parseBitmaps, bitmapPixels, MAX_BITMAP_GLYPH_PIXELS } from './color.ts';
+import { ColorLayer, BitmapGlyph, parseColorLayers, parseBitmaps, bitmapPixels, LAYER_WORK, MAX_BITMAP_GLYPH_PIXELS } from './color.ts';
 import { Direction } from './buffer.ts';
 import { ShapeFont, shapeFont, shapeRun, isDefaultIgnorableCodepoint, Features } from './shape.ts';
 import { shown } from '../util/options.ts';
@@ -14,6 +14,7 @@ import { classOf, resolve, lineLevels, Paragraph as BidiParagraph } from './bidi
 import { lineBreaks, Break } from './linebreak.ts';
 import { graphemeBoundaries, scripts } from './segment.ts';
 import { PaintGlyphs, parsePaintGlyphs, paintExtent, renderPaintGlyph } from './colr.ts';
+import { FontWork, newFontWork, addPixels, useFontWork, allowFont, chargeFont } from './work.ts';
 import { decode as decodePNG } from '../codecs/png.ts';
 import { resample, TRIANGLE } from '../util/resample.ts';
 import { MAX_PIXELS, LimitError } from '../util/limits.ts';
@@ -109,6 +110,10 @@ const colorTables = new WeakMap<Font, { layers: ((glyph: number) => ColorLayer[]
 // sizes (and hinting) per font, a few of them
 const sizes = new WeakMap<Font, Map<string, SizedFont>>();
 const SIZES = 16;
+// the path commands of the glyphs a font's sizes hold (hinted glyphs have outlines of their own for each size): 2^19, some
+// 80 MB, and 2 a byte of the font. Above it they are dropped before the next render
+const MAX_PATHS = 2 ** 19, PATHS_PER_BYTE = 2;
+const heldPaths = new WeakMap<Font, number>();
 
 export function loadFont(data: Uint8Array): Font {
     let regions = fonts.get(data.buffer);
@@ -139,9 +144,16 @@ export function axisValues(variations: Record<string, number | boolean>): Record
 
 function sizedFont(data: Uint8Array, size: number, hinting: boolean, variations: Record<string, number>): SizedFont {
     // (a variable font's instance: the optical size the font size unless given, like browsers' font-optical-sizing)
-    const font = loadFont(data).withVariations({ opsz: size, ...variations });
+    const loaded = loadFont(data);
+    allowFont(loaded, loaded.size);
+    const font = loaded.withVariations({ opsz: size, ...variations });
     let bySize = sizes.get(font);
     if (!bySize) sizes.set(font, bySize = new Map<string, SizedFont>());
+    if ((heldPaths.get(font) ?? 0) > MAX_PATHS + PATHS_PER_BYTE * font.size) {
+        bySize.clear();
+        keptBytes.delete(font);
+        heldPaths.delete(font);
+    }
     const key = `${size}:${hinting}`;
     let sized = bySize.get(key);
     if (sized) return sized;
@@ -159,6 +171,7 @@ function sizedFont(data: Uint8Array, size: number, hinting: boolean, variations:
     if (bySize.size >= SIZES) {
         bySize.clear();
         keptBytes.delete(font);
+        heldPaths.delete(font);
     }
     bySize.set(key, sized = { font, scale: size / font.unitsPerEm, hinter, layers: shared.layers, bitmaps: parseBitmaps(font, size), paints: shared.paints, shaping: shapeFont(font), glyphs: new Map() });
     return sized;
@@ -185,14 +198,15 @@ function glyphOf(f: SizedFont, index: number, size: number): Glyph {
         g.ink = { left: bitmap.left * s, right: (bitmap.left + bitmap.width) * s };
     } else if (layers) {
         g.color = { layers };
-        g.ink = inkExtent(layers.flatMap(layer => font.outline(layer.glyph)), scale);
+        g.ink = inkExtent(layers.map(layer => font.outline(layer.glyph)), scale);
     } else {
         const hinted = hinter && hinter.glyph(index, size);
-        if (hinted) Object.assign(g, { path: hinted.path, scale: 1, advance: hinted.advance, ink: inkExtent(hinted.path, 1) });
+        if (hinted) Object.assign(g, { path: hinted.path, scale: 1, advance: hinted.advance, ink: inkExtent([hinted.path], 1) });
         else {
             g.path = font.outline(index);
-            g.ink = inkExtent(g.path, scale);
+            g.ink = inkExtent([g.path], scale);
         }
+        heldPaths.set(font, (heldPaths.get(font) ?? 0) + g.path.length);
     }
     f.glyphs.set(index, g);
     return g;
@@ -218,15 +232,20 @@ function glyphOf(f: SizedFont, index: number, size: number): Glyph {
  */
 export async function render(fonts: Uint8Array[], size: number, text: string, layout: Layout, hinting = false, foreground = 0xffffffff, features: Features = [], variations: Record<string, number> = {}, maxPixels = MAX_PIXELS, pad = 0): Promise<{ width: number, height: number, coverage: Uint8Array, color: Uint8ClampedArray | null }> {
     // reading past the end of damaged or truncated font data throws a RangeError
+    const work = newFontWork();
     try {
-        return await layOut(fonts, size, text, layout, hinting, foreground, features, variations, maxPixels, pad);
+        return await layOut(fonts, size, text, layout, hinting, foreground, features, variations, maxPixels, pad, work);
     } catch (err) {
         if (err instanceof RangeError && !(err instanceof LimitError)) throw new Error('Font: damaged or truncated font data', { cause: err });
         throw err;
+    } finally {
+        useFontWork(null);
     }
 }
 
-async function layOut(fonts: Uint8Array[], size: number, text: string, layout: Layout, hinting: boolean, foreground: number, features: Features, variations: Record<string, number>, maxPixels: number, pad: number): Promise<{ width: number, height: number, coverage: Uint8Array, color: Uint8ClampedArray | null }> {
+async function layOut(fonts: Uint8Array[], size: number, text: string, layout: Layout, hinting: boolean, foreground: number, features: Features, variations: Record<string, number>, maxPixels: number, pad: number, work: FontWork): Promise<{ width: number, height: number, coverage: Uint8Array, color: Uint8ClampedArray | null }> {
+    // (the fonts' work counts against this render's budget: set again wherever other renders could have run)
+    useFontWork(work);
     const sized: SizedFont[] = [];
     const font = (i: number): SizedFont => sized[i] ??= sizedFont(fonts[i], size, hinting, variations);
     const primary = font(0);
@@ -261,6 +280,7 @@ async function layOut(fonts: Uint8Array[], size: number, text: string, layout: L
     const top = layout.verticalAlign === 'bottom' ? free : layout.verticalAlign === 'middle' ? Math.floor(free / 2) : 0;
     if (!((width + 2 * pad) * (height + 2 * pad) <= maxPixels))
         throw new LimitError(`Text too large to render: ${width + 2 * pad}x${height + 2 * pad} pixels exceed the limit of ${maxPixels} (the render options' maxPixels)`);
+    addPixels(work, width * height);
     const coverage = new Uint8Array(width * height);
     let color: Uint8ClampedArray | null = null;
     // the pixels bitmap glyphs may be decoded and scaled to: 2^28 and 64 per pixel of the image, like the paint of an
@@ -309,6 +329,7 @@ async function layOut(fonts: Uint8Array[], size: number, text: string, layout: L
                     bitmap = scaled.get(g);
                     if (bitmap === undefined) {
                         bitmap = await scaledBitmap(g.color.bitmap, size / g.color.bitmap.ppem, budget);
+                        useFontWork(work);
                         const pixels = bitmap ? bitmap.width * bitmap.height : 0;
                         if (scaledPixels + pixels <= 2 ** 22) {
                             scaledPixels += pixels;
@@ -318,7 +339,7 @@ async function layOut(fonts: Uint8Array[], size: number, text: string, layout: L
                 } else if (bitmap === undefined) {
                     bitmap = local.get(g)?.get(key) as ColorBitmap | null | undefined;
                     if (bitmap === undefined) {
-                        const made = 'layers' in g.color ? layeredGlyph(g, g.color.layers, subpixel / SUBPIXELS, foreground) : paintedGlyph(g, subpixel / SUBPIXELS, foreground);
+                        const made = 'layers' in g.color ? layeredGlyph(g, g.color.layers, subpixel / SUBPIXELS, foreground, budget) : paintedGlyph(g, subpixel / SUBPIXELS, foreground);
                         spend(budget, made ? made.width * made.height : 0);
                         // (at most 8 colors a glyph with the font: one for each text color grew without end)
                         bitmap = g.colors.size < 8 ? keep(g, key, made, () => g.colors.set(key, made)) : keep(g, key, made, () => {});
@@ -612,20 +633,25 @@ async function scaledBitmap(glyph: BitmapGlyph, scale: number, budget: { left: n
 }
 
 // a layered color glyph: every layer's outline filled with its color over the ones below, premultiplied
-function layeredGlyph(g: Glyph, layers: ColorLayer[], offset: number, foreground: number): ColorBitmap | null {
-    const rasters = layers.map(layer => ({ bitmap: rasterizeGlyph(g.font.font.outline(layer.glyph), g.scale, offset), color: layer.color ?? foreground }));
+function layeredGlyph(g: Glyph, layers: ColorLayer[], offset: number, foreground: number, budget: { left: number }): ColorBitmap | null {
+    // (the layers' boxes first, then one raster at a time: all of them at once took gigabytes for thousands of layers)
     let left = Infinity, top = -Infinity, right = -Infinity, bottom = Infinity;
-    for (const { bitmap } of rasters) if (bitmap) {
-        left = Math.min(left, bitmap.left);
-        top = Math.max(top, bitmap.top);
-        right = Math.max(right, bitmap.left + bitmap.width);
-        bottom = Math.min(bottom, bitmap.top - bitmap.height);
+    for (const layer of layers) {
+        chargeFont(LAYER_WORK);
+        const box = glyphBox(g.font.font.outline(layer.glyph), g.scale, offset);
+        if (!box) continue;
+        spend(budget, box.width * box.height);
+        left = Math.min(left, box.left);
+        top = Math.max(top, box.top);
+        right = Math.max(right, box.left + box.width);
+        bottom = Math.min(bottom, box.top - box.height);
     }
     if (right <= left) return null;
 
     const width = right - left, height = top - bottom;
     const data = new Uint8ClampedArray(width * height * 4);
-    for (const { bitmap, color } of rasters) {
+    for (const layer of layers) {
+        const bitmap = rasterizeGlyph(g.font.font.outline(layer.glyph), g.scale, offset), color = layer.color ?? foreground;
         if (!bitmap) continue;
         const r = color >>> 24, gr = color >> 16 & 255, b = color >> 8 & 255, a = color & 255;
         for (let y = 0; y < bitmap.height; y++)
@@ -659,14 +685,17 @@ function premultiply(rgba: Uint8ClampedArray): void {
     }
 }
 
-// horizontal ink extent of an outline in pixels
-function inkExtent(path: PathCommand[], scale: number): Glyph['ink'] {
+// horizontal ink extent of outlines in pixels
+function inkExtent(paths: PathCommand[][], scale: number): Glyph['ink'] {
     let left = Infinity, right = -Infinity;
-    for (const command of path)
-        for (let i = 1; i < command.length; i += 2) {
-            left = Math.min(left, (command[i] as number) * scale);
-            right = Math.max(right, (command[i] as number) * scale);
-        }
+    for (const path of paths) {
+        chargeFont(4 * path.length);
+        for (const command of path)
+            for (let i = 1; i < command.length; i += 2) {
+                left = Math.min(left, (command[i] as number) * scale);
+                right = Math.max(right, (command[i] as number) * scale);
+            }
+    }
     return right > left ? { left, right } : null;
 }
 
@@ -709,30 +738,10 @@ function blitColor(target: Uint8ClampedArray, width: number, height: number, bit
  *     left/top position the bitmap relative to the pen position on the baseline (top is measured upwards)
  */
 export function rasterizeGlyph(path: PathCommand[], scale: number, offset = 0, clip?: { left: number, top: number, right: number, bottom: number }): GlyphBitmap | null {
-    if (!path.length) return null;
-
-    let xmin = Infinity, ymin = Infinity, xmax = -Infinity, ymax = -Infinity;
-    for (const command of path)
-        for (let i = 1; i < command.length; i += 2) {
-            const x = (command[i] as number) * scale + offset, y = (command[i + 1] as number) * scale;
-            if (x < xmin) xmin = x;
-            if (x > xmax) xmax = x;
-            if (y < ymin) ymin = y;
-            if (y > ymax) ymax = y;
-        }
-
-    // only the part within the clip: the rasterizer puts what lies left of the bitmap into its first column, what lies
-    // right of it evens out at the row's end, rows above and below are left out
-    let left = Math.floor(xmin), right = Math.ceil(xmax), bottom = Math.floor(ymin), top = Math.ceil(ymax);
-    if (clip) {
-        left = Math.max(left, clip.left);
-        right = Math.min(right, clip.right);
-        bottom = Math.max(bottom, clip.bottom);
-        top = Math.min(top, clip.top);
-    }
-    const width = right - left, height = top - bottom;
-    // (damaged fonts can have coordinates that aren't numbers, or are far out)
-    if (!(width > 0 && height > 0) || width * height > MAX_GLYPH_PIXELS) return null;
+    const box = glyphBox(path, scale, offset, clip);
+    if (!box) return null;
+    const { left, top, width, height } = box;
+    chargeFont(crossings(path, scale, width, height));
 
     const raster = new Rasterizer(width, height);
     // flip y and move the bitmap origin to (left, top)
@@ -776,6 +785,51 @@ export function rasterizeGlyph(path: PathCommand[], scale: number, offset = 0, c
     }
 
     return { data: raster.coverage(), width, height, left, top };
+}
+
+// the box of a glyph's bitmap, see rasterizeGlyph()
+function glyphBox(path: PathCommand[], scale: number, offset: number, clip?: { left: number, top: number, right: number, bottom: number }): { left: number, top: number, width: number, height: number } | null {
+    if (!path.length) return null;
+    chargeFont(4 * path.length);
+
+    let xmin = Infinity, ymin = Infinity, xmax = -Infinity, ymax = -Infinity;
+    for (const command of path)
+        for (let i = 1; i < command.length; i += 2) {
+            const x = (command[i] as number) * scale + offset, y = (command[i + 1] as number) * scale;
+            if (x < xmin) xmin = x;
+            if (x > xmax) xmax = x;
+            if (y < ymin) ymin = y;
+            if (y > ymax) ymax = y;
+        }
+
+    // only the part within the clip: the rasterizer puts what lies left of the bitmap into its first column, what lies
+    // right of it evens out at the row's end, rows above and below are left out
+    let left = Math.floor(xmin), right = Math.ceil(xmax), bottom = Math.floor(ymin), top = Math.ceil(ymax);
+    if (clip) {
+        left = Math.max(left, clip.left);
+        right = Math.min(right, clip.right);
+        bottom = Math.max(bottom, clip.bottom);
+        top = Math.min(top, clip.top);
+    }
+    const width = right - left, height = top - bottom;
+    // (damaged fonts can have coordinates that aren't numbers, or are far out)
+    if (!(width > 0 && height > 0) || width * height > MAX_GLYPH_PIXELS) return null;
+    return { left, top, width, height };
+}
+
+// about how many rows and columns of a bitmap an outline crosses, at most (its lines, and the lines between its curves'
+// points, are at least as long as the curves): thousands of lines from its top to its bottom take longer than its pixels
+function crossings(path: PathCommand[], scale: number, width: number, height: number): number {
+    let sum = 0, x = 0, y = 0;
+    for (const command of path)
+        for (let i = 1; i < command.length; i += 2) {
+            const px = command[i] as number, py = command[i + 1] as number;
+            // (damaged fonts can have coordinates that aren't numbers)
+            sum += (Math.min(width, Math.abs(px - x) * scale) || 0) + (Math.min(height, Math.abs(py - y) * scale) || 0);
+            x = px;
+            y = py;
+        }
+    return sum;
 }
 
 /**

@@ -1,12 +1,18 @@
 // color glyphs: layers of outlines with palette colors (COLR version 0 with CPAL), and bitmaps (CBDT/CBLC, PNG)
 
 import { Font } from './font.ts';
+import { chargeFont } from './work.ts';
 
 /** an outline glyph drawn in a color, RGBA as 0xrrggbbaa (null: the text color) */
 export interface ColorLayer {
     glyph: number;
     color: number | null;
 }
+
+/** what a layer of a color glyph counts (see work.ts), besides its outline: glyphs can share a list of 65535 of them */
+export const LAYER_WORK = 128;
+// the layers of the glyphs a font keeps (Segoe UI Emoji has some 100000 in all), others are read again
+const MAX_KEPT_LAYERS = 2 ** 20;
 
 /** the most pixels a bitmap glyph may have: emoji fonts have strikes of 160 at most, one that said 16383x16383 took 1 GB */
 export const MAX_BITMAP_GLYPH_PIXELS = 2048 * 2048;
@@ -61,6 +67,7 @@ export function parseColorLayers(font: Font): ((glyph: number) => ColorLayer[] |
     const color = parsePalette(font, cpal);
 
     const cache = new Map<number, ColorLayer[] | null>();
+    let kept = 0;
     return glyph => {
         let result = cache.get(glyph);
         if (result !== undefined) return result;
@@ -72,6 +79,7 @@ export function parseColorLayers(font: Font): ((glyph: number) => ColorLayer[] |
             else if (id > glyph) hi = mid - 1;
             else {
                 const start = font.u16(record + 2), count = font.u16(record + 4);
+                chargeFont(LAYER_WORK * count);
                 result = [];
                 for (let i = 0; i < count; i++) {
                     const layer = layers + (start + i) * 4;
@@ -80,7 +88,8 @@ export function parseColorLayers(font: Font): ((glyph: number) => ColorLayer[] |
                 break;
             }
         }
-        cache.set(glyph, result);
+        kept += result ? result.length : 0;
+        if (kept <= MAX_KEPT_LAYERS) cache.set(glyph, result);
         return result;
     };
 }
@@ -109,6 +118,8 @@ function parseSbix(font: Font, size: number): ((glyph: number) => BitmapGlyph | 
     if (sbix === undefined) return null;
     const strikes = Array.from({ length: font.u32(sbix + 4) }, (_, i) => sbix + font.u32(sbix + 8 + i * 4));
     const ppems = strikes.map(strike => font.u16(strike));
+    // (read for each size)
+    chargeFont(8 * strikes.length);
     if (ppems.includes(0)) throw new Error('Font: damaged sbix table (a strike of 0 pixels per em)');
     const index = closestStrike(ppems, size);
     if (index < 0) return null;
@@ -144,6 +155,7 @@ function parseCBDT(font: Font, size: number): ((glyph: number) => BitmapGlyph | 
 
     // (u8() doesn't throw past the end of the font, so a damaged count would only run out of memory)
     const strikes = font.count(font.u32(cblc + 4), cblc + 8, 48, 'CBLC table');
+    chargeFont(8 * strikes);
     const ppems = Array.from({ length: strikes }, (_, i) => font.u8(cblc + 8 + i * 48 + 45));
     if (ppems.includes(0)) throw new Error('Font: damaged CBLC table (a strike of 0 pixels per em)');
     const index = closestStrike(ppems, size);
@@ -155,6 +167,7 @@ function parseCBDT(font: Font, size: number): ((glyph: number) => BitmapGlyph | 
     // where a glyph's data starts in CBDT, its image format, and its metrics if the index holds them (image format 19)
     const locate = (glyph: number): { offset: number, format: number, metrics: number } | null => {
         for (let i = 0; i < subtables; i++) {
+            chargeFont(2);
             const entry = array + i * 8, firstGlyph = font.u16(entry), lastGlyph = font.u16(entry + 2);
             if (glyph < firstGlyph || glyph > lastGlyph) continue;
 
@@ -173,6 +186,7 @@ function parseCBDT(font: Font, size: number): ((glyph: number) => BitmapGlyph | 
                 case 4: {
                     const count = font.u32(header + 8);
                     for (let j = 0; j < count; j++) {
+                        chargeFont(1);
                         const pair = header + 12 + j * 4;
                         if (font.u16(pair) === glyph) return { offset: data + font.u16(pair + 2), format, metrics: -1 };
                     }
@@ -180,8 +194,10 @@ function parseCBDT(font: Font, size: number): ((glyph: number) => BitmapGlyph | 
                 }
                 case 5: {
                     const size = font.u32(header + 8), count = font.u32(header + 20);
-                    for (let j = 0; j < count; j++)
+                    for (let j = 0; j < count; j++) {
+                        chargeFont(1);
                         if (font.u16(header + 24 + j * 2) === glyph) return { offset: data + j * size, format, metrics: header + 12 };
+                    }
                     return null;
                 }
                 default: return null;
