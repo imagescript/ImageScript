@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.5.1
+
+### Performance
+
+- AVIF decoding is about 15% faster at high qualities, about 20% for lossless images and 3 to 8% at common web qualities: a block's coefficients are read in one loop with the range decoder's state in local variables, their positions and contexts from a table. The pixels are unchanged
+- `encodeAVIF` is 7 to 9% faster at the default effort: the search for the CDEF strengths computes the errors of all candidates in one pass, instead of filtering the image once for each. The files are unchanged
+- Large JPEGs decode about 10% faster with `sizeHint`, and 3 to 5% faster at full size and high qualities: one table lookup gives a coefficient's run and its value. The pixels are unchanged
+- Resizing screenshots and diagrams is mostly 10 to 40% faster: output rows made from the same source rows are computed once and copied. Photos take as long as before, and the pixels are unchanged
+
 ## 4.5.0
 
 ### New
