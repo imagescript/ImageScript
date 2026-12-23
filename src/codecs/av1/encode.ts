@@ -25,7 +25,7 @@ import { prepareEdges, predict, preparedAngle, cflAc, cflPredict, ANGLE_USE_EDGE
 import { inverseTransformAdd } from './itx.ts';
 import { forwardTransform, forwardWht, pixelEnergy } from './fdct.ts';
 import { deblock } from './loopfilter.ts';
-import { cdef } from './cdef.ts';
+import { cdefErrors } from './cdef-enc.ts';
 import { paletteColors, colorRanks, colorIndexBits } from './palette.ts';
 
 const ADST_DCT = 1, DCT_ADST = 2, ADST_ADST = 3;
@@ -1603,8 +1603,8 @@ export function encodeAV1(image: AV1Image, params: AV1Params): Uint8Array {
     // the searches, then the filters (with the whole frame reconstructed), then the tiles written
     const nodes: Node[][] = [];
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) nodes.push(encoder.searchTile(r, c));
-    const g = finish(encoder, seq, hdr, f, params, nodes, rows, cols), dirs = new Int32Array(f.b4Stride * (f.bh + 1)).fill(-1);
-    for (let step = g.next(); ; step = g.next(runFilterTrials(f, src, step.value, dirs))) if (step.done) return step.value;
+    const g = finish(encoder, seq, hdr, f, params, nodes, rows, cols);
+    for (let step = g.next(); ; step = g.next(runFilterTrials(f, src, step.value))) if (step.done) return step.value;
 }
 
 /** A row search of a frame for a thread (see searchRows) */
@@ -1640,6 +1640,8 @@ export interface FilterTask extends FilterTrials {
     src: Uint16Array[];
     /** the frame's blocks (Frame's arrays of them) */
     blocks: Record<string, Uint8Array | Int8Array>;
+    /** the part of the CDEF trials to run (see runFilterTrials) */
+    part?: [number, number];
 }
 
 const BLOCK_ARRAYS = ['lfLevels', 'txW', 'txH', 'uvTxW', 'uvTxH', 'skip', 'segMap', 'cdefIdx'] as const;
@@ -1648,10 +1650,11 @@ const BLOCK_ARRAYS = ['lfLevels', 'txW', 'txH', 'uvTxW', 'uvTxH', 'skip', 'segMa
 export function filterTrials(task: FilterTask): BlockErrors[] {
     const f = new Frame(task.seq, task.hdr);
     for (const name of BLOCK_ARRAYS) f[name] = task.blocks[name] as never;
-    return runFilterTrials(f, task.src, task, new Int32Array(f.b4Stride * (f.bh + 1)).fill(-1));
+    return runFilterTrials(f, task.src, task, task.part);
 }
 
-// runs filter trials in threads, each a share of the values
+// runs filter trials in threads, each a share of the values, or of the rows of 64x64 blocks (CDEF, whose strengths share
+// their work)
 async function threadTrials(threads: Thread[], f: Frame, src: Uint16Array[], t: FilterTrials): Promise<BlockErrors[]> {
     const planes = t.planes.map(p => {
         const s = new Uint16Array(new SharedArrayBuffer(p.length * 2));
@@ -1660,10 +1663,16 @@ async function threadTrials(threads: Thread[], f: Frame, src: Uint16Array[], t: 
     });
     const blocks: Record<string, Uint8Array | Int8Array> = {};
     for (const name of BLOCK_ARRAYS) blocks[name] = f[name];
+    const task: Omit<FilterTask, 'values'> = { task: 'av1-filter', kind: t.kind, planes, seq: f.seq, hdr: f.hdr, src, blocks };
+    if (t.kind === 'cdef') {
+        const parts = await Promise.all(threads.map((thread, k) =>
+            thread.run({ ...task, values: t.values, part: [k, threads.length] } satisfies FilterTask) as Promise<BlockErrors[]>));
+        return t.values.map((_, i) => [0, 1].map(c => parts[0][i][c].map((_, j) => parts.reduce((s, p) => s + p[i][c][j], 0))) as BlockErrors);
+    }
     const out: BlockErrors[] = new Array<BlockErrors>(t.values.length), used = threads.slice(0, t.values.length);
     await Promise.all(used.map(async (thread, k) => {
         const values = t.values.filter((_, i) => i % used.length === k);
-        const errors = await thread.run({ task: 'av1-filter', kind: t.kind, values, planes, seq: f.seq, hdr: f.hdr, src, blocks } satisfies FilterTask) as BlockErrors[];
+        const errors = await thread.run({ ...task, values } satisfies FilterTask) as BlockErrors[];
         errors.forEach((e, j) => out[k + j * used.length] = e);
     }));
     return out;
@@ -1732,8 +1741,9 @@ function* finish(encoder: TileEncoder, seq: SequenceHeader, hdr: FrameHeader, f:
     return out;
 }
 
-// the squared error of the frame's planes, per 64x64 block: luma, chroma (lengths: the 64x64 blocks)
-function blockErrors(f: Frame, planes: Uint16Array[], src: Uint16Array[], ey: Float64Array, euv: Float64Array): void {
+// the squared error of the frame's planes, per 64x64 block: luma, chroma (lengths: the 64x64 blocks), of the rows of
+// blocks first, first + step, ...
+function blockErrors(f: Frame, planes: Uint16Array[], src: Uint16Array[], ey: Float64Array, euv: Float64Array, first = 0, step = 1): void {
     const s64 = f.b4Stride >> 4;
     ey.fill(0);
     euv.fill(0);
@@ -1741,6 +1751,7 @@ function blockErrors(f: Frame, planes: Uint16Array[], src: Uint16Array[], ey: Fl
         const sx = p ? f.ssx : 0, sy = p ? f.ssy : 0, w = f.width + sx >> sx, h = f.height + sy >> sy, stride = f.strides[p];
         const out = p ? euv : ey;
         for (let y = 0; y < h; y++) {
+            if ((y << sy >> 6) % step !== first) continue;
             const row = (y << sy >> 6) * s64;
             for (let x = 0; x < w; x++) {
                 const d = plane[y * stride + x] - src[p][y * stride + x];
@@ -1768,21 +1779,25 @@ function setLevel(f: Frame, level: number): void {
     for (let i = 0; i < f.lfLevels.length; i += 4) f.lfLevels.set([level, level, level, level], i);
 }
 
-/** Runs filter trials on a frame (its blocks stored), restoring its planes; dirs: the CDEF directions found so far */
-export function runFilterTrials(f: Frame, src: Uint16Array[], t: FilterTrials, dirs: Int32Array): BlockErrors[] {
-    const n = f.cdefIdx.length, planes = f.planes, coded = Int8Array.from(f.cdefIdx, i => i >= 0 ? 0 : -1);
+/**
+ * Runs filter trials on a frame (its blocks stored), restoring its planes; CDEF's for the rows of 64x64 blocks first,
+ * first + step, ... (the errors of the others 0)
+ */
+export function runFilterTrials(f: Frame, src: Uint16Array[], t: FilterTrials, [first, step]: [number, number] = [0, 1]): BlockErrors[] {
+    const n = f.cdefIdx.length;
+    if (t.kind === 'cdef') {
+        const ey = new Float64Array(n), euv = new Float64Array(n);
+        blockErrors(f, t.planes, src, ey, euv, first, step);
+        const out = t.values.map((): BlockErrors => [ey.slice(), euv.slice()]);
+        cdefErrors(f, t.planes, src, t.values, out, first, step);
+        return out;
+    }
+    const planes = f.planes;
     const out = t.values.map(value => {
         const e: BlockErrors = [new Float64Array(n), new Float64Array(n)];
         f.planes = t.planes.map(p => p.slice());
-        if (t.kind === 'deblock') {
-            setLevel(f, value);
-            deblock(f);
-        } else {
-            f.hdr.cdef.yStrengths = [value];
-            f.hdr.cdef.uvStrengths = [value];
-            f.cdefIdx.set(coded);
-            if (value) cdef(f, t.planes, dirs);
-        }
+        setLevel(f, value);
+        deblock(f);
         blockErrors(f, f.planes, src, e[0], e[1]);
         return e;
     });

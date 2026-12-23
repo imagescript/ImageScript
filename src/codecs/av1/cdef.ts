@@ -7,9 +7,10 @@
 import { Frame } from './decode.ts';
 
 const DIV_TABLE = [0, 840, 420, 280, 210, 168, 140, 120, 105];
-const UV_DIR = [[[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0]], [[7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]]];
+// the direction for chroma by the subsampling and the luma direction
+export const UV_DIR = [[[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0]], [[7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]]];
 const PRI_TAPS = [[4, 2], [3, 3]], SEC_TAPS = [2, 1];
-const floorLog2 = (v: number): number => 31 - Math.clz32(v);
+export const floorLog2 = (v: number): number => 31 - Math.clz32(v);
 
 /** whether CDEF changes the frame */
 export function cdefActive(f: Frame): boolean {
@@ -18,10 +19,9 @@ export function cdefActive(f: Frame): boolean {
 }
 
 /**
- * Applies CDEF: reads the deblocked frame (src, a copy of the frame's planes), writes into the frame. The directions
- * and variances of the 8x8 blocks can be kept between calls on the same source (dirs: 2 per 8x8 block, -1 for unknown)
+ * Applies CDEF: reads the deblocked frame (src, a copy of the frame's planes), writes into the frame
  */
-export function cdef(f: Frame, src: Uint16Array[], dirs?: Int32Array): void {
+export function cdef(f: Frame, src: Uint16Array[]): void {
     const c = f.hdr.cdef;
     const coeffShift = f.bitdepth - 8;
     const s4 = f.b4Stride;
@@ -37,18 +37,8 @@ export function cdef(f: Frame, src: Uint16Array[], dirs?: Int32Array): void {
             const usesDirection = c.yStrengths[idx] >> 2 || (f.planes.length > 1 && c.uvStrengths[idx] >> 2);
             let yDir = 0, variance = 0;
             if (usesDirection) {
-                const k = (r >> 1) * (s4 >> 1) + (col >> 1);
-                if (dirs && dirs[2 * k] >= 0) {
-                    yDir = dirs[2 * k];
-                    variance = dirs[2 * k + 1];
-                } else {
-                    yDir = direction(src[0], r * 4 * f.strides[0] + col * 4, f.strides[0], coeffShift);
-                    variance = directionVariance;
-                    if (dirs) {
-                        dirs[2 * k] = yDir;
-                        dirs[2 * k + 1] = variance;
-                    }
-                }
+                yDir = direction(src[0], r * 4 * f.strides[0] + col * 4, f.strides[0], coeffShift);
+                variance = directionVariance;
             }
 
             const ys = c.yStrengths[idx];
@@ -72,10 +62,10 @@ export function cdef(f: Frame, src: Uint16Array[], dirs?: Int32Array): void {
 
 // the partial sums of the 8 directions (15 each), their costs; the variance of the last direction found
 const partial = new Int32Array(8 * 15), cost = new Float64Array(8);
-let directionVariance = 0;
+export let directionVariance = 0;
 
 // the direction of the 8x8 luma block at luma[o] (sets directionVariance)
-function direction(luma: Uint16Array, o: number, ls: number, coeffShift: number): number {
+export function direction(luma: Uint16Array, o: number, ls: number, coeffShift: number): number {
     partial.fill(0);
     for (let i = 0; i < 8; i++) {
         const row = o + i * ls, ih = i >> 1;
@@ -220,7 +210,7 @@ function constrainTable(strength: number, shift: number, bitdepth: number): Int1
 }
 
 // the difference to a tap, limited by the strength (less for larger differences)
-function constrain(diff: number, strength: number, shift: number): number {
+export function constrain(diff: number, strength: number, shift: number): number {
     if (!strength) return 0;
     const a = diff < 0 ? -diff : diff;
     let v = strength - (a >> shift);
@@ -230,7 +220,7 @@ function constrain(diff: number, strength: number, shift: number): number {
 }
 
 // Cdef_Directions[dir][k]: the (y, x) offsets of the taps
-const DIRECTIONS = new Int8Array([
+export const DIRECTIONS = new Int8Array([
     -1, 1, -2, 2, 0, 1, -1, 2, 0, 1, 0, 2, 0, 1, 1, 2,
     1, 1, 2, 2, 1, 0, 2, 1, 1, 0, 2, 0, 1, 0, 2, -1
 ]);
