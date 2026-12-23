@@ -14,8 +14,8 @@
     "image-js": "1.7.1",
     "imagescript": "4.5.0",
     "jimp": "2.3.1",
-    "purejsimage": "0.24.0",
+    "purejsimage": "0.29.0",
     "sharp": "0.35.6",
-    "tinybench": "6.2.5"
+    "tinybench": "6.2.6"
   }
 }
