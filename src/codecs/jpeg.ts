@@ -22,9 +22,16 @@ const ZIGZAG = Int32Array.of(
 
 type Transform = 'gray' | 'rgb' | 'ycc' | 'ycck' | 'cmyk';
 
+/** The bits the first lookup of a Huffman code covers */
+const LOOKUP_BITS = 10, LOOKUP_MASK = (1 << LOOKUP_BITS) - 1;
+
 interface HuffmanTable {
-    /** (length << 8 | symbol) for codes up to 9 bits, 0 = slow path */
-    lookup: Uint16Array;
+    /**
+     * by the next LOOKUP_BITS bits: (value << 16 | total << 12 | length << 8 | symbol) for codes up to that length,
+     * 0 = slow path. AC tables: `value` is the coefficient if its extra bits fit too (0 if not, it never is), and
+     * `total` the length of both
+     */
+    lookup: Int32Array;
     maxCode: Int32Array;
     valueOffset: Int32Array;
     values: Uint8Array;
@@ -270,7 +277,7 @@ function readFrame(data: Uint8Array, maxPixels: number, scale: number): DecodedF
                     let total = 0;
                     for (let i = 0; i < 16; i++) total += counts[i];
 
-                    const table = buildHuffmanTable(counts, data.subarray(p, p + total));
+                    const table = buildHuffmanTable(counts, data.subarray(p, p + total), tableClass !== 0);
                     p += total;
                     (tableClass === 0 ? dcTables : acTables)[id] = table;
                 }
@@ -453,9 +460,8 @@ function createFrame(progressive: boolean, height: number, width: number, compon
     return { progressive, width, height, components, hmax, vmax, mcusPerLine, mcusPerColumn, fancy: min > 1, work };
 }
 
-function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array): HuffmanTable {
-    // fast lookup for codes up to 9 bits: (length << 8 | symbol), 0 = slow path
-    const lookup = new Uint16Array(512);
+function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array, ac: boolean): HuffmanTable {
+    const lookup = new Int32Array(1 << LOOKUP_BITS);
     const maxCode = new Int32Array(18).fill(-1);
     const valueOffset = new Int32Array(17);
     const values = Uint8Array.from(symbols);
@@ -466,9 +472,18 @@ function buildHuffmanTable(counts: Uint8Array, symbols: Uint8Array): HuffmanTabl
 
         for (let i = 0; i < counts[length - 1]; i++, k++, code++) {
             // (a damaged table can have more codes than fit the length)
-            if (length <= 9 && code < 1 << length) {
-                const shift = 9 - length;
-                for (let j = 0; j < 1 << shift; j++) lookup[code << shift | j] = length << 8 | values[k];
+            if (length <= LOOKUP_BITS && code < 1 << length) {
+                const entry = length << 8 | values[k], extra = values[k] & 15;
+                let shift = LOOKUP_BITS - length, o = code << shift;
+                if (ac && extra && extra <= shift) {
+                    // each value of the extra bits: the lower half are the negative ones
+                    shift -= extra;
+                    const half = 1 << extra - 1, total = length + extra << 12;
+                    for (let v = 0; v < half * 2; v++) {
+                        const packed = (v < half ? v - half * 2 + 1 : v) << 16 | total | entry;
+                        for (let j = 0; j < 1 << shift; j++) lookup[o++] = packed;
+                    }
+                } else for (let j = 0; j < 1 << shift; j++) lookup[o++] = entry;
             }
         }
 
@@ -523,15 +538,15 @@ function decodeScan(data: Uint8Array, offset: number, frame: Frame, components: 
     const huffman = (table: HuffmanTable | undefined): number => {
         if (!table) throw new Error('JPEG: missing huffman table');
         if (bits < 16) fill();
-        const entry = table.lookup[buffer >>> bits - 9 & 511];
+        const entry = table.lookup[buffer >>> bits - LOOKUP_BITS & LOOKUP_MASK];
 
         if (entry) {
-            bits -= entry >> 8;
+            bits -= entry >> 8 & 15;
             return entry & 255;
         }
 
-        let length = 10;
-        let code = buffer >>> bits - 10 & 1023;
+        let length = LOOKUP_BITS + 1;
+        let code = buffer >>> bits - length & (1 << length) - 1;
         while (code > table.maxCode[length]) {
             if (++length > 16) {
                 if (!restartInterval) throw new Error('JPEG: invalid huffman code');
@@ -823,13 +838,20 @@ function decodeSequential(data: Uint8Array, reader: BitReader, components: Compo
                         }
 
                         let symbol;
-                        const entry = table.lookup[buffer >>> bits - 9 & 511];
+                        const entry = table.lookup[buffer >>> bits - LOOKUP_BITS & LOOKUP_MASK];
+                        // an AC coefficient with its extra bits (not after a run past the end: those aren't read)
+                        if (entry >> 16 && k + (entry >> 4 & 15) < 64) {
+                            bits -= entry >> 12 & 15;
+                            k += entry >> 4 & 15;
+                            coefficients[offset + ZIGZAG[k++]] = entry >> 16;
+                            continue;
+                        }
                         if (entry) {
-                            bits -= entry >> 8;
+                            bits -= entry >> 8 & 15;
                             symbol = entry & 255;
                         } else {
-                            let size = 10;
-                            let code = buffer >>> bits - 10 & 1023;
+                            let size = LOOKUP_BITS + 1;
+                            let code = buffer >>> bits - size & (1 << size) - 1;
                             while (code > table.maxCode[size] && size <= 16) {
                                 if (++size > 16) break;
                                 code = buffer >>> bits - size & (1 << size) - 1;
@@ -944,13 +966,20 @@ function decodeProgressive(data: Uint8Array, reader: BitReader, component: Compo
                         bits += 8;
                     }
                 }
-                const entry = table.lookup[buffer >>> bits - 9 & 511];
+                const entry = table.lookup[buffer >>> bits - LOOKUP_BITS & LOOKUP_MASK];
+                if (entry >> 16 && k + (entry >> 4 & 15) < 64) {
+                    bits -= entry >> 12 & 15;
+                    k += entry >> 4 & 15;
+                    if (k > last[offset >> 6]) last[offset >> 6] = k;
+                    coefficients[offset + ZIGZAG[k++]] = (entry >> 16) * p1;
+                    continue;
+                }
                 if (entry) {
-                    bits -= entry >> 8;
+                    bits -= entry >> 8 & 15;
                     rs = entry & 255;
                 } else {
-                    let size = 10;
-                    let code = buffer >>> bits - 10 & 1023;
+                    let size = LOOKUP_BITS + 1;
+                    let code = buffer >>> bits - size & (1 << size) - 1;
                     while (code > table.maxCode[size] && size <= 16) {
                         if (++size > 16) break;
                         code = buffer >>> bits - size & (1 << size) - 1;
@@ -1038,13 +1067,13 @@ function decodeProgressive(data: Uint8Array, reader: BitReader, component: Compo
                         bits += 8;
                     }
                 }
-                const entry = table.lookup[buffer >>> bits - 9 & 511];
+                const entry = table.lookup[buffer >>> bits - LOOKUP_BITS & LOOKUP_MASK];
                 if (entry) {
-                    bits -= entry >> 8;
+                    bits -= entry >> 8 & 15;
                     rs = entry & 255;
                 } else {
-                    let size = 10;
-                    let code = buffer >>> bits - 10 & 1023;
+                    let size = LOOKUP_BITS + 1;
+                    let code = buffer >>> bits - size & (1 << size) - 1;
                     while (code > table.maxCode[size] && size <= 16) {
                         if (++size > 16) break;
                         code = buffer >>> bits - size & (1 << size) - 1;
