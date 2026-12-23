@@ -94,6 +94,8 @@ export interface Region {
     y: number;
     width: number;
     height: number;
+    /** the output rows to make (`height` of them), if not all from `y` on */
+    rows?: Int32Array;
 }
 
 /**
@@ -107,6 +109,16 @@ function sliced(inSize: number, outSize: number, filter: Filter, bits: number, p
     return { start: c.start.slice(from, from + count), weights: c.weights.slice(from * c.taps, (from + count) * c.taps), taps: c.taps };
 }
 
+/** The coefficients of the region's rows, see {@link sliced} */
+function slicedRows(height: number, outHeight: number, filter: Filter, bits: number, pad: boolean, region: Region): Coefficients {
+    const { rows } = region;
+    if (!rows) return sliced(height, outHeight, filter, bits, pad, region.y, region.height);
+    const { start, weights, taps } = coefficients(height, outHeight, filter, bits, pad);
+    const picked = new Int32Array(rows.length * taps);
+    for (let i = 0; i < rows.length; i++) picked.set(weights.subarray(rows[i] * taps, (rows[i] + 1) * taps), i * taps);
+    return { start: rows.map(y => start[y]), weights: picked, taps };
+}
+
 /**
  * The source columns a horizontal pass reads (`x0` to `x1`), its starts made relative to `x0`; without one (the width
  * stays) the region's own columns
@@ -116,6 +128,45 @@ function window(horizontal: Coefficients | null, region: Region): { x0: number, 
     const { start, taps } = horizontal, x0 = start[0], x1 = start[start.length - 1] + taps;
     for (let i = 0; i < start.length; i++) start[i] -= x0;
     return { x0, x1 };
+}
+
+/** pixels per row that are compared before a whole row is */
+const PROBES = 8;
+
+/**
+ * The output rows that can differ from the one above, or undefined if (nearly) all can. Screenshots and diagrams repeat
+ * many rows: where all the source rows of an output row and of the one above it are the same, so are both results,
+ * whatever their weights (which sum to one)
+ */
+function distinctRows(src: Uint8ClampedArray, width: number, height: number, outHeight: number, filter: Filter, region: Region): Int32Array | undefined {
+    if (outHeight === height) return undefined;
+    const pixels = new Int32Array(src.buffer, src.byteOffset, width * height), step = Math.max(1, Math.floor(width / PROBES));
+    const scale = height / outHeight, support = filter.support * Math.max(1, scale);
+    const first = (y: number): number => Math.max(0, Math.floor((y + 0.5) * scale - support + 0.5));
+
+    const rows = new Int32Array(region.height);
+    rows[0] = region.y;
+    let count = 1;
+    // the last source row known to differ from the one above, and the next ones to compare (a few pixels, whole rows).
+    // Whole rows only once the few pixels of all rows agree: that ends at once for photos
+    let differs = 0, probe = first(region.y) + 1, row = probe;
+    for (let y = region.y + 1; y < region.y + region.height; y++) {
+        const from = first(y - 1), to = Math.min(height, Math.floor((y + 0.5) * scale + support + 0.5));
+        for (; probe < to; probe++) {
+            const end = (probe + 1) * width;
+            let i = end - width + (step >> 1);
+            while (i < end && pixels[i] === pixels[i - width]) i += step;
+            if (i < end) differs = probe;
+        }
+        for (row = Math.max(row, from + 1); row < to && differs <= from; row++) {
+            const end = (row + 1) * width;
+            let i = end - width;
+            while (i < end && pixels[i] === pixels[i - width]) i++;
+            if (i < end) differs = row;
+        }
+        if (differs > from) rows[count++] = y;
+    }
+    return count > region.height * 0.95 ? undefined : rows.slice(0, count);
 }
 
 /** most taps per pass of the fast resampling */
@@ -129,6 +180,22 @@ export function resample(src: Uint8ClampedArray, width: number, height: number, 
     // arithmetic) is decided on all of them first, like resampling the whole image would
     const partial = region.width !== outWidth || region.height !== outHeight;
     const opaque = partial ? isOpaque(src) : undefined;
+    const rows = distinctRows(src, width, height, outHeight, filter, region);
+    if (!rows) {
+        resampleRegion(src, width, height, outWidth, outHeight, filter, out, fast, region, opaque);
+        return;
+    }
+    // the distinct rows are made one below the other, then moved to their places from the last one on
+    const size = region.width * 4;
+    resampleRegion(src, width, height, outWidth, outHeight, filter, out.subarray(0, rows.length * size), fast, { ...region, height: rows.length, rows }, opaque);
+    for (let y = region.height - 1, i = rows.length - 1; y > 0; y--) {
+        out.copyWithin(y * size, i * size, (i + 1) * size);
+        if (rows[i] === region.y + y) i--;
+    }
+}
+
+/** Picks the arithmetic for {@link resample}: `opaque` is whether all pixels are, if that's known */
+function resampleRegion(src: Uint8ClampedArray, width: number, height: number, outWidth: number, outHeight: number, filter: Filter, out: Uint8ClampedArray, fast: boolean, region: Region, opaque?: boolean): void {
     // opaque pixels don't need premultiplying, and with non-negative weights two channels share a multiplication
     if (littleEndian && filter.support <= 1) {
         if (fast && resampleFast(src, width, height, outWidth, outHeight, filter, out, region, opaque)) return;
@@ -167,9 +234,9 @@ function resampleOpaque(src: Uint8ClampedArray, width: number, height: number, o
     } else {
         // with up to 4 rows (bilinear to half the size, area to a third), 8-bit weights stay within a step of the
         // exact result: then red and blue fit into one multiplication (each lane at most 255 * 256)
-        let coefficientsV = sliced(height, outHeight, filter, 8, false, region.y, rh);
+        let coefficientsV = slicedRows(height, outHeight, filter, 8, false, region);
         const swar = coefficientsV.taps <= 4;
-        if (!swar) coefficientsV = sliced(height, outHeight, filter, BITS, false, region.y, rh);
+        if (!swar) coefficientsV = slicedRows(height, outHeight, filter, BITS, false, region);
         const { start, weights, taps } = coefficientsV;
         for (let y = 0, o = 0; y < rh; y++) {
             const w = y * taps, r0 = start[y] * width + x0;
@@ -373,7 +440,7 @@ function horizontalFast(rows: Int32Array, result: Int32Array, width: number, out
  */
 function resampleFast(src: Uint8ClampedArray, width: number, height: number, outWidth: number, outHeight: number, filter: Filter, out: Uint8ClampedArray, region: Region, known?: boolean): boolean {
     const { width: rw, height: rh } = region;
-    const vertical = sliced(height, outHeight, filter, 8, true, region.y, rh);
+    const vertical = slicedRows(height, outHeight, filter, 8, true, region);
     const horizontal = outWidth === width ? null : sliced(width, outWidth, filter, 8, true, region.x, rw);
     if (vertical.taps > FAST_TAPS || horizontal && horizontal.taps > FAST_TAPS) return false;
     const { x0, x1 } = window(horizontal, region), cw = x1 - x0;
@@ -436,7 +503,7 @@ function resampleOpaqueSigned(src: Uint8ClampedArray, width: number, height: num
                 B[o] = (p >> 16 & 255) * 255;
             }
     } else {
-        const { start, weights, taps } = sliced(height, outHeight, filter, BITS, false, region.y, rh);
+        const { start, weights, taps } = slicedRows(height, outHeight, filter, BITS, false, region);
         // the premultiplied path sums channel * (weight * 255): here the integer sum of channel * weight (well within
         // 32 bits) times 255, the same number. A row at a time, a source row (tap) at a time: sequential reads
         const H = ONE >> 1;
@@ -545,7 +612,7 @@ function resamplePremultiplied(src: Uint8ClampedArray, width: number, height: nu
                 plane[o + 3] = a * 255;
             }
     } else {
-        const { start, weights, taps } = sliced(height, outHeight, filter, BITS, false, region.y, rh);
+        const { start, weights, taps } = slicedRows(height, outHeight, filter, BITS, false, region);
         const stride = width * 4, H = ONE >> 1;
         for (let y = 0, o = 0; y < rh; y++) {
             const w = y * taps, r0 = start[y] * stride + x0 * 4;
