@@ -1,12 +1,12 @@
 {
   "ImageScript": {
-    "package": "imagescript@4.4.2",
-    "bytes": 2707906,
+    "package": "imagescript@4.5.0",
+    "bytes": 2777671,
     "packages": 1
   },
   "Jimp": {
     "package": "jimp@2.3.1",
-    "bytes": 17951645,
+    "bytes": 17957118,
     "packages": 60
   },
   "image-js": {
