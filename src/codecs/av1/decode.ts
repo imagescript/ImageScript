@@ -8,15 +8,15 @@ import { SymbolDecoder } from './msac.ts';
 import { SequenceHeader, FrameHeader, RESTORATION_NONE, RESTORATION_SWITCHABLE, RESTORATION_WIENER, RESTORATION_SGRPROJ } from './obu.ts';
 import {
     CDF, BLOCK_DIMENSIONS, TXFM_DIMENSIONS, MAX_TXFM_SIZE_FOR_BS, AL_PART_CTX, BLOCK_SIZES, PARTITION_TYPE_COUNT,
-    INTRA_MODE_CONTEXT, TXTP_FROM_UVMODE, TX_TYPES_PER_SET, FILTER_MODE_TO_Y_MODE, LO_CTX_OFFSETS, SKIP_CTX, TX_TYPE_CLASS,
+    INTRA_MODE_CONTEXT, TXTP_FROM_UVMODE, TX_TYPES_PER_SET, FILTER_MODE_TO_Y_MODE, SKIP_CTX, TX_TYPE_CLASS,
     SGR_PARAMS, CFL_ALLOWED_MASK, BL_128X128, BL_8X8, BS_128x128, BS_64x64, BS_4x4,
     PARTITION_NONE, PARTITION_H, PARTITION_V, PARTITION_SPLIT, PARTITION_T_TOP_SPLIT, PARTITION_T_BOTTOM_SPLIT,
     PARTITION_T_LEFT_SPLIT, PARTITION_T_RIGHT_SPLIT, PARTITION_H4, PARTITION_V4,
     DC_PRED, VERT_PRED, VERT_LEFT_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED, CFL_PRED, FILTER_PRED,
-    TX_4X4, TX_64X64, TX_16X16, TX_32X32, RTX_4X8, DCT_DCT, IDTX, WHT_WHT, TX_CLASS_2D, TX_CLASS_H,
+    TX_4X4, TX_64X64, TX_16X16, TX_32X32, DCT_DCT, IDTX, WHT_WHT, TX_CLASS_2D,
     EDGE_ALL_TR_AND_BL, EDGE_ALL_TOP_HAS_RIGHT, EDGE_ALL_LEFT_HAS_BOTTOM, EDGE_I444_TOP_HAS_RIGHT,
     EDGE_I444_LEFT_HAS_BOTTOM, EDGE_I420_TOP_HAS_RIGHT, EDGE_I420_LEFT_HAS_BOTTOM,
-    EdgeNode, edgeTree, defaultCdfs, scan, dequant, quantizerMatrix
+    EdgeNode, edgeTree, defaultCdfs, coefOrder, dequant, quantizerMatrix
 } from './tables.ts';
 import { prepareEdges, predict, preparedAngle, cflAc, cflPredict, ANGLE_USE_EDGE_FILTER, ANGLE_SMOOTH_EDGE } from './ipred.ts';
 import { inverseTransformAdd } from './itx.ts';
@@ -1430,92 +1430,26 @@ export class TileDecoder {
         if (eob) {
             const loCdf = CDF.baseTok + (tctx * 2 + chroma) * 164;
             let ctx = 1 + (eob > 2 << tx2d ? 1 : 0) + (eob > 4 << tx2d ? 1 : 0);
-            const eobTok = m.symbol(cdf, eobCdf + ctx * 4, 2);
-            let tok = eobTok + 1;
-            let levelTok = tok * 0x41;
-            let mag: number;
+            const order = coefOrder(tx, txClass);
+            let tok = m.symbol(cdf, eobCdf + ctx * 4, 2) + 1;
+            if (tok === 3) tok = m.hiTok(cdf, hiCdf + (order[eob] >> 20 & 1 ? 14 : 7) * 4);
+            const stride = is1d ? 16 : 4 << slh;
+            rc = m.coefTokens(cdf, loCdf, hiCdf, order, eob, tok, stride, is1d, levels, cf);
 
-            let scanTable: Uint16Array | null = null, stride: number, shift: number, shift2: number, mask: number, offsets = 0;
-            if (txClass === TX_CLASS_2D) {
-                const nonsquare = tx >= RTX_4X8 ? 1 : 0;
-                offsets = (nonsquare + (tx & nonsquare)) * 25;
-                scanTable = scan(tx);
-                stride = 4 << slh; shift = slh + 2; shift2 = 0; mask = (4 << slh) - 1;
-                levels.fill(0, 0, stride * ((4 << slw) + 2));
-            } else if (txClass === TX_CLASS_H) {
-                stride = 16; shift = slh + 2; shift2 = 0; mask = (4 << slh) - 1;
-                levels.fill(0, 0, stride * ((4 << slh) + 2));
-            } else {
-                stride = 16; shift = slw + 2; shift2 = slh + 2; mask = (4 << slw) - 1;
-                levels.fill(0, 0, stride * ((4 << slw) + 2));
+            // dc, with the contexts from the levels around
+            let mag = levels[1] + levels[stride] + levels[is1d ? 2 : stride + 1];
+            ctx = 0;
+            if (is1d) {
+                const sum = mag + levels[3] + levels[4];
+                ctx = 26 + (sum > 512 ? 4 : sum + 64 >> 7);
             }
-
-            // get_lo_ctx: the context from the levels around, and the sum of the nearest (hiMag)
-            let hiMag = 0;
-            const loCtx = (lv: number, x: number, y: number): number => {
-                let mg = levels[lv + 1] + levels[lv + stride];
-                let off: number;
-                if (txClass === TX_CLASS_2D) {
-                    mg += levels[lv + stride + 1];
-                    hiMag = mg;
-                    mg += levels[lv + 2] + levels[lv + 2 * stride];
-                    off = LO_CTX_OFFSETS[offsets + Math.min(y, 4) * 5 + Math.min(x, 4)];
-                } else {
-                    mg += levels[lv + 2];
-                    hiMag = mg;
-                    mg += levels[lv + 3] + levels[lv + 4];
-                    off = 26 + (y > 1 ? 10 : y * 5);
-                }
-                return off + (mg > 512 ? 4 : mg + 64 >> 7);
-            };
-            const position = (i: number): [number, number, number] => {
-                if (txClass === TX_CLASS_2D) {
-                    const r = (scanTable as Uint16Array)[i];
-                    return [r, r >> shift, r & mask];
-                }
-                const x = i & mask, y = i >> shift;
-                return [txClass === TX_CLASS_H ? i : x << shift2 | y, x, y];
-            };
-
-            const [r, x, y] = position(eob);
-            rc = r;
-            if (eobTok === 2) {
-                ctx = (txClass === TX_CLASS_2D ? (x | y) > 1 : y !== 0) ? 14 : 7;
-                tok = m.hiTok(cdf, hiCdf + ctx * 4);
-                levelTok = tok + (3 << 6);
-            }
-            cf[rc] = tok << 11;
-            levels[x * stride + y] = levelTok;
-            for (let i = eob - 1; i > 0; i--) {
-                const [rcI, xi, yi0] = position(i);
-                const lv = xi * stride + yi0;
-                ctx = loCtx(lv, xi, yi0);
-                const yi = txClass === TX_CLASS_2D ? yi0 | xi : yi0;
-                tok = m.symbol(cdf, loCdf + ctx * 4, 3);
-                if (tok === 3) {
-                    mag = hiMag & 63;
-                    ctx = (yi > (txClass === TX_CLASS_2D ? 1 : 0) ? 14 : 7) + (mag > 12 ? 6 : mag + 1 >> 1);
-                    tok = m.hiTok(cdf, hiCdf + ctx * 4);
-                    levels[lv] = tok + (3 << 6);
-                    cf[rcI] = tok << 11 | rc;
-                    rc = rcI;
-                } else {
-                    levels[lv] = tok * 0x41;
-                    if (tok) {
-                        cf[rcI] = tok << 11 | rc;
-                        rc = rcI;
-                    } else cf[rcI] = 0;
-                }
-            }
-            // dc
-            ctx = txClass === TX_CLASS_2D ? 0 : loCtx(0, 0, 0);
             dcTok = m.symbol(cdf, loCdf + ctx * 4, 3);
             if (dcTok === 3) {
-                if (txClass === TX_CLASS_2D) hiMag = levels[1] + levels[stride] + levels[stride + 1];
-                mag = hiMag & 63;
-                ctx = mag > 12 ? 6 : mag + 1 >> 1;
-                dcTok = m.hiTok(cdf, hiCdf + ctx * 4);
+                mag &= 63;
+                dcTok = m.hiTok(cdf, hiCdf + (mag > 12 ? 6 : mag + 1 >> 1) * 4);
             }
+            // (the levels are left zero for the next block, those of the 2D class below)
+            if (is1d) levels.fill(0, 0, 16 * 16);
         } else {
             const tokBr = m.symbol(cdf, eobCdf, 2);
             dcTok = 1 + tokBr;
@@ -1553,26 +1487,7 @@ export class TileDecoder {
             culLevel = dcTok;
             cf[0] = dcSign ? -dcDq : dcDq;
         }
-        if (rc) {
-            const acDq = dq[1];
-            do {
-                const sign = m.bool();
-                const rcTok = cf[rc];
-                let tok: number, d = qm ? (acDq * qm[rc] + 16) >> 5 : acDq;
-                if (rcTok >= 15 << 11) {
-                    tok = m.golomb() + 15 & 0xfffff;
-                    d = (d * tok & 0xffffff) >> dqShift;
-                    d = Math.min(d, cfMax + sign);
-                } else {
-                    tok = rcTok >> 11;
-                    d = (d * tok) >> dqShift;
-                    if (qm) d = Math.min(d, cfMax + sign);
-                }
-                culLevel += tok;
-                cf[rc] = sign ? -d : d;
-                rc = rcTok & 0x3ff;
-            } while (rc);
-        }
+        culLevel += m.coefSigns(cf, rc, levels, dq[1], qm, dqShift, cfMax);
         this.resCtx = Math.min(culLevel, 63) | dcSignLevel;
         return eob;
     }

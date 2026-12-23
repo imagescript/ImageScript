@@ -14,6 +14,7 @@ const WIN = 32;
  */
 export class SymbolDecoder {
     private pos: number;
+    // (as a signed integer: unsigned ones past 2^31 would be stored as floating point numbers)
     private dif = 0;
     private rng = 0x8000;
     private cnt = -15;
@@ -29,10 +30,10 @@ export class SymbolDecoder {
         do {
             if (this.pos >= this.end) {
                 // past the end the bits are ones
-                dif = (dif | ~(~0xff << c)) >>> 0;
+                dif |= ~(~0xff << c);
                 break;
             }
-            dif = (dif | (this.data[this.pos++] ^ 0xff) << c) >>> 0;
+            dif |= (this.data[this.pos++] ^ 0xff) << c;
             c -= 8;
         } while (c >= 0);
         this.dif = dif;
@@ -42,7 +43,7 @@ export class SymbolDecoder {
     private norm(dif: number, rng: number): void {
         const d = 15 ^ (31 ^ Math.clz32(rng));
         const cnt = this.cnt;
-        this.dif = (dif << d) >>> 0;
+        this.dif = dif << d;
         this.rng = rng << d;
         this.cnt = cnt - d;
         // (a negative count means the data has ended)
@@ -54,10 +55,9 @@ export class SymbolDecoder {
         const r = this.rng;
         let dif = this.dif;
         let v = (r >> 8 << 7) + MIN_PROB;
-        const vw = v * 65536;
-        const ret = dif >= vw ? 1 : 0;
+        const ret = dif >>> 16 >= v ? 1 : 0;
         if (ret) {
-            dif -= vw;
+            dif -= v << 16;
             v = r - v;
         }
         this.norm(dif, v);
@@ -69,10 +69,9 @@ export class SymbolDecoder {
         const r = this.rng;
         let dif = this.dif;
         let v = ((r >> 8) * (f >> PROB_SHIFT) >> (7 - PROB_SHIFT)) + MIN_PROB;
-        const vw = v * 65536;
-        const ret = dif >= vw ? 1 : 0;
+        const ret = dif >>> 16 >= v ? 1 : 0;
         if (ret) {
-            dif -= vw;
+            dif -= v << 16;
             v = r - v;
         }
         this.norm(dif, v);
@@ -104,7 +103,7 @@ export class SymbolDecoder {
             v = r * (cdf[o + val] >> PROB_SHIFT) >> (7 - PROB_SHIFT);
             v += MIN_PROB * (n - val);
         } while (c < v);
-        this.norm(this.dif - v * 65536, u - v);
+        this.norm(this.dif - (v << 16), u - v);
 
         if (this.allowUpdate) {
             const count = cdf[o + n];
@@ -144,6 +143,141 @@ export class SymbolDecoder {
             }
         }
         return tok;
+    }
+
+    /**
+     * the tokens of a transform block's coefficients from the last one (eob, whose token is given) down to 1, at the
+     * places order has (see coefOrder). The nonzero ones are left in cf as a list, token << 11 | place of the next one,
+     * whose first place is returned; levels has to be zero. The symbols are read here rather than with symbol(), for
+     * the decoder's state to stay in local variables
+     */
+    coefTokens(cdf: Uint16Array, loCdf: number, hiCdf: number, order: Int32Array, eob: number, last: number, stride: number, is1d: number, levels: Uint8Array, cf: Int32Array): number {
+        // the neighbors the contexts depend on: the first three for the high tokens, all for the low ones
+        const n3 = is1d ? 2 : stride + 1, n4 = is1d ? 3 : 2, n5 = is1d ? 4 : 2 * stride;
+        const allowUpdate = this.allowUpdate;
+        let p = order[eob];
+        let rc = p & 0x3ff;
+        cf[rc] = last << 11;
+        levels[p >> 10 & 0x3ff] = last < 3 ? last * 0x41 : last + (3 << 6);
+
+        let dif = this.dif, rng = this.rng, cnt = this.cnt;
+        for (let i = eob - 1; i > 0; i--) {
+            p = order[i];
+            const lv = p >> 10 & 0x3ff;
+            const near = levels[lv + 1] + levels[lv + stride] + levels[lv + n3];
+            const mag = near + levels[lv + n4] + levels[lv + n5];
+            let o = loCdf + (p >> 19 & 0xfc) + (mag > 512 ? 16 : mag + 64 >> 7 << 2);
+            let tok = 0;
+            for (;;) {
+                // symbol(cdf, o, 3)
+                const c = dif >>> 16, r = rng >> 8;
+                const c0 = cdf[o], c1 = cdf[o + 1], c2 = cdf[o + 2], count = cdf[o + 3];
+                const rate = 5 + (count >> 4);
+                let u = rng, v = (r * (c0 >> PROB_SHIFT) >> (7 - PROB_SHIFT)) + 3 * MIN_PROB, val = 0;
+                if (c < v) {
+                    u = v;
+                    v = (r * (c1 >> PROB_SHIFT) >> (7 - PROB_SHIFT)) + 2 * MIN_PROB;
+                    val = 1;
+                    if (c < v) {
+                        u = v;
+                        v = (r * (c2 >> PROB_SHIFT) >> (7 - PROB_SHIFT)) + MIN_PROB;
+                        val = 2;
+                        if (c < v) {
+                            u = v;
+                            v = 0;
+                            val = 3;
+                        }
+                    }
+                }
+                if (allowUpdate) {
+                    cdf[o] = val > 0 ? c0 + (32768 - c0 >> rate) : c0 - (c0 >> rate);
+                    cdf[o + 1] = val > 1 ? c1 + (32768 - c1 >> rate) : c1 - (c1 >> rate);
+                    cdf[o + 2] = val > 2 ? c2 + (32768 - c2 >> rate) : c2 - (c2 >> rate);
+                    if (count < 32) cdf[o + 3] = count + 1;
+                }
+                // norm()
+                u -= v;
+                const d = Math.clz32(u) - 16;
+                dif = dif - (v << 16) << d;
+                rng = u << d;
+                cnt -= d;
+                if (cnt < 0 && cnt + d >= 0) {
+                    this.dif = dif;
+                    this.cnt = cnt;
+                    this.refill();
+                    dif = this.dif;
+                    cnt = this.cnt;
+                }
+
+                // 3: the token is higher, which up to four more symbols tell
+                tok += val;
+                if (val < 3 || tok === 15) break;
+                if (tok === 3) {
+                    const m = near & 63;
+                    o = hiCdf + (28 << (p >> 20 & 1)) + (m > 12 ? 24 : m + 1 >> 1 << 2);
+                }
+            }
+            if (tok) {
+                levels[lv] = tok < 3 ? tok * 0x41 : tok + (3 << 6);
+                cf[p & 0x3ff] = tok << 11 | rc;
+                rc = p & 0x3ff;
+            }
+        }
+        this.dif = dif;
+        this.rng = rng;
+        this.cnt = cnt;
+        return rc;
+    }
+
+    /**
+     * the signs (and the rest of large values) of the coefficients coefTokens() left in cf, from the one at rc on: puts
+     * their dequantized values there, clears their levels and returns the sum of their tokens
+     */
+    coefSigns(cf: Int32Array, rc: number, levels: Uint8Array, dq: number, qm: Uint8Array | null, dqShift: number, cfMax: number): number {
+        let sum = 0;
+        let dif = this.dif, rng = this.rng, cnt = this.cnt;
+        while (rc) {
+            // bool(), without a branch on the sign, which can't be predicted: 0 if it's positive, otherwise -1
+            const v = (rng >> 8 << 7) + MIN_PROB;
+            const sign = (dif >>> 16) - v >> 31;
+            dif -= v << 16 & ~sign;
+            rng = v + (rng - 2 * v & ~sign);
+            const n = Math.clz32(rng) - 16;
+            dif <<= n;
+            rng <<= n;
+            cnt -= n;
+            if (cnt < 0 && cnt + n >= 0) {
+                this.dif = dif;
+                this.cnt = cnt;
+                this.refill();
+                dif = this.dif;
+                cnt = this.cnt;
+            }
+
+            const entry = cf[rc];
+            let tok = entry >> 11, d = qm ? (dq * qm[rc] + 16) >> 5 : dq;
+            if (tok === 15) {
+                this.dif = dif;
+                this.rng = rng;
+                this.cnt = cnt;
+                tok = this.golomb() + 15 & 0xfffff;
+                dif = this.dif;
+                rng = this.rng;
+                cnt = this.cnt;
+                d = Math.min((d * tok & 0xffffff) >> dqShift, cfMax - sign);
+            } else {
+                d = (d * tok) >> dqShift;
+                if (qm) d = Math.min(d, cfMax - sign);
+            }
+            sum += tok;
+            cf[rc] = (d ^ sign) - sign;
+            levels[rc] = 0;
+            rc = entry & 0x3ff;
+        }
+        this.dif = dif;
+        this.rng = rng;
+        this.cnt = cnt;
+        return sum;
     }
 
     /** Exp-Golomb coded value */

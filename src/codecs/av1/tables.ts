@@ -90,6 +90,35 @@ export function scan(tx: number): Uint16Array {
     return t.scans.subarray(SCAN_OFFSETS[tx], SCAN_OFFSETS[tx] + w * h);
 }
 
+const orders: Int32Array[] = [];
+
+/**
+ * the coefficients of a transform size and class in the order they're coded in, each packed as its place among the
+ * coefficients (10 bits), its place among the levels (10 bits, in rows of 16 for the 1D classes, otherwise the same),
+ * whether it's away from the start (1 bit) and the first of its low token's contexts
+ */
+export function coefOrder(tx: number, txClass: number): Int32Array {
+    const known = orders[tx * 3 + txClass];
+    if (known) return known;
+    const places = scan(tx);
+    const lw = Math.min(TXFM_DIMENSIONS[tx * 8 + 2], 3) + 2, lh = Math.min(TXFM_DIMENSIONS[tx * 8 + 3], 3) + 2;
+    const order = new Int32Array(places.length);
+    // (the tables of tall, wide and square transforms)
+    const nonsquare = tx >= RTX_4X8 ? 1 : 0, offsets = (nonsquare + (tx & nonsquare)) * 25;
+    for (let i = 0; i < order.length; i++) {
+        if (txClass === TX_CLASS_2D) {
+            const rc = places[i], x = rc >> lh, y = rc & (1 << lh) - 1;
+            order[i] = rc | rc << 10 | ((x | y) > 1 ? 1 : 0) << 20 | LO_CTX_OFFSETS[offsets + Math.min(y, 4) * 5 + Math.min(x, 4)] << 21;
+        } else {
+            const shift = txClass === TX_CLASS_H ? lh : lw;
+            const x = i & (1 << shift) - 1, y = i >> shift;
+            const rc = txClass === TX_CLASS_H ? i : x << lh | y;
+            order[i] = rc | (x * 16 + y) << 10 | (y ? 1 : 0) << 20 | 26 + Math.min(y, 2) * 5 << 21;
+        }
+    }
+    return orders[tx * 3 + txClass] = order;
+}
+
 /** a dequantizer: bit depth index (0: 8, 1: 10, 2: 12), qindex, DC (0) or AC (1) */
 export function dequant(hbd: number, qidx: number, ac: number): number {
     return load().dq[(hbd * 256 + qidx) * 2 + ac];
