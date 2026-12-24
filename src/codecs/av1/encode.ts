@@ -2,8 +2,8 @@
  * Encodes AV1 still pictures (intra frames with reduced still picture headers): the syntax and contexts mirror the
  * decoder's (decode.ts, ported from dav1d: Copyright (c) 2018-2021, VideoLAN and dav1d authors, Copyright (c) 2018, Two
  * Orioles, LLC, BSD-2-Clause License), the reconstruction uses its predictors and inverse transforms, so the encoder's
- * reconstruction is the decoder's output. Partitions (none, halves or split, 64x64 to 8x8), intra modes, palettes and
- * transform types are chosen by rate and distortion, coefficients quantized by rate and distortion, the loop filter
+ * reconstruction is the decoder's output. Partitions (none, halves or split, 64x64 to 8x8; at effort 0 estimated from
+ * the source), intra modes, palettes and transform types are chosen by rate and distortion, coefficients quantized by rate and distortion, the loop filter
  * level (around libaom's guess from the quantizer: Copyright (c) 2016, Alliance for Open Media, BSD-2-Clause License)
  * and the CDEF strengths by the filtered frame's distortion. See THIRD_PARTY_NOTICES.md
  */
@@ -81,15 +81,41 @@ const smFlag = (mode: number): number => mode === SMOOTH_PRED || mode === SMOOTH
 // the approximate bits of a quantized coefficient magnitude (with its sign)
 const ZERO_BITS = 0.6;
 const coefBits = (q: number): number => q === 0 ? ZERO_BITS : q === 1 ? 2.2 : q === 2 ? 3.4 : q < 15 ? 4.6 + Math.log2(q - 2) : 9 + 2 * Math.log2(q - 14);
+const COEF_BITS = Float64Array.from({ length: 256 }, (_, q) => coefBits(q));
+// (of the end of block, by its scan index)
+const EOB_BITS = Float64Array.from({ length: 32 * 32 }, (_, i) => 2 + 1.5 * Math.log2(i + 2));
 
 // whether the 8 most frequent of colors (their counts) cover most of n pixels (palettes are rarely better otherwise)
+const top = new Uint32Array(8);
 const mostlyFew = (counts: number[], n: number): boolean => {
     if (counts.length <= 8) return true;
-    const top = counts.slice().sort((a, b) => b - a);
+    top.fill(0);
     let sum = 0;
-    for (let i = 0; i < 8; i++) sum += top[i];
+    for (const c of counts) {
+        if (c <= top[7]) continue;
+        sum += c - top[7];
+        let i = 7;
+        for (; i && top[i - 1] < c; i--) top[i] = top[i - 1];
+        top[i] = c;
+    }
     return sum >= n * 0.7;
 };
+
+// copies w x h pixels (w: a multiple of 4), from index a of one array to index b of another
+function copyBlock(from: Uint16Array, a: number, fromStride: number, to: Uint16Array, b: number, toStride: number, w: number, h: number): void {
+    for (let y = 0; y < h; y++, a += fromStride, b += toStride) {
+        if (w >= 64) {
+            to.set(from.subarray(a, a + w), b);
+            continue;
+        }
+        for (let x = 0; x < w; x += 4) {
+            to[b + x] = from[a + x];
+            to[b + x + 1] = from[a + x + 1];
+            to[b + x + 2] = from[a + x + 2];
+            to[b + x + 3] = from[a + x + 3];
+        }
+    }
+}
 
 class TileEncoder {
     private seq: SequenceHeader;
@@ -136,6 +162,32 @@ class TileEncoder {
     private rdoDrop = new Float64Array(32 * 32);
     private ac = new Int16Array(32 * 32);
     private pairCounts = new Uint32Array(65536);
+    private lumaCounts = new Uint32Array(256);
+    // (of estimatePalette)
+    private indices = new Uint8Array(64 * 64);
+    private colors = new Uint16Array(8);
+    private sharedIndices = false;
+    // pixels kept while others are tried: two planes of a block, all planes of an area (per level: 64x64 to 16x16)
+    private kept = [0, 1].map(() => new Uint16Array(64 * 64));
+    private keptAreas = [64, 32, 16].map(n => [0, 1, 2].map(() => new Uint16Array(n * n)));
+    // whether the next luma transform has the residuals of the last one (in res), their squared error
+    private sameResiduals = false;
+    private residualError = 0;
+    // whether partitions are estimated from the source (effort 0; not of lossless frames, whose transforms are all 4x4):
+    // per level (64x64 to 16x16) whether each block of the superblock is split
+    private estimated: boolean;
+    private splits = [1, 4, 16].map(n => new Uint8Array(n));
+    // whether the superblock has few luma values (its colors may only differ in chroma, which is estimated then too)
+    private fewLumas = false;
+    // the cost of the last quantized coefficients, their energy (both in squared pixels), the cost above which a
+    // transform's reconstruction isn't needed
+    private quantizedCost = 0;
+    private energy = 0;
+    private costLimit = Infinity;
+    // the scan index of the last coefficient of the last transform
+    private lastEob = -1;
+    // the most colors of blocks that palettes are tried for
+    private maxColors: number;
     // the bits of the last block's coefficients (estimated), whether it had any
     private bits = 0;
     private coded = false;
@@ -167,6 +219,8 @@ class TileEncoder {
         this.aPal = new Uint16Array(buffer, o + 1 & ~1, n * 24);
         this.cdefChoice = new Int8Array(f.cdefIdx.length);
         this.lossless = this.hdr.allLossless;
+        this.estimated = !params.effort && !this.lossless;
+        this.maxColors = params.effort ? 64 : this.lossless ? 8 : 24;
         const q = this.hdr.quant;
         this.dq = [[dequant(0, q.yac, 0), dequant(0, q.yac, 1)], [dequant(0, q.yac + q.udcDelta, 0), dequant(0, q.yac + q.uacDelta, 1)], [dequant(0, q.yac + q.vdcDelta, 0), dequant(0, q.yac + q.vacDelta, 1)]];
         // (distortion is in squared pixels; the AC quantizer is about 8 times a pixel step)
@@ -316,7 +370,12 @@ class TileEncoder {
     private search(bl: number, node: EdgeNode): { node: Node, cost: number } {
         const f = this.f, hsz = 16 >> bl;
         const haveH = f.bw > this.bx + hsz, haveV = f.bh > this.by + hsz;
-        const split = (quarters: number[]): { node: Node, cost: number } => {
+        if (this.estimated && bl === BL_64X64) {
+            this.fewLumas = f.layout !== 0 && this.countLumas(32) <= 32;
+            this.estimatePartitions(bl, this.bx, this.by);
+        }
+        // (not further once they cost more than limit)
+        const split = (quarters: number[], limit = Infinity): { node: Node, cost: number } => {
             const kids: Array<Node | null> = [null, null, null, null];
             let cost = 0;
             for (const k of quarters) {
@@ -328,6 +387,7 @@ class TileEncoder {
                 this.by -= dy;
                 kids[k] = r.node;
                 cost += r.cost;
+                if (cost > limit) break;
             }
             return { node: { bp: PARTITION_SPLIT, b: null, kids }, cost };
         };
@@ -340,7 +400,16 @@ class TileEncoder {
             const r = this.searchBlock(bs, node.o);
             return { node: { bp: PARTITION_NONE, b: r.b, kids: [] }, cost: r.cost };
         }
-        const saved = this.saveArea(bl), entryContexts = this.saveContexts(bs);
+        if (this.estimated) {
+            const shift = 5 - bl;
+            if (this.splits[bl - 1][((this.by & 15) >> shift << bl - 1) + ((this.bx & 15) >> shift)]) return split([0, 1, 2, 3]);
+            const r = this.searchBlock(bs, node.o);
+            return { node: { bp: PARTITION_NONE, b: r.b, kids: [] }, cost: r.cost };
+        }
+        // (costs above these multiples of the other choice's change nothing: neither chosen nor close enough for the
+        // halves; with a margin for rounding)
+        const least = 0.9 / 1.000001, most = 1.3 * 1.000001;
+        const entryContexts = this.saveContexts(bs);
         let result: { node: Node, cost: number }, noneCost: number, splitCost: number;
         if (bl <= BL_64X64 + 1) {
             // 64x64 and 32x32: the quarters first, the whole block only if few of them split further (rarely better
@@ -348,14 +417,14 @@ class TileEncoder {
             const sp = split([0, 1, 2, 3]);
             const deeper = sp.node.kids.filter(k => k && k.bp === PARTITION_SPLIT).length;
             if (this.params.effort < 2 && deeper >= (bl === BL_64X64 ? 2 : 4)) return { node: sp.node, cost: sp.cost + this.lambda * 2 };
-            const spArea = this.saveArea(bl), contexts = this.saveContexts(bs);
-            this.restoreArea(bl, saved);
-            const none = this.searchBlock(bs, node.o);
-            noneCost = none.cost + this.lambda;
+            this.saveArea(bl);
+            const contexts = this.saveContexts(bs);
             splitCost = sp.cost + this.lambda * 2;
+            const none = this.searchBlock(bs, node.o, most * splitCost);
+            noneCost = none.cost + this.lambda;
             if (noneCost < splitCost) result = { node: { bp: PARTITION_NONE, b: none.b, kids: [] }, cost: noneCost };
             else {
-                this.restoreArea(bl, spArea);
+                this.restoreArea(bl);
                 this.restoreContexts(contexts);
                 result = { node: sp.node, cost: splitCost };
             }
@@ -363,14 +432,13 @@ class TileEncoder {
             // 16x16: the whole block first (one without coefficients, or with few, is rarely worth splitting)
             const none = this.searchBlock(bs, node.o);
             if ((none.b.skip || none.bits < 30) && this.params.effort < 2) return { node: { bp: PARTITION_NONE, b: none.b, kids: [] }, cost: none.cost + this.lambda };
-            const noneArea = this.saveArea(bl);
-            this.restoreArea(bl, saved);
-            const sp = split([0, 1, 2, 3]);
+            this.saveArea(bl);
             // (the partition symbols: about a bit each)
             noneCost = none.cost + this.lambda;
+            const sp = split([0, 1, 2, 3], noneCost / least);
             splitCost = sp.cost + this.lambda * 2;
             if (noneCost < splitCost) {
-                this.restoreArea(bl, noneArea);
+                this.restoreArea(bl);
                 this.modeContexts(bs, none.b);
                 result = { node: { bp: PARTITION_NONE, b: none.b, kids: [] }, cost: noneCost };
             } else result = { node: sp.node, cost: splitCost };
@@ -379,21 +447,123 @@ class TileEncoder {
         // quarters rarely split further (they rarely win otherwise); below effort 2 only the halves that differ more
         const ratio = noneCost / splitCost, deeper = result.node.bp === PARTITION_SPLIT ? result.node.kids.filter(k => k && k.bp !== PARTITION_NONE).length : 0;
         if (this.params.effort && ratio >= 0.9 && ratio < 1.3 && deeper <= 1) {
-            let bestArea = this.saveArea(bl), bestContexts = this.saveContexts(bs);
+            this.saveArea(bl);
+            let bestContexts = this.saveContexts(bs);
             for (const bp of this.params.effort > 1 ? [PARTITION_H, PARTITION_V] : [this.halvesDirection(bs)]) {
-                this.restoreArea(bl, saved);
                 this.restoreContexts(entryContexts);
-                const r = this.halves(bl, bp, node);
+                const r = this.halves(bl, bp, node, result.cost);
                 if (r.cost < result.cost) {
                     result = r;
-                    bestArea = this.saveArea(bl);
+                    this.saveArea(bl);
                     bestContexts = this.saveContexts(bs);
                 }
             }
-            this.restoreArea(bl, bestArea);
+            this.restoreArea(bl);
             this.restoreContexts(bestContexts);
         }
         return result;
+    }
+
+    // the luma values of a superblock (counted up to max + 1)
+    private countLumas(max: number): number {
+        const f = this.f, src = this.src[0], stride = f.strides[0], counts = this.lumaCounts.fill(0);
+        const w = Math.min(16, f.bw - this.bx) * 4, h = Math.min(16, f.bh - this.by) * 4, o = this.by * 4 * stride + this.bx * 4;
+        let n = 0;
+        for (let y = 0; y < h && n <= max; y++) for (let x = 0; x < w && n <= max; x++) if (!counts[src[o + y * stride + x]]++) n++;
+        return n;
+    }
+
+    // decides which blocks of a superblock are split (splits), from a block of level bl at bx, by: by the costs of the
+    // source as one transform per block (or a palette), predicted from the source. Returns the least cost
+    private estimatePartitions(bl: number, bx: number, by: number): number {
+        const f = this.f, size = 32 >> bl, half = size >> 1;
+        if (bx >= f.bw || by >= f.bh) return 0;
+        let whole = Infinity;
+        if (bx + size <= f.bw && by + size <= f.bh) {
+            // (the modes: about 6 bits)
+            whole = 6 * this.lambda;
+            for (let p = 0; p < (this.fewLumas ? 3 : 1); p++) whole += this.estimateBlock(p, bl, bx, by);
+        }
+        if (bl === BL_8X8) return whole;
+        // (the partition symbol: about a bit)
+        let split = this.lambda;
+        for (let k = 0; k < 4; k++) split += this.estimatePartitions(bl + 1, bx + (k & 1 ? half : 0), by + (k & 2 ? half : 0));
+        const shift = 5 - bl;
+        this.splits[bl - 1][((by & 15) >> shift << bl - 1) + ((bx & 15) >> shift)] = split < whole ? 1 : 0;
+        return Math.min(whole, split);
+    }
+
+    // the approximate cost of a plane of a square block (without its modes): the source's pixels predicted from those
+    // around it (their mean, the ones above or left, or smoothly from both: the one with the least error) and
+    // transformed by a DCT, or a palette
+    private estimateBlock(plane: number, bl: number, bx: number, by: number): number {
+        const src = this.src[plane], stride = this.f.strides[plane], sx = plane ? this.ssx : 0, sy = plane ? this.ssy : 0;
+        const res = this.res, tx = 5 - bl - sx, n = 4 << tx, o = (by * 4 >> sy) * stride + (bx * 4 >> sx), above = o - stride;
+        let dc = 0;
+        if (by) for (let i = 0; i < n; i++) dc += src[above + i];
+        if (bx) for (let i = 0; i < n; i++) dc += src[o - 1 + i * stride];
+        dc = bx || by ? dc / (bx && by ? 2 * n : n) : 128;
+        let mode = DC_PRED, right = 0, bottom = 0;
+        if (bx && by) {
+            right = src[above + n - 1];
+            bottom = src[o - 1 + (n - 1) * stride];
+            // (of every other pixel and row of large blocks)
+            const step = n > 8 ? 2 : 1;
+            let mean = 0, vertical = 0, horizontal = 0, smooth = 0;
+            for (let y = 0; y < n; y += step) {
+                const row = o + y * stride, l = src[row - 1];
+                for (let x = 0; x < n; x += step) {
+                    const v = src[row + x], a = src[above + x];
+                    const e = v - (a * (n - y) + bottom * y + l * (n - x) + right * x) / (2 * n);
+                    mean += (v - dc) * (v - dc);
+                    vertical += (v - a) * (v - a);
+                    horizontal += (v - l) * (v - l);
+                    smooth += e * e;
+                }
+            }
+            const least = Math.min(mean, vertical, horizontal, smooth);
+            mode = least === mean ? DC_PRED : least === vertical ? VERT_PRED : least === horizontal ? HOR_PRED : SMOOTH_PRED;
+        }
+        let sse = 0;
+        for (let y = 0; y < n; y++) {
+            const row = o + y * stride, l = mode === DC_PRED ? 0 : src[row - 1];
+            for (let x = 0; x < n; x++) {
+                const p = mode === DC_PRED ? dc : mode === VERT_PRED ? src[above + x] : mode === HOR_PRED ? l
+                    : (src[above + x] * (n - y) + bottom * y + l * (n - x) + right * x) / (2 * n);
+                const e = res[y * n + x] = src[row + x] - p;
+                sse += e * e;
+            }
+        }
+        if (plane < 2) this.sharedIndices = false;
+        if (sse < this.zeroBound(plane, tx)) return sse;
+        forwardTransform(res, tx, DCT_DCT, this.coefs);
+        this.quantize(plane, tx, DCT_DCT, this.coefs, this.q, Math.min(n, 32) ** 2);
+        // (64x64 transforms only have the lowest 32x32 coefficients: the others' energy is lost)
+        const cost = this.quantizedCost + (tx === TX_64X64 ? Math.max(0, sse - this.energy) : 0);
+        return n < 8 ? cost : Math.min(cost, this.estimatePalette(plane, o, n));
+    }
+
+    // the approximate cost of a palette for n x n pixels of a plane of 2 to 8 values (infinite for others), like
+    // paletteLuma's; V's shares U's color indices
+    private estimatePalette(plane: number, o: number, n: number): number {
+        const src = this.src[plane], stride = this.f.strides[plane], idx = this.indices, colors = this.colors;
+        let k = 0;
+        for (let y = 0; y < n; y++) {
+            for (let x = 0; x < n; x++) {
+                const v = src[o + y * stride + x];
+                let c = 0;
+                while (c < k && colors[c] !== v) c++;
+                if (c === k) {
+                    if (k === 8) return Infinity;
+                    colors[k++] = v;
+                }
+                idx[y * n + x] = c;
+            }
+        }
+        if (k < 2) return Infinity;
+        if (this.sharedIndices) return this.lambda * 8 * k;
+        this.sharedIndices = plane === 1;
+        return this.lambda * (25 + 5 * (k - 1) + colorIndexBits(idx, n, n, n, k));
     }
 
     // the halves (PARTITION_H or PARTITION_V) whose luma means explain more of the block's variance
@@ -413,14 +583,16 @@ class TileEncoder {
         return Math.abs(2 * top - all) >= Math.abs(2 * left - all) ? PARTITION_H : PARTITION_V;
     }
 
-    // a block as two halves (PARTITION_H: top and bottom, PARTITION_V: left and right)
-    private halves(bl: number, bp: number, node: EdgeNode): { node: Node, cost: number } {
+    // a block as two halves (PARTITION_H: top and bottom, PARTITION_V: left and right), if they may cost less than limit
+    // (else their cost is infinite)
+    private halves(bl: number, bp: number, node: EdgeNode, limit: number): { node: Node, cost: number } {
         const hsz = 16 >> bl, bs = BLOCK_SIZES[(bl * 10 + bp) * 2], edges = bp === PARTITION_H ? node.h : node.v;
         const dx = bp === PARTITION_V ? hsz : 0, dy = bp === PARTITION_H ? hsz : 0;
-        const first = this.searchBlock(bs, edges[0]);
+        const first = this.searchBlock(bs, edges[0], limit * 1.000001);
+        if (first.cost >= limit) return { node: { bp, b: null, kids: [] }, cost: Infinity };
         this.bx += dx;
         this.by += dy;
-        const second = this.searchBlock(bs, edges[1]);
+        const second = this.searchBlock(bs, edges[1], (limit - first.cost) * 1.000001);
         this.bx -= dx;
         this.by -= dy;
         const leaf = (b: Block): Node => ({ bp: PARTITION_NONE, b, kids: [] });
@@ -428,28 +600,26 @@ class TileEncoder {
         return { node: { bp, b: null, kids: [leaf(first.b), leaf(second.b)] }, cost: first.cost + second.cost + this.lambda * 3 };
     }
 
-    // the pixels of a block (all planes) at the current position
-    private saveArea(bl: number): Uint16Array[] {
-        const f = this.f, n = 64 >> (bl - 1);
-        return f.planes.map((plane, p) => {
-            const sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
-            const w = n >> sx, h = n >> sy, x0 = this.bx * 4 >> sx, y0 = this.by * 4 >> sy, out = new Uint16Array(w * h);
-            for (let y = 0; y < h; y++) out.set(plane.subarray((y0 + y) * stride + x0, (y0 + y) * stride + x0 + w), y * w);
-            return out;
-        });
-    }
-
-    private restoreArea(bl: number, saved: Uint16Array[]): void {
+    // keeps the pixels of an area (all planes) at the current position
+    private saveArea(bl: number): void {
         const f = this.f, n = 64 >> (bl - 1);
         f.planes.forEach((plane, p) => {
             const sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
-            const w = n >> sx, h = n >> sy, x0 = this.bx * 4 >> sx, y0 = this.by * 4 >> sy;
-            for (let y = 0; y < h; y++) plane.set(saved[p].subarray(y * w, y * w + w), (y0 + y) * stride + x0);
+            copyBlock(plane, (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx), stride, this.keptAreas[bl - 1][p], 0, n >> sx, n >> sx, n >> sy);
         });
     }
 
-    // the modes of a block (by rate and distortion), its reconstruction left in the frame
-    private searchBlock(bs: number, edgeFlags: number): { b: Block, cost: number, bits: number } {
+    private restoreArea(bl: number): void {
+        const f = this.f, n = 64 >> (bl - 1);
+        f.planes.forEach((plane, p) => {
+            const sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
+            copyBlock(this.keptAreas[bl - 1][p], 0, n >> sx, plane, (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx), stride, n >> sx, n >> sy);
+        });
+    }
+
+    // the modes of a block (by rate and distortion), its reconstruction left in the frame; its cost is infinite (and its
+    // chroma isn't searched) if the luma alone costs more than limit
+    private searchBlock(bs: number, edgeFlags: number, limit = Infinity): { b: Block, cost: number, bits: number } {
         const f = this.f, layout = f.layout;
         const lw4 = bdim(bs, 2), lh4 = bdim(bs, 3);
         const b: Block = {
@@ -463,28 +633,36 @@ class TileEncoder {
         const angles = lw4 + lh4 >= 2 && this.params.effort > 1 ? [-3, -2, -1, 0, 1, 2, 3] : [0];
 
         // luma: the predictions' SATD first, then the best few coded
-        const candidates: Array<{ mode: number, angle: number, est: number }> = [];
-        for (let mode = DC_PRED; mode <= PAETH_PRED; mode++) {
-            for (const angle of isDirectional(mode) ? angles : [0]) {
-                b.yMode = mode;
-                b.yAngle = angle;
-                this.predictLuma(bs, edgeFlags, b);
-                candidates.push({ mode, angle, est: this.satd(0, bs) + sadLambda * (mode === DC_PRED ? 2 : 4.5 + (isDirectional(mode) && lw4 + lh4 >= 2 ? 1.5 : 0)) });
-            }
+        const candidates: Array<{ mode: number, angle: number, est: number }> = [], effort = this.params.effort;
+        // (an estimate ends once it can't be chosen: above 1.2 times the best, or the third (effort 2))
+        let e1 = Infinity, e2 = Infinity, e3 = Infinity;
+        const estimate = (mode: number, angle: number, extra: number): void => {
+            b.yMode = mode;
+            b.yAngle = angle;
+            this.predictLuma(bs, edgeFlags, b);
+            const est = this.satd(0, bs, (effort > 1 ? e3 : 1.2 * e1) - extra) + extra;
+            candidates.push({ mode, angle, est });
+            if (est < e1) [e1, e2, e3] = [est, e1, e2];
+            else if (est < e2) [e2, e3] = [est, e2];
+            else if (est < e3) e3 = est;
+        };
+        // (the Paeth predictor leaves sharp edges, which 64x64 transforms can't correct without the upper frequencies: not
+        // tried where no smaller blocks are)
+        const lastMode = (tx: number): number => this.estimated && tdim(tx, MAX) === TX_64X64 ? PAETH_PRED - 1 : PAETH_PRED;
+        for (let mode = DC_PRED; mode <= lastMode(b.tx); mode++) {
+            const extra = sadLambda * (mode === DC_PRED ? 2 : 4.5 + (isDirectional(mode) && lw4 + lh4 >= 2 ? 1.5 : 0));
+            for (const angle of isDirectional(mode) ? angles : [0]) estimate(mode, angle, extra);
         }
-        // (effort 1: the deltas of the best directional mode only, if it's about as good as the best)
+        // (below effort 2: the deltas of the best directional mode only, if it's about as good as the best; none for
+        // lossless frames at effort 0)
+        const near = effort ? 1.2 : this.lossless ? 0 : 1.05;
         const directional = candidates.filter(c => isDirectional(c.mode)).sort((x, y) => x.est - y.est)[0];
-        if (this.params.effort === 1 && lw4 + lh4 >= 2 && directional && directional.est <= 1.2 * Math.min(...candidates.map(c => c.est))) {
-            for (const angle of [-3, -2, -1, 1, 2, 3]) {
-                b.yMode = directional.mode;
-                b.yAngle = angle;
-                this.predictLuma(bs, edgeFlags, b);
-                candidates.push({ mode: directional.mode, angle, est: this.satd(0, bs) + sadLambda * 6 });
-            }
+        if (effort < 2 && lw4 + lh4 >= 2 && directional && directional.est <= near * Math.min(...candidates.map(c => c.est))) {
+            for (const angle of [-3, -2, -1, 1, 2, 3]) estimate(directional.mode, angle, sadLambda * 6);
         }
         candidates.sort((x, y) => x.est - y.est);
         // (the best one's reconstruction kept)
-        let best = Infinity, bestMode = candidates[0], dist = 0, bits = 0, coded = false, kept: Uint16Array | null = null, bestTx = DCT_DCT;
+        let best = Infinity, bestMode = candidates[0], dist = 0, bits = 0, coded = false, detailed = false, kept = false, bestTx = DCT_DCT;
         // (below effort 2 only those about as good as the best)
         const close = this.params.effort < 2 ? 1.1 : Infinity;
         const tries = candidates.slice(0, [1, 2, 3][this.params.effort]).filter(c => c.est <= candidates[0].est * close);
@@ -499,21 +677,22 @@ class TileEncoder {
                 dist = d;
                 bits = this.bits;
                 coded = this.coded;
-                if (i < tries.length - 1) kept = this.savePlane(0, bs);
-                else kept = null;
+                detailed = this.lastEob > 0;
+                kept = i < tries.length - 1;
+                if (kept) this.savePlane(0, bs, 0);
             }
         }
         b.yMode = bestMode.mode;
         b.yAngle = bestMode.angle;
-        if (kept) this.restorePlane(0, bs, kept);
+        if (kept) this.restorePlane(0, bs, 0);
         // the transform depth (effort 2): smaller transforms, each predicted from the reconstruction of the previous ones
         // (the depth's symbol: about 1 bit for none, 3 for the others)
         if (this.hdr.txMode === 2 && tdim(b.tx, MAX) > TX_4X4) {
             const modeBits = b.yMode === DC_PRED ? 2 : 4.5, maxDepth = Math.min(tdim(b.tx, MAX), 2);
-            let keptDepth: Uint16Array | null = null, bestDepthCost = best + lambda, bestTxSize = b.tx;
+            let bestDepthCost = best + lambda, bestTxSize = b.tx;
+            this.savePlane(0, bs, 0);
             for (let depth = 1, tx = b.tx; depth <= maxDepth; depth++) {
                 tx = tdim(tx, SUB);
-                if (!keptDepth) keptDepth = this.savePlane(0, bs);
                 b.tx = tx;
                 const d = this.codeLuma(bs, edgeFlags, b);
                 const cost = d + lambda * (this.bits + modeBits + 2 + depth);
@@ -523,85 +702,94 @@ class TileEncoder {
                     bits = this.bits + 1;
                     coded = this.coded;
                     bestTxSize = tx;
-                    if (depth < maxDepth) keptDepth = this.savePlane(0, bs);
-                } else if (depth === maxDepth && keptDepth) this.restorePlane(0, bs, keptDepth);
+                    if (depth < maxDepth) this.savePlane(0, bs, 0);
+                } else if (depth === maxDepth) this.restorePlane(0, bs, 0);
             }
             b.tx = bestTxSize;
         }
-        // the transform type (signaled up to 16x16; of the 2D ones): ADST combinations, identity
-        if (tdim(b.tx, MAX) <= TX_16X16 && this.params.effort && coded && !this.lossless) {
+        const tryPalette = (): void => {
+            const r = palAllowed ? this.paletteLuma(bs, edgeFlags, b, dist + lambda * (bits + (b.yMode === DC_PRED ? 2 : 4.5))) : null;
+            if (!r) return;
+            dist = r.dist;
+            bits = r.bits;
+            coded = r.coded;
+        };
+        // (effort 0: first, instead of the transform types)
+        if (!effort) tryPalette();
+        // the transform type (signaled up to 16x16; of the 2D ones): ADST combinations, identity (effort 0: not all, and
+        // only for more than a DC coefficient)
+        if (tdim(b.tx, MAX) <= TX_16X16 && coded && !this.lossless && (effort || detailed && !b.palSz[0])) {
             // (the type's symbol: about 1 bit for DCT, 2.5 for the others)
-            let keptTx = this.savePlane(0, bs), bestTxCost = best + lambda;
+            this.savePlane(0, bs, 0);
+            let bestTxCost = best + lambda;
             // (a block of one transform: its prediction is the same for each type)
             const single = tdim(b.tx, W) >= Math.min(bdim(bs, 0), this.f.bw - this.bx) && tdim(b.tx, H) >= Math.min(bdim(bs, 1), this.f.bh - this.by);
-            let prediction: Uint16Array | null = null;
             if (single) {
                 this.codeLuma(bs, edgeFlags, b, true);
-                prediction = this.savePlane(0, bs);
+                this.savePlane(0, bs, 1);
             }
-            for (const txtp of [ADST_ADST, ADST_DCT, DCT_ADST, IDTX]) {
+            for (const txtp of effort ? [ADST_ADST, ADST_DCT, DCT_ADST, IDTX] : [ADST_ADST, IDTX]) {
                 b.txtp = txtp;
-                if (prediction) this.restorePlane(0, bs, prediction);
-                const d = this.codeLuma(bs, edgeFlags, b, false, prediction !== null);
+                if (single && txtp !== ADST_ADST) this.restorePlane(0, bs, 1);
+                this.sameResiduals = single && txtp !== ADST_ADST;
+                if (!effort && single) this.costLimit = 1.05 * bestTxCost;
+                const d = this.codeLuma(bs, edgeFlags, b, false, single);
                 const cost = d + lambda * (this.bits + 2.5 + (b.yMode === DC_PRED ? 2 : 4.5));
                 if (cost < bestTxCost) {
                     bestTxCost = cost;
                     dist = d;
                     bits = this.bits + 1.5;
                     coded = this.coded;
-                    keptTx = this.savePlane(0, bs);
+                    this.savePlane(0, bs, 0);
                     bestTx = txtp;
                 }
             }
+            this.sameResiduals = false;
+            this.costLimit = Infinity;
             b.txtp = bestTx;
-            this.restorePlane(0, bs, keptTx);
+            this.restorePlane(0, bs, 0);
         }
-        if (palAllowed) {
-            const r = this.paletteLuma(bs, edgeFlags, b, dist + lambda * (bits + (b.yMode === DC_PRED ? 2 : 4.5)));
-            if (r) {
-                dist = r.dist;
-                bits = r.bits;
-                coded = r.coded;
-            }
-        }
+        if (effort) tryPalette();
+
+        if (dist + lambda * (bits + 1 + 3) > limit) return { b, cost: Infinity, bits };
 
         if (layout) {
             // chroma: the same with chroma from luma
             const cflAllowed = this.cflAllowed(bs);
             const uvCandidates: Array<{ mode: number, angle: number, alpha: number[], est: number }> = [];
-            for (let mode = DC_PRED; mode <= (cflAllowed ? CFL_PRED : PAETH_PRED); mode++) {
+            let uvLeast = Infinity;
+            const estimateUv = (mode: number, angle: number, alpha: number[], extra: number): void => {
+                b.uvMode = mode;
+                b.uvAngle = angle;
+                b.cflAlpha = alpha;
+                this.predictChroma(bs, edgeFlags, b);
+                const max = (effort > 1 ? Infinity : 1.2 * uvLeast) - extra, u = this.satd(1, bs, max);
+                const est = (u > max ? u : u + this.satd(2, bs, max - u)) + extra;
+                uvLeast = Math.min(uvLeast, est);
+                uvCandidates.push({ mode, angle, alpha, est });
+            };
+            for (let mode = DC_PRED; mode <= (cflAllowed ? CFL_PRED : lastMode(b.uvtx)); mode++) {
                 if (mode === CFL_PRED) {
                     const alpha = this.cflAlphas(bs, b);
                     // (both zero isn't allowed)
                     if (!alpha[0] && !alpha[1]) continue;
-                    b.uvMode = CFL_PRED;
-                    b.cflAlpha = alpha;
-                    this.predictChroma(bs, edgeFlags, b);
-                    uvCandidates.push({ mode, angle: 0, alpha, est: this.satd(1, bs) + this.satd(2, bs) + sadLambda * 7 });
+                    estimateUv(mode, 0, alpha, sadLambda * 7);
                     continue;
                 }
                 // (below effort 2: the modes that predict chroma best most often)
                 if (this.params.effort < 2 && mode !== b.yMode && mode !== DC_PRED && mode !== VERT_PRED && mode !== HOR_PRED && mode !== SMOOTH_PRED && mode !== PAETH_PRED) continue;
-                b.uvMode = mode;
-                b.uvAngle = 0;
-                this.predictChroma(bs, edgeFlags, b);
-                uvCandidates.push({ mode, angle: 0, alpha: [0, 0], est: this.satd(1, bs) + this.satd(2, bs) + sadLambda * (mode === DC_PRED ? 1.5 : 4) });
+                estimateUv(mode, 0, [0, 0], sadLambda * (mode === DC_PRED ? 1.5 : 4));
             }
             // (the deltas of the best directional mode; below effort 2 if it's about as good as the best)
             const uvDirectional = uvCandidates.filter(c => isDirectional(c.mode)).sort((x, y) => x.est - y.est)[0];
             const uvNear = this.params.effort < 2 ? 1.2 : Infinity;
             if (this.params.effort && lw4 + lh4 >= 2 && uvDirectional && uvDirectional.est <= uvNear * Math.min(...uvCandidates.map(c => c.est))) {
-                for (const angle of [-3, -2, -1, 1, 2, 3]) {
-                    b.uvMode = uvDirectional.mode;
-                    b.uvAngle = angle;
-                    this.predictChroma(bs, edgeFlags, b);
-                    uvCandidates.push({ mode: uvDirectional.mode, angle, alpha: [0, 0], est: this.satd(1, bs) + this.satd(2, bs) + sadLambda * 5.5 });
-                }
+                for (const angle of [-3, -2, -1, 1, 2, 3]) estimateUv(uvDirectional.mode, angle, [0, 0], sadLambda * 5.5);
             }
             uvCandidates.sort((x, y) => x.est - y.est);
-            let bestUv = Infinity, bestUvMode = uvCandidates[0], uvDist = 0, uvBits = 0, uvCoded = false, keptUv: Uint16Array[] | null = null;
+            let bestUv = Infinity, bestUvMode = uvCandidates[0], uvDist = 0, uvBits = 0, uvCoded = false, keptUv = false;
             const uvClose = this.params.effort < 2 ? 1.2 : Infinity;
-            const uvTries = uvCandidates.slice(0, [1, 2, 2][this.params.effort]).filter(c => c.est <= uvCandidates[0].est * uvClose);
+            const uvTries = uvCandidates.slice(0, effort || this.estimated ? 2 : 1).filter(c => c.est <= uvCandidates[0].est * uvClose);
             for (const [i, c] of uvTries.entries()) {
                 b.uvMode = c.mode;
                 b.uvAngle = c.angle;
@@ -614,16 +802,14 @@ class TileEncoder {
                     uvDist = d;
                     uvBits = this.bits;
                     uvCoded = this.coded;
-                    keptUv = i < uvTries.length - 1 ? [this.savePlane(1, bs), this.savePlane(2, bs)] : null;
+                    keptUv = i < uvTries.length - 1;
+                    if (keptUv) for (const p of [1, 2]) this.savePlane(p, bs, p - 1);
                 }
             }
             b.uvMode = bestUvMode.mode;
             b.uvAngle = bestUvMode.angle;
             b.cflAlpha = bestUvMode.alpha;
-            if (keptUv) {
-                this.restorePlane(1, bs, keptUv[0]);
-                this.restorePlane(2, bs, keptUv[1]);
-            }
+            if (keptUv) for (const p of [1, 2]) this.restorePlane(p, bs, p - 1);
             if (palAllowed) {
                 const r = this.paletteChroma(bs, edgeFlags, b, bestUv);
                 if (r) {
@@ -648,11 +834,13 @@ class TileEncoder {
         const bw = bdim(bs, 0) * 4, bh = bdim(bs, 1) * 4;
         const w = Math.min(bw, (f.bw - this.bx) * 4), h = Math.min(bh, (f.bh - this.by) * 4), o = this.by * 4 * stride + this.bx * 4;
         // (the source's colors: palettes for few of them)
-        const counts = new Uint32Array(256);
-        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) counts[src[o + y * stride + x]]++;
+        const counts = this.lumaCounts.fill(0), limit = this.maxColors;
+        let n = 0;
+        for (let y = 0; y < h && n <= limit; y++) for (let x = 0; x < w; x++) if (!counts[src[o + y * stride + x]]++) n++;
+        if (n < 2 || n > limit) return null;
         const values: number[][] = [], weights: number[] = [];
         for (let v = 0; v < 256; v++) if (counts[v]) { values.push([v]); weights.push(counts[v]); }
-        if (values.length < 2 || values.length > (this.params.effort ? 64 : 8) || !mostlyFew(weights, w * h)) return null;
+        if (!mostlyFew(weights, w * h)) return null;
         // (not if the palette's least bits cost more already)
         if (this.lambda * (15 + 5 * Math.min(values.length - 1, 7) + 0.08 * w * h) >= cost) return null;
         const colors = paletteColors(values, weights, 8).map(c => c[0]), k = colors.length;
@@ -673,15 +861,16 @@ class TileEncoder {
         const overhead = 3 + 10 + (k - 1) * Math.max(5, 32 - Math.clz32(maxDelta)) + colorIndexBits(idx, bw, w, h, k);
         // (not if the palette alone costs more)
         if (this.lambda * (overhead + 2) >= cost) return null;
-        const kept = this.savePlane(0, bs), mode = [b.yMode, b.yAngle, b.txtp];
+        this.savePlane(0, bs, 0);
+        const mode = [b.yMode, b.yAngle, b.txtp];
         b.yMode = DC_PRED;
         b.yAngle = 0;
         b.palSz[0] = k;
         b.pal.set(colors);
         b.palIdx = idx;
         let best: { dist: number, bits: number, coded: boolean } | null = null, bestCost = cost;
-        const txtps = tdim(b.tx, MAX) <= TX_16X16 && this.params.effort && !this.lossless ? [DCT_DCT, IDTX] : [this.lossless ? WHT_WHT : DCT_DCT];
-        let keptPal: Uint16Array | null = null, bestTx = DCT_DCT;
+        const txtps = tdim(b.tx, MAX) <= TX_16X16 && !this.lossless ? [DCT_DCT, IDTX] : [this.lossless ? WHT_WHT : DCT_DCT];
+        let keptPal = false, bestTx = DCT_DCT;
         for (const txtp of txtps) {
             b.txtp = txtp;
             const d = this.codeLuma(bs, edgeFlags, b);
@@ -691,8 +880,11 @@ class TileEncoder {
                 bestCost = c;
                 best = { dist: d, bits, coded: this.coded };
                 bestTx = txtp;
-                keptPal = txtps.length > 1 && txtp !== txtps[txtps.length - 1] ? this.savePlane(0, bs) : null;
-            } else if (best && keptPal) this.restorePlane(0, bs, keptPal);
+                // (exact already: no type is better)
+                if (!d) break;
+                keptPal = txtp !== txtps[txtps.length - 1];
+                if (keptPal) this.savePlane(0, bs, 1);
+            } else if (keptPal) this.restorePlane(0, bs, 1);
         }
         if (best) {
             b.txtp = bestTx;
@@ -701,7 +893,7 @@ class TileEncoder {
         [b.yMode, b.yAngle, b.txtp] = mode;
         b.palSz[0] = 0;
         b.palIdx = null;
-        this.restorePlane(0, bs, kept);
+        this.restorePlane(0, bs, 0);
         return null;
     }
 
@@ -712,7 +904,7 @@ class TileEncoder {
         const bw = (bdim(bs, 0) + ssx >> ssx) * 4, bh = (bdim(bs, 1) + ssy >> ssy) * 4;
         const w = (w4 + ssx >> ssx) * 4, h = (h4 + ssy >> ssy) * 4, o = (this.by * 4 >> ssy) * stride + (this.bx * 4 >> ssx);
         // (the pairs' counts, by U << 8 | V)
-        const counts = this.pairCounts, keys: number[] = [], limit = this.params.effort ? 64 : 8;
+        const counts = this.pairCounts, keys: number[] = [], limit = this.maxColors;
         for (let y = 0; y < h && keys.length <= limit; y++) {
             for (let x = 0; x < w; x++) {
                 const key = su[o + y * stride + x] << 8 | sv[o + y * stride + x];
@@ -741,7 +933,8 @@ class TileEncoder {
         for (let c = 1; c < k; c++) maxDelta = Math.max(maxDelta, colors[c][0] - colors[c - 1][0]);
         const overhead = 1 + 2 + 10 + (k - 1) * Math.max(5, 32 - Math.clz32(maxDelta)) + 8 * k + colorIndexBits(idx, bw, w, h, k);
         if (this.lambda * (overhead + 1.5) >= cost) return null;
-        const kept = [this.savePlane(1, bs), this.savePlane(2, bs)], mode = [b.uvMode, b.uvAngle], alpha = b.cflAlpha;
+        for (const p of [1, 2]) this.savePlane(p, bs, p - 1);
+        const mode = [b.uvMode, b.uvAngle], alpha = b.cflAlpha;
         b.uvMode = DC_PRED;
         b.uvAngle = 0;
         b.cflAlpha = [0, 0];
@@ -757,8 +950,7 @@ class TileEncoder {
         b.cflAlpha = alpha;
         b.palSz[1] = 0;
         b.palIdxUv = null;
-        this.restorePlane(1, bs, kept[0]);
-        this.restorePlane(2, bs, kept[1]);
+        for (const p of [1, 2]) this.restorePlane(p, bs, p - 1);
         return null;
     }
 
@@ -795,28 +987,27 @@ class TileEncoder {
         return (bdim(bs, 0) + this.ssx >> this.ssx) === 1 && (bdim(bs, 1) + this.ssy >> this.ssy) === 1;
     }
 
-    // a plane's pixels of a block
-    private savePlane(p: number, bs: number): Uint16Array {
+    // keeps a plane's pixels of a block (slot: 0 or 1)
+    private savePlane(p: number, bs: number, slot: number): void {
         const f = this.f, sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
-        const w = bdim(bs, 0) * 4 >> sx, h = bdim(bs, 1) * 4 >> sy, o = (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx);
-        const out = new Uint16Array(w * h);
-        for (let y = 0; y < h; y++) out.set(f.planes[p].subarray(o + y * stride, o + y * stride + w), y * w);
-        return out;
+        const w = bdim(bs, 0) * 4 >> sx, h = bdim(bs, 1) * 4 >> sy;
+        copyBlock(f.planes[p], (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx), stride, this.kept[slot], 0, w, w, h);
     }
 
-    private restorePlane(p: number, bs: number, saved: Uint16Array): void {
+    private restorePlane(p: number, bs: number, slot: number): void {
         const f = this.f, sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
-        const w = bdim(bs, 0) * 4 >> sx, h = bdim(bs, 1) * 4 >> sy, o = (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx);
-        for (let y = 0; y < h; y++) f.planes[p].set(saved.subarray(y * w, y * w + w), o + y * stride);
+        const w = bdim(bs, 0) * 4 >> sx, h = bdim(bs, 1) * 4 >> sy;
+        copyBlock(this.kept[slot], 0, w, f.planes[p], (this.by * 4 >> sy) * stride + (this.bx * 4 >> sx), stride, w, h);
     }
 
-    // the sum of absolute 4x4 Hadamard transformed differences of a plane's prediction (in the frame) and the source
-    private satd(p: number, bs: number): number {
+    // the sum of absolute 4x4 Hadamard transformed differences of a plane's prediction (in the frame) and the source (once
+    // it's above max: of the rows of 4x4 blocks so far)
+    private satd(p: number, bs: number, max: number): number {
         const f = this.f, sx = p ? this.ssx : 0, sy = p ? this.ssy : 0, stride = f.strides[p];
         const w = bdim(bs, 0) * 4 >> sx, h = bdim(bs, 1) * 4 >> sy, x0 = this.bx * 4 >> sx, y0 = this.by * 4 >> sy;
         const pred = f.planes[p], src = this.src[p];
         let sum = 0;
-        for (let by = 0; by < h; by += 4) {
+        for (let by = 0; by < h && sum <= 4 * max; by += 4) {
             for (let bx = 0; bx < w; bx += 4) {
                 // (rows, then columns; unrolled)
                 let o = (y0 + by) * stride + x0 + bx;
@@ -1024,21 +1215,27 @@ class TileEncoder {
         if (!(this.w && b.skip)) {
             const res = this.res, coefs = this.coefs, q = this.q;
             let sse = 0;
-            for (let y = 0; y < h; y++) {
+            if (this.sameResiduals) sse = this.residualError;
+            else for (let y = 0; y < h; y++) {
                 for (let x = 0; x < w; x++) {
                     const e = res[y * w + x] = src[d + y * stride + x] - pic[d + y * stride + x];
                     sse += e * e;
                 }
             }
+            this.residualError = sse;
             if (this.lossless) eob = this.whtCoefs(res, q);
-            else if (sse < this.zeroBound(plane, tx)) eob = -1;
-            else {
+            else if (sse < this.zeroBound(plane, tx)) {
+                eob = -1;
+                this.quantizedCost = sse;
+            } else {
                 forwardTransform(res, tx, txtp, coefs);
                 eob = this.quantize(plane, tx, txtp, coefs, q, sw * sh);
             }
             if (eob >= 0) this.coded = true;
+            this.lastEob = eob;
             if (this.w) this.writeCoefs(aArr, a, lArr, l, tx, txtp, bs, b, plane, eob, ctw, cth);
             else this.bits += this.estimateBits(tx, q, eob);
+            if (this.quantizedCost > this.costLimit) return Infinity;
             if (eob >= 0) {
                 this.dequantize(plane, tx, txtp, q, eob);
                 inverseTransformAdd(pic, d, stride, this.cf, eob, tx, txtp, f.bitdepthMax);
@@ -1078,33 +1275,39 @@ class TileEncoder {
 
     /**
      * Quantizes the coefficients into q (q[rc]) by rate and distortion: each value or the one below, then the end of
-     * block with the least cost. Returns the end of block (the scan index of the last nonzero one), -1 for none
+     * block with the least cost (kept in quantizedCost). Returns the end of block (the scan index of the last nonzero one), -1 for none
      */
     private quantize(plane: number, tx: number, txtp: number, coefs: Float64Array, q: Int32Array, n: number): number {
         const dqShift = Math.max(0, tdim(tx, CTX) - 2), [dcq, acq] = this.dq[plane];
         const order = scan(tx), energy = pixelEnergy(tx), lambda = this.lambda;
         const keep = this.rdoKeep, drop = this.rdoDrop;
         void txtp;
+        const dcStep = dcq / 2 ** dqShift, acStep = acq / 2 ** dqShift, dcEnergy = energy * dcStep * dcStep, acEnergy = energy * acStep * acStep;
+        const zeroCost = lambda * ZERO_BITS;
         let last = -1, total = 0;
         for (let i = 0; i < n; i++) {
-            const rc = order[i], step = (rc ? acq : dcq) / 2 ** dqShift, v = Math.abs(coefs[rc]) / step;
-            const e = energy * step * step, dropped = e * v * v;
+            const rc = order[i], v = Math.abs(coefs[rc]) / (rc ? acStep : dcStep);
+            const e = rc ? acEnergy : dcEnergy, dropped = e * v * v;
             drop[i] = dropped;
             total += dropped;
             // (below a half: zero)
             if (v < 0.5) {
                 q[rc] = 0;
-                keep[i] = dropped + lambda * ZERO_BITS;
+                keep[i] = dropped + zeroCost;
                 continue;
             }
             let m = Math.floor(v + 0.5);
             // (or the value below)
             const dm = v - m, dl = v - m + 1;
-            if (e * dl * dl + lambda * coefBits(m - 1) < e * dm * dm + lambda * coefBits(m)) m--;
+            const bits = m < 256 ? COEF_BITS[m] : coefBits(m), below = m < 256 ? COEF_BITS[m - 1] : coefBits(m - 1);
+            if (e * dl * dl + lambda * below < e * dm * dm + lambda * bits) {
+                m--;
+                keep[i] = e * (v - m) * (v - m) + lambda * below;
+            } else keep[i] = e * dm * dm + lambda * bits;
             q[rc] = coefs[rc] < 0 ? -m : m;
-            keep[i] = e * (v - m) * (v - m) + lambda * coefBits(m);
             if (m) last = i;
         }
+        this.quantizedCost = this.energy = total;
         if (last < 0) return -1;
         // the end of block: the costs up to each nonzero position, the rest dropped
         let best = total + lambda, bestEob = -1, prefix = 0;
@@ -1113,12 +1316,13 @@ class TileEncoder {
             prefix += keep[i];
             rest -= drop[i];
             if (!q[order[i]]) continue;
-            const cost = prefix + rest + lambda * (2 + 1.5 * Math.log2(i + 2));
+            const cost = prefix + rest + lambda * EOB_BITS[i];
             if (cost < best) {
                 best = cost;
                 bestEob = i;
             }
         }
+        this.quantizedCost = best;
         for (let i = bestEob + 1; i <= last; i++) q[order[i]] = 0;
         return bestEob;
     }
@@ -1145,8 +1349,11 @@ class TileEncoder {
     private estimateBits(tx: number, q: Int32Array, eob: number): number {
         if (eob < 0) return 1;
         const order = scan(tx);
-        let bits = 2 + 1.5 * Math.log2(eob + 2);
-        for (let i = 0; i <= eob; i++) bits += coefBits(Math.abs(q[order[i]]));
+        let bits = EOB_BITS[eob];
+        for (let i = 0; i <= eob; i++) {
+            const m = Math.abs(q[order[i]]);
+            bits += m < 256 ? COEF_BITS[m] : coefBits(m);
+        }
         return bits;
     }
 

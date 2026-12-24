@@ -9,35 +9,52 @@
  * sorted by the first component
  */
 export function paletteColors(colors: number[][], weights: number[], k: number): number[][] {
-    const order = colors.map((_, i) => i).sort((a, b) => weights[b] - weights[a]);
-    let centers = order.slice(0, k).map(i => colors[i].slice());
-    if (colors.length > k) {
-        const dims = colors[0].length, assign = new Int32Array(colors.length);
-        for (let iter = 0; iter < 8; iter++) {
-            let changed = false;
-            for (let i = 0; i < colors.length; i++) {
+    const n = colors.length, two = colors[0].length > 1;
+    // (the k most frequent, the first of equal ones first)
+    const order: number[] = [];
+    for (let i = 0; i < n; i++) {
+        let at = order.length;
+        while (at && weights[order[at - 1]] < weights[i]) at--;
+        if (at === k) continue;
+        order.splice(at, 0, i);
+        if (order.length > k) order.pop();
+    }
+    const u = order.map(i => colors[i][0]), v = order.map(i => two ? colors[i][1] : 0);
+    if (n > k) {
+        const assign = new Uint8Array(n), sums = new Float64Array(3 * k);
+        for (let round = 0; round < 8; round++) {
+            let changed = !round;
+            sums.fill(0);
+            for (let i = 0; i < n; i++) {
+                const cu = colors[i][0], cv = two ? colors[i][1] : 0, weight = weights[i];
                 let best = 0, bestD = Infinity;
-                for (let c = 0; c < centers.length; c++) {
-                    let d = 0;
-                    for (let e = 0; e < dims; e++) d += (colors[i][e] - centers[c][e]) ** 2;
+                for (let c = 0; c < k; c++) {
+                    const du = cu - u[c], dv = cv - v[c], d = du * du + dv * dv;
                     if (d < bestD) { bestD = d; best = c; }
                 }
-                if (assign[i] !== best || !iter) changed = true;
+                if (assign[i] !== best) changed = true;
                 assign[i] = best;
+                sums[3 * best] += cu * weight;
+                sums[3 * best + 1] += cv * weight;
+                sums[3 * best + 2] += weight;
             }
             if (!changed) break;
-            const sums = centers.map(() => new Float64Array(dims + 1));
-            for (let i = 0; i < colors.length; i++) {
-                const s = sums[assign[i]];
-                for (let e = 0; e < dims; e++) s[e] += colors[i][e] * weights[i];
-                s[dims] += weights[i];
+            for (let c = 0; c < k; c++) {
+                const total = sums[3 * c + 2];
+                if (!total) continue;
+                u[c] = Math.round(sums[3 * c] / total);
+                v[c] = Math.round(sums[3 * c + 1] / total);
             }
-            centers = centers.map((c, j) => sums[j][dims] ? Array.from({ length: dims }, (_, e) => Math.round(sums[j][e] / sums[j][dims])) : c);
         }
     }
     // (sorted, without duplicates)
-    centers.sort((a, b) => a[0] - b[0] || (a[1] ?? 0) - (b[1] ?? 0));
-    return centers.filter((c, i) => !i || c.some((v, e) => v !== centers[i - 1][e]));
+    const out: number[][] = [];
+    for (let c = 0; c < u.length; c++) {
+        let at = out.length;
+        while (at && (out[at - 1][0] > u[c] || out[at - 1][0] === u[c] && out[at - 1][1] > v[c])) at--;
+        if (!at || out[at - 1][0] !== u[c] || out[at - 1][1] !== v[c]) out.splice(at, 0, [u[c], v[c]]);
+    }
+    return out;
 }
 
 const ORDER = new Uint8Array(8);

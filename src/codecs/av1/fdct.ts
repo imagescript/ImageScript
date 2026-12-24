@@ -111,8 +111,13 @@ function forward1D(log2: number, type: number, inp: Float64Array, io: number, st
         for (let j = 0; j < k; j++) out[oo + j * outStep] = line[j] * s[j];
         return;
     }
-    // (four coefficients at a time)
     const p = projection(log2, type);
+    // (the identity: a diagonal of equal values)
+    if (type === 3) {
+        for (let j = 0; j < k; j++) out[oo + j * outStep] = p[0] * inp[io + j * step];
+        return;
+    }
+    // (four coefficients at a time)
     for (let i = 0; i < n; i++) line[i] = inp[io + i * step];
     for (let j = 0; j < k; j += 4) {
         let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
