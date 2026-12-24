@@ -51,7 +51,9 @@ jobs:
     - uses: actions/setup-node@v7
       with:
         node-version: 24.x
-    - run: npm install
+    # with the versions of package-lock.json, as a release: fails if it doesn't match package.json (npm install ignores
+    # it, see .npmrc; npm install --package-lock-only --package-lock=true updates it)
+    - run: npm ci --ignore-scripts
     - run: npm run lint
 
   # the same tests in Deno and Bun (built with node, run by tests/run.js in the runtime running it)
@@ -71,11 +73,11 @@ jobs:
       with:
         node-version: 24.x
     - if: matrix.runtime == 'deno'
-      uses: denoland/setup-deno@v2
+      uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
       with:
         deno-version: v2.x
     - if: matrix.runtime == 'bun'
-      uses: oven-sh/setup-bun@v2
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
     - run: npm install
     - run: npm run build
