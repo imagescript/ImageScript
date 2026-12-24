@@ -35,7 +35,8 @@ const repeat = (n, data) => Array(n).fill(data);
 (async () => {
     // frames larger than the image: layers, references
     await limited('a large crop', file(1, 1, frame(1, 1, {crop: [1500, 1500]})), {maxPixels: 1000});
-    await limited('a large reference', file(1, 1, frame(1, 1, {type: 2, crop: [1500, 1500]}), frame(1, 1)), {maxPixels: 1000});
+    const place = size => ({flags: PATCHES, features: w => code(w, 10, [1, 0, size - 1, 0, 0, 2, 0, 0, 0, 0])});
+    await limited('a large reference', file(8, 8, frame(8, 8, {type: 2, crop: [1500, 1500]}), frame(8, 8, place(8))), {maxPixels: 1000});
     await decodes('a crop within the limit', file(1, 1, frame(1, 1, {crop: [300, 300]})), {maxPixels: 90000});
     await decodes('a layer larger than the image, the limit being its size', file(64, 64, frame(64, 64, {crop: [80, 90]})), {maxPixels: 4096});
     await decodes('a large crop without a limit', file(1, 1, frame(1, 1, {crop: [300, 300]})), {maxPixels: Infinity});
@@ -47,14 +48,35 @@ const repeat = (n, data) => Array(n).fill(data);
     await decodes('256 extra channels within the limit', channels(256));
 
     // frames that aren't shown
-    const hidden = frame(256, 256, {last: false}), last = frame(256, 256);
+    // (each leaves a row of the one before)
+    const crop = [256, 255], hidden = frame(256, 256, {last: false, crop}), last = frame(256, 256, {crop});
     await limited('hidden frames', file(256, 256, ...repeat(40, hidden), last), {maxPixels: 65536 * 20});
-    await limited('hidden frames of an animation', Buffer.concat([header(256, 256, {animation: true}), ...repeat(40, frame(256, 256, {last: false, animation: true})),
-        frame(256, 256, {animation: true, duration: 1})]), {maxPixels: 65536 * 20}, Animation);
+    await limited('hidden frames of an animation', Buffer.concat([header(256, 256, {animation: true}), ...repeat(40, frame(256, 256, {last: false, crop, animation: true})),
+        frame(256, 256, {crop, animation: true, duration: 1})]), {maxPixels: 65536 * 20}, Animation);
     await limited('tiny hidden frames', file(8, 8, ...repeat(1000, frame(8, 8, {last: false})), frame(8, 8)), {maxPixels: 100000});
     await limited('small layers of a large image', file(1000, 1000, ...repeat(100, frame(1000, 1000, {last: false, crop: [1, 1]})), frame(1000, 1000)), {maxPixels: 1e6});
-    await limited('filtered hidden frames', file(256, 256, ...repeat(40, frame(256, 256, {last: false, filters: true})), last), {maxPixels: 65536 * 60});
+    await limited('filtered hidden frames', file(256, 256, ...repeat(40, frame(256, 256, {last: false, crop, filters: true})), last), {maxPixels: 65536 * 60});
     await decodes('10 layers, the limit being the image\'s size', file(256, 256, ...repeat(10, hidden), last), {maxPixels: 65536});
+
+    // (frames with data take less of the limit, up to twice the limit in all: animations without durations are like these)
+    const withData = (n, size) => file(256, 256, ...repeat(n, frame(256, 256, {last: false, crop, global: w => modular(w).put(0, 8 * size)})), last);
+    await decodes('hidden frames with data', withData(40, 100), {maxPixels: 65536 * 20});
+    await limited('hidden frames with little data', withData(40, 10), {maxPixels: 65536 * 20});
+    await limited('many hidden frames with data', withData(100, 100), {maxPixels: 65536 * 20});
+
+    // frames that aren't shown and that nothing uses, like an animation's without a duration: not decoded
+    const filled = (value, options) => frame(256, 256, {last: false, writeTree: w => code(code(w, 6, 0), 1, value), ...options});
+    const pixels = async (name, frames, options) => Buffer.from((await decodes(name, file(256, 256, ...frames), options)).bitmap);
+    const replaced = filled(200, {filters: true}), end = filled(20, {last: true}), alone = await pixels('a frame', [end]);
+    if (!alone.equals(await pixels('replaced frames', [...repeat(1000, replaced), end], {maxPixels: 65536 * 20}))) panic('replaced frames: other pixels');
+    await limited('many replaced frames', file(8, 8, ...repeat(1e5, frame(8, 8, {last: false})), frame(8, 8)));
+    // (used: below a smaller frame, by patches)
+    const below = filled(60), above = filled(20, {last: true, crop}), seen = await pixels('a frame below', [below, above]);
+    if (seen.equals(await pixels('a frame above nothing', [above]))) panic('a frame below: not seen');
+    if (!seen.equals(await pixels('a replaced frame before a frame below', [replaced, below, above]))) panic('a replaced frame before a frame below: other pixels');
+    const reference = filled(60, {type: 2}), patchedLast = filled(20, {last: true, ...place(256)}), withPatch = await pixels('a patch', [reference, patchedLast]);
+    if (withPatch.equals(alone)) panic('a patch: not seen');
+    if (!withPatch.equals(await pixels('a patch of a later frame', [replaced, reference, patchedLast]))) panic('a patch of a later frame: other pixels');
 
     // splines: long ones outside the frame, wide ones, many
     const splines = (n, points, delta, coefficient, start, bits = 0) => w => {
@@ -94,7 +116,7 @@ const repeat = (n, data) => Array(n).fill(data);
     // tables of VarDCT frames of a single block: coefficient orders, dequantization matrices
     // (some cases reach the limit only after a minute when coverage is counted)
     const coverage = Boolean(process.env.NODE_V8_COVERAGE);
-    const block = hf => frame(8, 8, {vardct: true, last: false, hf: w => code(hf(w), 7425, 0)});
+    const block = hf => frame(8, 8, {vardct: true, last: false, crop: [7, 8], hf: w => code(hf(w), 7425, 0)});
     if (!coverage) await limited('coefficient orders', file(8, 8, ...repeat(60, block(w => code(w.bool(1).u32(3, 1 << 11, 13), 8, 32000))), frame(8, 8)));
     await limited('dequantization matrices', file(8, 8, ...repeat(60, block(w => {
         w.bool(0);
