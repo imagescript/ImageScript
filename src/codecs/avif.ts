@@ -748,17 +748,21 @@ function applyColr(d: Uint8Array, it: Item, yuv: Yuv): void {
     }
 }
 
-// the clean aperture: a centered crop
-function clap(d: Uint8Array, box: Box, width: number, height: number, pixels: Uint8Array): { width: number, height: number, pixels: Uint8Array } {
+// the clean aperture, a crop given by its size and its center relative to the image's. AVIF wants whole pixels, but some
+// writers are half a pixel off for an odd size in an even one: it's rounded to them, halves to the pixel before
+function aperture(d: Uint8Array, box: Box, width: number, height: number): { left: number, top: number, cw: number, ch: number } {
+    if (box.end - box.start < 32) throw new Error('AVIF: invalid clap');
     const view = new DataView(d.buffer, d.byteOffset, d.byteLength);
-    const v = [0, 1, 2, 3, 4, 5, 6, 7].map(i => view.getInt32(box.start + i * 4));
-    const [wN, wD, hN, hD, xN, xD, yN, yD] = v;
+    const [wN, wD, hN, hD, xN, xD, yN, yD] = [0, 1, 2, 3, 4, 5, 6, 7].map(i => view.getInt32(box.start + i * 4));
     if (wD <= 0 || hD <= 0 || xD <= 0 || yD <= 0) throw new Error('AVIF: invalid clap');
-    const cw = wN / wD, ch = hN / hD;
-    // the crop's center relative to the image's center
-    const left = xN / xD + (width - 1) / 2 - (cw - 1) / 2, top = yN / yD + (height - 1) / 2 - (ch - 1) / 2;
-    if (!Number.isInteger(cw) || !Number.isInteger(ch) || !Number.isInteger(left) || !Number.isInteger(top) ||
-        left < 0 || top < 0 || cw < 1 || ch < 1 || left + cw > width || top + ch > height) throw new Error('AVIF: invalid clap');
+    const w = wN / wD, h = hN / hD, x = xN / xD + (width - w) / 2, y = yN / yD + (height - h) / 2;
+    const left = Math.ceil(x - 0.5), top = Math.ceil(y - 0.5), cw = Math.round(w), ch = Math.round(h);
+    if (left < 0 || top < 0 || cw < 1 || ch < 1 || left + cw > width || top + ch > height) throw new Error('AVIF: invalid clap');
+    return { left, top, cw, ch };
+}
+
+function clap(d: Uint8Array, box: Box, width: number, height: number, pixels: Uint8Array): { width: number, height: number, pixels: Uint8Array } {
+    const { left, top, cw, ch } = aperture(d, box, width, height);
     const out = new Uint8Array(cw * ch * 4);
     for (let y = 0; y < ch; y++) out.set(pixels.subarray(((top + y) * width + left) * 4, ((top + y) * width + left + cw) * 4), y * cw * 4);
     return { width: cw, height: ch, pixels: out };
@@ -858,10 +862,8 @@ export function info(d: Uint8Array): { width: number, height: number } {
         if (it && ispe && ispe.end - ispe.start >= 12) {
             let width = view.getUint32(ispe.start + 4), height = view.getUint32(ispe.start + 8);
             for (const box of transformations(it)) {
-                if (box.type === 'clap') {
-                    const [wN, wD, hN, hD] = [0, 1, 2, 3].map(i => view.getInt32(box.start + i * 4));
-                    if (wD > 0 && hD > 0) [width, height] = [wN / wD, hN / hD];
-                } else if (box.type === 'irot' && d[box.start] & 1) [width, height] = [height, width];
+                if (box.type === 'clap') ({ cw: width, ch: height } = aperture(d, box, width, height));
+                else if (box.type === 'irot' && d[box.start] & 1) [width, height] = [height, width];
             }
             return { width, height };
         }

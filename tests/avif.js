@@ -53,6 +53,31 @@ const references = {
     const transformed = await Image.decode(await fs.readFile('./tests/avif/transforms.avif'));
     if (transformed.width !== 20 || transformed.height !== 30) panic(`transforms: ${transformed.width}x${transformed.height} instead of 20x30`);
 
+    // a crop that isn't on whole pixels is rounded to them, halves to the one before; info gives the same size
+    {
+        const binary = await fs.readFile('./tests/avif/transforms.avif'), start = binary.indexOf('clap') + 4;
+        const crop = (...values) => {
+            const changed = Buffer.from(binary);
+            values.forEach((value, i) => changed.writeInt32BE(value, start + i * 4));
+            return changed;
+        };
+        // (30x20 of 48x40 around the center moved by 3, -2; its left edge is 12, its top edge 8)
+        const same = {
+            'half a pixel to the right': [30, 1, 20, 1, 7, 2, -2, 1], 'half a pixel down': [30, 1, 20, 1, 3, 1, -3, 2],
+            'fractions of the size': [121, 4, 79, 4, 3, 1, -2, 1]
+        };
+        for (const [name, values] of Object.entries(same)) {
+            const data = crop(...values), image = await Image.decode(data), {width, height} = ImageType.info(data);
+            if (sha(image) !== sha(transformed)) panic(`crop, ${name}: not the crop on whole pixels`);
+            if (width !== 20 || height !== 30) panic(`crop, ${name}: info says ${width}x${height}`);
+        }
+        const outside = {'outside on the left': [30, 1, 20, 1, -19, 2, 0, 1], 'outside on the right': [30, 1, 20, 1, 10, 1, 0, 1], empty: [1, 3, 20, 1, 0, 1, 0, 1], 'no denominator': [30, 0, 20, 1, 0, 1, 0, 1]};
+        for (const [name, values] of Object.entries(outside)) {
+            const error = await Image.decode(crop(...values)).then(() => null, e => e);
+            if (error?.message !== 'AVIF: invalid clap') panic(`crop, ${name}: ${error}`);
+        }
+    }
+
     // lossless RGB is the source's pixels; the PQ and HLG ones (BT.2020) are close to them as sRGB, SDR white being
     // white
     const source = await Image.decode(await fs.readFile('./tests/avif/source.png'));
