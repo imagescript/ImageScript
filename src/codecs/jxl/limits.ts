@@ -64,7 +64,11 @@ const CHANNELS_PER_PIXEL = 8;
 /** How many pixels of filtering a byte of a frame allows (see FrameBudget.take): photos have 4 to 40 pixels per byte */
 const PIXELS_PER_BYTE = 64;
 
-/** How much longer the filters, noise and upsampling of a frame take than decoding an empty one (measured) */
+/**
+ * How much longer the filters, noise and upsampling of a frame take than decoding an empty one (measured). Shown frames up
+ * to the image's size aren't held to it, maxPixels bounds them: flat animations of cjxl at low quality have the same
+ * filters and thousands of pixels per byte
+ */
 function filterCost(f: FrameHeader): number {
     return (f.flags & FLAG_NOISE ? 4 : 0) + (f.gab ? 1 : 0) + (f.epf ? f.epf.iters : 0) + (f.upsampling > 1 ? 2 : 0);
 }
@@ -103,10 +107,10 @@ export class FrameBudget {
         // (the callers count shown frames as the image's size: what's larger counts here; a layer is copied onto a canvas
         // of the image's size, which takes about a quarter of decoding as many pixels)
         const shown = normal && (f.isLast || f.duration !== 0);
+        const counted = shown ? Math.max(0, pixels - this.canvas) : Math.max(pixels, FRAME_PIXELS);
         // (filters take up to 10 times as long as empty frames: they count for frames with too little data to be images)
-        if (shown) this.hidden -= Math.max(0, pixels - this.canvas);
-        else this.hidden -= Math.max(pixels, FRAME_PIXELS) + Math.max(0, filterCost(f) * pixels - PIXELS_PER_BYTE * bytes) + (normal && f.haveCrop ? this.canvas / 4 : 0);
-        if (!(this.hidden >= 0)) throw new LimitError(`Image too large: the frames that aren't shown exceed the limit of 64 times the image's or ${this.limit} pixels (the decode options' maxPixels)`);
+        this.hidden -= counted + Math.max(0, filterCost(f) * Math.min(counted, pixels) - PIXELS_PER_BYTE * bytes) + (!shown && normal && f.haveCrop ? this.canvas / 4 : 0);
+        if (!(this.hidden >= 0)) throw new LimitError(`Image too large: the frames that aren't shown, or are larger than the image, exceed the limit of 64 times the image's or ${this.limit} pixels (the decode options' maxPixels)`);
         work.allow(w * h * (3 + this.image.extraChannels.length), bytes, shown);
     }
 }

@@ -528,7 +528,7 @@ export function postChunks(t: PostTask): (chunk: number) => void {
     const { w, h, inputs, outputs } = t;
     if (t.kind === 'gaborish') return chunk => gaborishRows(inputs, outputs, w, h, t.weights as number[], chunk * BAND, Math.min(h, (chunk + 1) * BAND));
     if (t.kind === 'epf') {
-        const scratch = epfScratch(w);
+        const scratch = epfScratch(w, h);
         return chunk => epfStrip(inputs, outputs, w, h, t.epf as EPF, t.sigma ?? null, t.bw as number, t.step as number, chunk, scratch);
     }
     if (t.kind === 'samples') return chunk => samplesToBytes(t.samples as Int32Array[], t.rctType as number, t.bits as number, t.rgba as Uint8Array, chunk * BAND * w, Math.min(h, (chunk + 1) * BAND) * w);

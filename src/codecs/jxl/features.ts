@@ -415,27 +415,25 @@ export function renderNoise(p: Planes, lut: number[], groupDim: number, visible:
             }
         }
     }
-    // a 5x5 high pass (4 times 1 minus a box filter), mirrored at the edges
+    // a 5x5 high pass (4 times 1 minus a box filter), mirrored at the edges; the sums are exact (of 25 values of 24 bits
+    // in [1, 2)), so they can be carried along: of the 5 rows per column, then of 5 columns
+    const columns = new Float64Array(W + 5);
     const conv = rnd.map(src => {
         const out = new Float32Array(W * H);
         for (let y = 0; y < H; y++) {
             const a = mirror(y - 2, H) * W, b = mirror(y - 1, H) * W, c = y * W, d = mirror(y + 1, H) * W, e = mirror(y + 2, H) * W;
+            // (column x is at x + 2)
+            for (let x = 0; x < W; x++) columns[x + 2] = src[a + x] + src[b + x] + src[c + x] + src[d + x] + src[e + x];
+            columns[0] = columns[mirror(-2, W) + 2];
+            columns[1] = columns[mirror(-1, W) + 2];
+            columns[W + 2] = columns[mirror(W, W) + 2];
+            columns[W + 3] = columns[mirror(W + 1, W) + 2];
+            let sum = columns[0] + columns[1] + columns[2] + columns[3];
             for (let x = 0; x < W; x++) {
-                let others = 0;
-                // (away from the left and right edges without mirroring; in the same order, for the same rounding)
-                if (x >= 2 && x < W - 2) {
-                    others = src[a + x - 2] + src[a + x - 1] + src[a + x] + src[a + x + 1] + src[a + x + 2]
-                        + src[b + x - 2] + src[b + x - 1] + src[b + x] + src[b + x + 1] + src[b + x + 2]
-                        + src[c + x - 2] + src[c + x - 1] + src[c + x + 1] + src[c + x + 2]
-                        + src[d + x - 2] + src[d + x - 1] + src[d + x] + src[d + x + 1] + src[d + x + 2]
-                        + src[e + x - 2] + src[e + x - 1] + src[e + x] + src[e + x + 1] + src[e + x + 2];
-                } else {
-                    for (let dy = -2; dy <= 2; dy++) {
-                        const row = mirror(y + dy, H) * W;
-                        for (let dx = -2; dx <= 2; dx++) if (dx || dy) others += src[row + mirror(x + dx, W)];
-                    }
-                }
-                out[y * W + x] = others * 0.16 - src[y * W + x] * 3.84;
+                const v = src[c + x];
+                sum += columns[x + 4];
+                out[c + x] = (sum - v) * 0.16 - v * 3.84;
+                sum -= columns[x];
             }
         }
         return out;

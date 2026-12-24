@@ -95,19 +95,20 @@ function modular(w, n = 0, transforms = null) {
     return w;
 }
 
-const PATCHES = 2, SPLINES = 16;
+const NOISE = 1, PATCHES = 2, SPLINES = 16;
 
 /**
  * A frame; options: type (0: regular, 1: LF, 2: reference), crop ([width, height]), last, flags, vardct, passes, features
- * (writes the patches or splines), global (writes the global Modular stream), group (writes each group's one, if there are several), hf (writes the HfGlobal section, of VarDCT
- * frames of at most 8x8 pixels), writeTree (the global MA tree and its code, else a leaf giving value), filters (Gaborish and all the passes of the edge preserving filter), permutation (the table of contents' one: every value), shift (the groups are 128 << shift wide)
+ * (writes the patches, splines or noise), global (writes the global Modular stream), group (writes each group's one, if there are several), hf (writes the HfGlobal section, of VarDCT
+ * frames of at most 8x8 pixels), writeTree (the global MA tree and its code, else a leaf giving value), filters (Gaborish and all the passes of the edge preserving filter), permutation (the table of contents' one: every value), shift (the groups are 128 << shift wide),
+ * upsampling (the logarithm of the factor)
  */
 function frame(width, height, {type = 0, crop = null, last = true, flags = 0, vardct = false, passes = 1, features = null, global = null, group = modular, hf = null,
-    permutation = 0, shift = 3, extraChannels = 0, xyb = true, animation = false, duration = 0, value = 0, writeTree = null, filters = false} = {}) {
+    permutation = 0, shift = 3, extraChannels = 0, xyb = true, animation = false, duration = 0, value = 0, writeTree = null, filters = false, upsampling = 0} = {}) {
     const w = new Writer().bool(0).put(type, 2).bool(!vardct).u64(flags);
     if (!xyb) w.bool(0);
-    w.u32(0);
-    for (let i = 0; i < extraChannels; i++) w.u32(0);
+    w.u32(upsampling);
+    for (let i = 0; i < extraChannels; i++) w.u32(upsampling);
     if (vardct) shift = 1;
     else w.put(shift, 2);
     if (vardct && xyb) w.put(2, 3).put(2, 3);
@@ -146,7 +147,7 @@ function frame(width, height, {type = 0, crop = null, last = true, flags = 0, va
         if (!vardct) w.f16(1);
     } else w.bool(0).put(0, 2);
     w.u64(0).u64(0);
-    const dim = 128 << shift, groups = Math.ceil(fw / dim) * Math.ceil(fh / dim), lfGroups = Math.ceil(fw / dim / 8) * Math.ceil(fh / dim / 8);
+    const dim = 128 << shift + upsampling, groups = Math.ceil(fw / dim) * Math.ceil(fh / dim), lfGroups = Math.ceil(fw / dim / 8) * Math.ceil(fh / dim / 8);
     const g = new Writer();
     features?.(g);
     g.bool(1);
@@ -166,4 +167,4 @@ function frame(width, height, {type = 0, crop = null, last = true, flags = 0, va
     return Buffer.concat([w.bytes(), ...list]);
 }
 
-module.exports = {Writer, code, header, tree, modular, frame, PATCHES, SPLINES};
+module.exports = {Writer, code, header, tree, modular, frame, NOISE, PATCHES, SPLINES};

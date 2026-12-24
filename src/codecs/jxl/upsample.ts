@@ -34,26 +34,47 @@ export function upsample(src: Float32Array, w: number, h: number, factor: number
         const sy = mirror(y - 2, h);
         for (let x = 0; x < pw; x++) padded[y * pw + x] = src[sy * w + mirror(x - 2, w)];
     }
-    const out = new Float32Array(outW * outH), window = new Float32Array(25);
-    for (let y = 0; y < outH; y++) {
-        const ry = Math.floor(y / factor), fy = y % factor, my = Math.min(fy, factor - fy - 1), flipV = fy >= half;
-        for (let x = 0; x < outW; x++) {
-            const rx = Math.floor(x / factor), fx = x % factor, mx = Math.min(fx, factor - fx - 1), flipH = fx >= half;
-            const kernel = (my * half + mx) * 25;
-            let sum = 0, min = Infinity, max = -Infinity;
-            for (let iy = 0; iy < 5; iy++) {
-                const ky = flipV ? 4 - iy : iy, row = (ry + iy) * pw + rx;
-                for (let ix = 0; ix < 5; ix++) {
-                    const kx = flipH ? 4 - ix : ix, v = padded[row + ix];
-                    sum += kernels[kernel + ky * 5 + kx] * v;
-                    if (v < min) min = v;
-                    if (v > max) max = v;
+    // the kernels of all positions, in the order of the samples
+    const full = new Float32Array(factor * factor * 25);
+    for (let fy = 0, o = 0; fy < factor; fy++) for (let fx = 0; fx < factor; fx++) {
+        const kernel = (Math.min(fy, factor - fy - 1) * half + Math.min(fx, factor - fx - 1)) * 25;
+        for (let iy = 0; iy < 5; iy++) for (let ix = 0; ix < 5; ix++) full[o++] = kernels[kernel + (fy >= half ? 4 - iy : iy) * 5 + (fx >= half ? 4 - ix : ix)];
+    }
+    const out = new Float32Array(outW * outH);
+    // (by sample: its neighborhood, then the pixels it becomes)
+    for (let ry = 0, y0 = 0; y0 < outH; ry++, y0 += factor) {
+        const y1 = Math.min(y0 + factor, outH), a = ry * pw, b = a + pw, c = b + pw, d = c + pw, e = d + pw;
+        for (let rx = 0, x0 = 0; x0 < outW; rx++, x0 += factor) {
+            const x1 = Math.min(x0 + factor, outW);
+            const v0 = padded[a + rx], v1 = padded[a + rx + 1], v2 = padded[a + rx + 2], v3 = padded[a + rx + 3], v4 = padded[a + rx + 4];
+            const v5 = padded[b + rx], v6 = padded[b + rx + 1], v7 = padded[b + rx + 2], v8 = padded[b + rx + 3], v9 = padded[b + rx + 4];
+            const v10 = padded[c + rx], v11 = padded[c + rx + 1], v12 = padded[c + rx + 2], v13 = padded[c + rx + 3], v14 = padded[c + rx + 4];
+            const v15 = padded[d + rx], v16 = padded[d + rx + 1], v17 = padded[d + rx + 2], v18 = padded[d + rx + 3], v19 = padded[d + rx + 4];
+            const v20 = padded[e + rx], v21 = padded[e + rx + 1], v22 = padded[e + rx + 2], v23 = padded[e + rx + 3], v24 = padded[e + rx + 4];
+            let min = Infinity, max = -Infinity, total = 0;
+            for (let row = a + rx, iy = 0; iy < 5; iy++, row += pw) for (let i = row; i < row + 5; i++) {
+                const v = padded[i];
+                if (v < min) min = v;
+                if (v > max) max = v;
+                total += v;
+            }
+            // (all the same: so are the pixels, which are clamped to them; unless one is NaN or infinite)
+            if (min === max && Number.isFinite(total)) {
+                for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) out[y * outW + x] = min;
+                continue;
+            }
+            for (let y = y0; y < y1; y++) {
+                for (let x = x0, k = (y - y0) * factor * 25; x < x1; x++, k += 25) {
+                    const sum = full[k] * v0 + full[k + 1] * v1 + full[k + 2] * v2 + full[k + 3] * v3 + full[k + 4] * v4
+                        + full[k + 5] * v5 + full[k + 6] * v6 + full[k + 7] * v7 + full[k + 8] * v8 + full[k + 9] * v9
+                        + full[k + 10] * v10 + full[k + 11] * v11 + full[k + 12] * v12 + full[k + 13] * v13 + full[k + 14] * v14
+                        + full[k + 15] * v15 + full[k + 16] * v16 + full[k + 17] * v17 + full[k + 18] * v18 + full[k + 19] * v19
+                        + full[k + 20] * v20 + full[k + 21] * v21 + full[k + 22] * v22 + full[k + 23] * v23 + full[k + 24] * v24;
+                    out[y * outW + x] = min > max ? NaN : sum < min ? min : sum > max ? max : sum;
                 }
             }
-            out[y * outW + x] = min > max ? NaN : sum < min ? min : sum > max ? max : sum;
         }
     }
-    void window;
     return out;
 }
 
