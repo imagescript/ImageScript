@@ -1,8 +1,10 @@
 # Builds "tests/fonts/hinting instructions.ttf", a TrueType font whose glyph programs use the instructions other test
 # fonts don't (vectors, ISECT, ALIGNPTS, UTP, FLIPPT, the round states, MSIRP, SHZ, SCFS, GC, DELTAP2/3, DELTAC,
-# IDEF, JROT/JROF, GETINFO, INSTCTRL, ...) and point matching in composite glyphs, and writes FreeType's hinted
-# outlines of it (v35 interpreter, as ImageScript's) to tests/fonts/hinting-instructions.json, which tests/font.js
-# compares with. Needs fontTools and freetype-py: python3 scripts/hinting-fixtures.py
+# IDEF, JROT/JROF, GETINFO, INSTCTRL, ...), glyphs that write control values and storage others read, and composite
+# glyphs (point matching, scaled components, metrics of a component, programs measuring the phantom points), and writes
+# FreeType's hinted outlines of it (v35 interpreter, as ImageScript's) to tests/fonts/hinting-instructions.json, which
+# tests/font.js compares with. Needs fontTools and freetype-py with FreeType 2.15 or later (older ones scale control
+# values differently): python3 scripts/hinting-fixtures.py
 import array, ctypes, json, os
 import freetype
 from fontTools.fontBuilder import FontBuilder
@@ -113,11 +115,39 @@ items = {
                  push(0, 1), 'JROF', push(7, 8), 'SHPIX',
                  0x93, push(8), push(0x3f), 'GETINFO', push(255), 'AND', 'SHPIX', 'MPS', 'POP',
                  push(0, 0), 'SCANCTRL', 'SCANTYPE', 'IUP1'),
+    # control values and storage as the control value program left them, and the font program's function
+    'reads': ('SVTCA1', push(1, 1), 'RS', 'SHPIX', push(2, 0), 'RCVT', 'SHPIX', push(3, 1), 'RCVT', 'SHPIX', push(4, 3),
+                 'RCVT', 'SHPIX', push(5, 4), 'RCVT', 'SHPIX', push(6, 5), 'RCVT', 'SHPIX', push(0), 'CALL'),
+    # changes them: in this glyph, and in composites the components after it
+    'writes': ('SVTCA1', push(1, 90), 'WS', push(0, 70), 'WCVTP', push(1, 500), 'WCVTF', push(0x0f, 3, 0x2f, 3, 0x5f, 3, 3),
+                  'DELTAC1', push(0x0f, 3, 1), 'DELTAC2', push(1, 1), 'RS', 'SHPIX', push(2, 0), 'RCVT', 'SHPIX',
+                  push(3, 1), 'RCVT', 'SHPIX', push(4, 3), 'RCVT', 'SHPIX'),
+    # functions can't be defined here: FreeType stops the program (not in the outlines, ImageScript leaves it unhinted)
+    'defines': (push(0), 'FDEF', 'SVTCA1', push(9, 200), 'SHPIX', 'ENDF', push(0), 'CALL'),
+    # the vertical phantom points (14 and 15): shifted by what the grid moved them, and measured from them
+    'vertical': ('SVTCA0', push(14), 'SRP1', push(4), 'SHP1', push(15), 'SRP1', push(0), 'SHP1', push(14), 'SRP0',
+                    push(5), MDRP(0b00000), push(15), 'SRP0', push(1), MDRP(0b00100)),
+    # moves its phantom points, for the composite with its metrics
+    'metrics': ('SVTCA1', push(13, 75), 'SHPIX', push(12, 21), 'SHPIX', 'SVTCA0', push(14, 43), 'SHPIX'),
 }
 glyphs = {name: asm(*code) for name, code in items.items()}
 
 def build(glyphs, file, sizes, json_file=None):
-    glyph_order = ['.notdef'] + list(glyphs) + ['point-matched']
+    composites = {
+        # the state its components share
+        'shared': ([('writes', 0, 0, None, 0x0002), ('reads', 20, 0, None, 0x0002)], ()),
+        # programs measuring the phantom points (their own, or a component's: 12 to 15 after its points)
+        'measured': ([('vertical', 10, 10, None, 0x0002)],
+                     ('SVTCA1', push(12), 'SRP0', push(13), MDRP(0b10100), push(9), MDRP(0b00000), 'SVTCA0', push(14), 'SRP0',
+                      push(10), MDRP(0b00000))),
+        'component-metrics': ([('metrics', 0, 0, None, 0x0202)],
+                              ('SVTCA1', push(12), 'SRP0', push(13), MDRP(0b00000), push(9), MDRP(0b00100), 'SVTCA0', push(14),
+                               'SRP1', push(10), 'SHP1')),
+        # scaled components: placed by an offset and by matching points, rounded by a program
+        'scaled': ([('vectors', 33, 47, [[0.55, 0], [0, 0.55]], 0x0002), ('round', 7, 2, [[0.7, 0.2], [-0.3, 0.8]], 0)],
+                   ('SVTCA1', push(4), 'MDAP1', push(17), 'MDAP1', 'IUP1')),
+    }
+    glyph_order = ['.notdef'] + list(glyphs) + ['point-matched'] + list(composites)
     outlines = {name: outline() for name in glyph_order}
     for name, code in glyphs.items(): outlines[name].program = program(code)
     outlines['.notdef'].program = program([])
@@ -130,6 +160,18 @@ def build(glyphs, file, sizes, json_file=None):
     composite.components = [first, second]
     composite.program = program(asm('SVTCA1', push(14, 32), 'SHPIX'))
     outlines['point-matched'] = composite
+    for name, (components, code) in composites.items():
+        glyph = Glyph()
+        glyph.numberOfContours, glyph.components = -1, []
+        for base, x, y, transform, flags in components:
+            c = GlyphComponent()
+            c.glyphName, c.flags = base, flags
+            if flags & 2: c.x, c.y = x, y
+            else: c.firstPt, c.secondPt = x, y
+            if transform: c.transform = transform
+            glyph.components.append(c)
+        if code: glyph.program = program(asm(*code))
+        outlines[name] = glyph
 
     fb = FontBuilder(1000, isTTF=True)
     fb.setupGlyphOrder(glyph_order)
@@ -138,20 +180,22 @@ def build(glyphs, file, sizes, json_file=None):
     fb.setupHorizontalMetrics({name: (700, 0) for name in glyph_order})
     fb.setupHorizontalHeader(ascent=900, descent=-200)
     fb.setupNameTable({'familyName': 'Hinting Instructions', 'styleName': 'Regular'})
-    fb.setupOS2(); fb.setupPost()
+    fb.setupOS2(sTypoAscender=757, sTypoDescender=-243, sTypoLineGap=0); fb.setupPost()
     font = fb.font
     # reproducible: no timestamps
     font.recalcTimestamp = False
     font['head'].created = font['head'].modified = 0
     cvt = newTable('cvt ')
-    cvt.values = array.array('h', [80, 120, 300])
+    cvt.values = array.array('h', [80, 120, 300, 201, 353, 521])
     font['cvt '] = cvt
-    # the user defined instruction 0x93 shifts point 11; the control value program sets INSTCTRL (no effect) and a value
+    # the user defined instruction 0x93 shifts point 11, function 0 point 9; the control value program sets INSTCTRL (no
+    # effect), a value and a storage location
     fpgm = newTable('fpgm')
-    fpgm.program = program(asm(push(0x93), 'IDEF', push(11, 20), 'SHPIX', 'ENDF'))
+    fpgm.program = program(asm(push(0x93), 'IDEF', push(11, 20), 'SHPIX', 'ENDF',
+                                   push(0), 'FDEF', push(9, 12), 'SHPIX', 'ENDF'))
     font['fpgm'] = fpgm
     prep = newTable('prep')
-    prep.program = program(asm(push(0, 2), 'INSTCTRL', push(2, 280), 'WCVTF', push(2), 'RCVT', 'POP'))
+    prep.program = program(asm(push(0, 2), 'INSTCTRL', push(2, 280), 'WCVTF', push(2), 'RCVT', 'POP', push(1, 24), 'WS'))
     font['prep'] = prep
     maxp = font['maxp']
     maxp.maxZones, maxp.maxTwilightPoints, maxp.maxStorage = 2, 4, 8
@@ -168,6 +212,7 @@ def build(glyphs, file, sizes, json_file=None):
     for size in sizes:
         face.set_char_size(size * 64, 0, 72, 72)
         for i, name in enumerate(glyph_order[1:]):
+            if name == 'defines': continue
             face.load_char(chr(0xe000 + i), freetype.FT_LOAD_NO_AUTOHINT | freetype.FT_LOAD_NO_BITMAP)
             o = face.glyph.outline
             expected[f'{size}:{name}'] = {'advance': face.glyph.advance.x,

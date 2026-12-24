@@ -8,8 +8,8 @@
 #   twilight zone (MIRP and MSIRP into it, MDRP from it)
 # - "cmap format 0.ttf" and "cmap format 6.ttf": character maps of those formats only
 # FreeType's outlines are unhinted ones in font units, and hinted ones (v35 interpreter, as ImageScript's) of
-# "font features.ttf" at 16 px at the default and the heaviest weight. Needs fontTools and freetype-py, and a HarfBuzz
-# checkout: python3 scripts/font-fixtures.py <harfbuzz>
+# "font features.ttf" at 16 px at the default and the heaviest weight. Needs fontTools, freetype-py with
+# FreeType 2.15 or later and a HarfBuzz checkout: python3 scripts/font-fixtures.py <harfbuzz>
 import array, ctypes, json, os, shutil, sys
 import freetype
 from fontTools.fontBuilder import FontBuilder

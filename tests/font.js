@@ -171,12 +171,13 @@ const panic = message => {
         }
 
         // the instructions the fonts above don't use (vectors, ISECT, ALIGNPTS, FLIPPT, round states, deltas, IDEF, ...)
-        // and point matching: "hinting instructions.ttf" and FreeType's outlines of it from scripts/hinting-fixtures.py,
+        // and composites: "hinting instructions.ttf" and FreeType's outlines of it from scripts/hinting-fixtures.py,
         // also which points are on and off the curve
         {
             const font = new Font(await fs.readFile('./tests/fonts/hinting instructions.ttf'));
             const hinter = new Hinter(font);
-            const names = ['vectors', 'isect', 'flip', 'round', 'coords', 'deltas', 'logic', 'point-matched'];
+            const names = ['vectors', 'isect', 'flip', 'round', 'coords', 'deltas', 'logic', 'reads', 'writes', 'defines',
+                'vertical', 'metrics', 'point-matched', 'shared', 'measured', 'component-metrics', 'scaled'];
             for (const [key, {advance, points}] of Object.entries(JSON.parse(await fs.readFile('./tests/fonts/hinting-instructions.json', 'utf8')))) {
                 const [size, name] = key.split(':');
                 const hinted = hinter.glyph(font.glyphIndex(0xe000 + names.indexOf(name)), +size);

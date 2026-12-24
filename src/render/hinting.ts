@@ -175,6 +175,8 @@ interface SizeState {
     instructions: Map<number, FunctionDef>;
     /** set if the font and control value programs failed, the font is then rendered unhinted */
     broken: boolean;
+    /** whether the control values and the storage are the size's own, which a glyph's programs copy before they write */
+    shared: boolean;
 }
 
 export interface HintedGlyph {
@@ -203,6 +205,9 @@ export class Hinter {
     maxStack: number;
     maxStorage: number;
     maxTwilight: number;
+    /** top and bottom of the vertical phantom points in font units */
+    private top: number;
+    private bottom: number;
     sizes = new Map<number, SizeState>();
     /** 26.6 units per font unit (16.16 fixed point) of the glyph being loaded */
     private scaleFixed = 0;
@@ -232,6 +237,13 @@ export class Hinter {
         this.maxTwilight = version >= 0x10000 ? font.u16(maxp + 16) : 0;
         this.maxStorage = version >= 0x10000 ? font.u16(maxp + 18) : 0;
         this.maxStack = version >= 0x10000 ? font.u16(maxp + 24) : 0;
+
+        // (OS/2's typographic metrics with the deltas MVAR has for them, hhea's for fonts without, like FreeType)
+        const os2 = font.tables['OS/2'], base = font.base;
+        const typographic = os2 && os2.length >= 72 && os2.offset + 72 <= font.data.length;
+        this.top = typographic ? font.i16(os2.offset + 68) + Math.round(font.ascender - base.ascender) : base.ascender;
+        const bottom = typographic ? font.i16(os2.offset + 70) + Math.round(font.descender - base.descender) : base.descender;
+        this.bottom = this.top - Math.abs(this.top - bottom);
     }
 
     /** whether the font has hinting instructions (a font program, control value program or control values) */
@@ -247,14 +259,15 @@ export class Hinter {
         const scale = scaleFixed / 65536;
         size = {
             ppem, scale, scaleFixed,
-            // (scaled like FreeType: the 26.6 values by the scale cut to 1/64, see tt_size_run_prep)
-            cvt: Float64Array.from(this.cvt, v => mulFix(v, scaleFixed >> 6)),
+            // (scaled like FreeType: whole font units, see tt_size_run_prep)
+            cvt: Float64Array.from(this.cvt, v => mulFix(Math.trunc(v / 64), scaleFixed)),
             storage: new Int32Array(Math.max(this.maxStorage, 64)),
             state: defaultState(),
             twilight: makeZone(Math.max(this.maxTwilight, 1)),
             functions: new Map(),
             instructions: new Map(),
-            broken: false
+            broken: false,
+            shared: false
         };
 
         const made = size;
@@ -299,7 +312,8 @@ export class Hinter {
         try {
             this.loading.clear();
             this.points = 0;
-            const outline = this.load(glyph, state, 0);
+            // (what its programs write is for this glyph and its components only: glyphs don't depend on the ones before)
+            const outline = this.load(glyph, { ...state, shared: true }, 0);
             if (!outline) return { path: [], advance: Math.round(this.font.advance(glyph) * state.scale / 64) };
             const { zone, count } = outline;
 
@@ -351,26 +365,32 @@ export class Hinter {
             for (const component of data.components) {
                 const part = this.load(component.glyph, size, depth + 1);
                 if (!part) continue;
-                const [a, b, c, d] = component.matrix;
-                const transformed = a !== 1 || b !== 0 || c !== 0 || d !== 1;
+                const partX = part.zone.curX, partY = part.zone.curY;
+                const [a, b, c, d] = component.matrix.map(v => v * 65536);
+                if (a !== 65536 || b !== 0 || c !== 0 || d !== 65536) {
+                    // (in whole 26.6 units, like FreeType's FT_Outline_Transform)
+                    for (let i = 0; i < part.count; i++) {
+                        const x = partX[i], y = partY[i];
+                        partX[i] = mulFix(x, a) + mulFix(y, c);
+                        partY[i] = mulFix(x, b) + mulFix(y, d);
+                    }
+                }
 
                 let dx: number, dy: number;
                 if (component.match) {
                     // point matching: the component's point lands on the already placed point
                     const [parentPoint, childPoint] = component.match;
                     if (parentPoint >= total || childPoint >= part.count) throw new HintError('invalid point matching');
-                    const cx = part.zone.curX[childPoint], cy = part.zone.curY[childPoint];
-                    dx = xsAll[parentPoint] - (a * cx + c * cy);
-                    dy = ysAll[parentPoint] - (b * cx + d * cy);
+                    dx = xsAll[parentPoint] - partX[childPoint];
+                    dy = ysAll[parentPoint] - partY[childPoint];
                 } else {
                     dx = mulFix(component.dx, scaleFixed);
                     dy = mulFix(component.dy, scaleFixed);
                     if (component.round) { dx = Math.round(dx / 64) * 64; dy = Math.round(dy / 64) * 64; }
                 }
                 for (let i = 0; i < part.count; i++) {
-                    const x = part.zone.curX[i], y = part.zone.curY[i];
-                    xsAll.push(transformed ? a * x + c * y + dx : x + dx);
-                    ysAll.push(transformed ? b * x + d * y + dy : y + dy);
+                    xsAll.push(partX[i] + dx);
+                    ysAll.push(partY[i] + dy);
                     on.push(part.zone.on[i]);
                 }
                 for (const end of part.zone.ends) ends.push(end + total);
@@ -388,10 +408,10 @@ export class Hinter {
             zone.curY.set(ysAll);
             zone.orgX.set(xsAll);
             zone.orgY.set(ysAll);
-            zone.orusX.set(xsAll);
-            zone.orusY.set(ysAll);
             zone.on.set(on);
             this.phantoms(zone, count, data.xMin - lsb, advance, useMetrics, data.instructions.length > 0);
+            zone.orusX.set(zone.orgX);
+            zone.orusY.set(zone.orgY);
 
             if (data.instructions.length && !(size.state.instructControl & 1)) {
                 new Execution(this, size, size.twilight, zone, true).run(data.instructions, true);
@@ -425,30 +445,17 @@ export class Hinter {
     // the phantom points: scaled, and rounded unless they belong to a composite without instructions (FreeType rounds
     // them when it hints a glyph, and doesn't hint those)
     private phantoms(zone: Zone, count: number, origin: number, advance: number, metrics: { zone: Zone, count: number } | null, round = true): void {
-        const font = this.font;
-        const units = [origin, origin + advance, font.ascender, font.descender];
-        const org = units.map(v => mulFix(v, this.scaleFixed));
-        zone.orusX[count] = units[0];
-        zone.orusX[count + 1] = units[1];
-        zone.orusY[count + 2] = units[2];
-        zone.orusY[count + 3] = units[3];
+        const xs = [origin, origin + advance, 0, 0], ys = [0, 0, this.top, this.bottom];
         const grid = (v: number): number => round ? Math.round(v / 64) * 64 : v;
-        zone.orgX[count] = org[0];
-        zone.orgX[count + 1] = org[1];
-        zone.curX[count] = grid(org[0]);
-        zone.curX[count + 1] = grid(org[1]);
-        zone.orgY[count + 2] = org[2];
-        zone.orgY[count + 3] = org[3];
-        zone.curY[count + 2] = grid(org[2]);
-        zone.curY[count + 3] = grid(org[3]);
-
-        // USE_MY_METRICS: the component's (hinted) horizontal metrics
-        if (metrics) {
-            for (const k of [0, 1]) {
-                zone.orusX[count + k] = metrics.zone.orusX[metrics.count + k];
-                zone.orgX[count + k] = metrics.zone.orgX[metrics.count + k];
-                zone.curX[count + k] = metrics.zone.curX[metrics.count + k];
-            }
+        for (let k = 0; k < 4; k++) {
+            const p = count + k;
+            zone.orusX[p] = xs[k];
+            zone.orusY[p] = ys[k];
+            // USE_MY_METRICS: the component's (hinted) phantom points
+            zone.orgX[p] = metrics ? metrics.zone.curX[metrics.count + k] : mulFix(xs[k], this.scaleFixed);
+            zone.orgY[p] = metrics ? metrics.zone.curY[metrics.count + k] : mulFix(ys[k], this.scaleFixed);
+            zone.curX[p] = k < 2 ? grid(zone.orgX[p]) : zone.orgX[p];
+            zone.curY[p] = k < 2 ? zone.orgY[p] : grid(zone.orgY[p]);
         }
     }
 }
@@ -495,6 +502,18 @@ class Execution {
             t.curX.fill(0); t.curY.fill(0); t.orgX.fill(0); t.orgY.fill(0); t.touchX.fill(0); t.touchY.fill(0);
         }
         this.execute(code, 0, code.length);
+    }
+
+    // the state to write control values or storage to (a glyph's copy: few glyphs need one, so it's made then)
+    private writable(): SizeState {
+        const size = this.size;
+        if (size.shared) {
+            this.work.spend(size.cvt.length + size.storage.length);
+            size.cvt = size.cvt.slice();
+            size.storage = size.storage.slice();
+            size.shared = false;
+        }
+        return size;
     }
 
     // stack
@@ -801,10 +820,10 @@ class Execution {
                     }
 
                     // ---- storage and control values
-                    case 0x42: { const v = this.pop(), l = this.pop(); this.storageIndex(l); size.storage[l] = v; break; }
+                    case 0x42: { const v = this.pop(), l = this.pop(); this.storageIndex(l); this.writable().storage[l] = v; break; }
                     case 0x43: { const l = this.pop(); this.push(l >= 0 && l < size.storage.length ? size.storage[l] : 0); break; }
-                    case 0x44: { const v = this.pop(), l = this.pop(); this.cvtIndex(l); size.cvt[l] = v; break; }
-                    case 0x70: { const v = this.pop(), l = this.pop(); this.cvtIndex(l); size.cvt[l] = mulFix(v, size.scaleFixed); break; }
+                    case 0x44: { const v = this.pop(), l = this.pop(); this.cvtIndex(l); this.writable().cvt[l] = v; break; }
+                    case 0x70: { const v = this.pop(), l = this.pop(); this.cvtIndex(l); this.writable().cvt[l] = mulFix(v, size.scaleFixed); break; }
                     case 0x45: { const l = this.pop(); this.push(l >= 0 && l < size.cvt.length ? Math.round(size.cvt[l]) : 0); break; }
 
                     // ---- measurements
@@ -896,6 +915,8 @@ class Execution {
                         break;
                     }
                     case 0x2c: case 0x89: { // FDEF, IDEF
+                        // (functions are the font's: a glyph program that defined one would change the glyphs after it)
+                        if (this.isGlyph) throw new HintError('definition in a glyph program');
                         const n = this.pop();
                         let p = next;
                         while (p < end && code[p] !== 0x2d) {
@@ -1099,7 +1120,7 @@ class Execution {
                                 this.move(z, this.point(z, target), amount);
                             } else {
                                 this.cvtIndex(target);
-                                size.cvt[target] += amount;
+                                this.writable().cvt[target] += amount;
                             }
                         }
                         break;
