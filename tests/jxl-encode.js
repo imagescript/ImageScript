@@ -1,6 +1,6 @@
 const fs = require('fs').promises;
 const crypto = require('crypto');
-const {Image} = require('..');
+const {GainMap, Image} = require('..');
 
 const panic = message => {
     console.error(message);
@@ -163,7 +163,7 @@ const codestream = jxl => {
             if (Buffer.compare(Buffer.from(one), Buffer.from(four))) panic(`threads, effort ${effort}: not the same file`);
         }
     }
-    // patches (effort 2): repeated glyphs of text on a flat background are found, stored in a reference frame and
+    // patches: repeated glyphs of text on a flat background are found, stored in a reference frame and
     // added back
     {
         const text = await Image.renderText('abba cabbage\nbeach bag cab\nabba cabbage', { font: await fs.readFile('./tests/fonts/opensans bold.ttf'), size: 18, color: 0x202020ff });
@@ -171,9 +171,79 @@ const codestream = jxl => {
         const {findPatches} = await import('../dist/codecs/jxl/patches-enc.js');
         const w = page.width, h = page.height, planes = [0, 1, 2].map(c => Float32Array.from({length: w * h}, (_, i) => page.bitmap[i * 4 + c] / 255));
         if (!findPatches(planes, w, w, h, 1, 0)) panic('patches: none found in text');
-        const jxl = await page.encodeJXL({quality: 90, effort: 2});
-        const p = psnr(page, await Image.decode(jxl));
-        if (p < 35) panic(`patches: ${p.toFixed(2)} dB`);
+        // (at the default effort too: some glyphs once instead of each time)
+        const repeated = new Image(w, 5 * h);
+        for (let y = 0; y < repeated.height; y += h) repeated.composite(page, {x: 0, y});
+        const effort0 = (await repeated.encodeJXL({quality: 90, effort: 0})).length;
+        for (const effort of [1, 2]) {
+            const jxl = await repeated.encodeJXL({quality: 90, effort});
+            const p = psnr(repeated, await Image.decode(jxl));
+            if (p < 35) panic(`patches, effort ${effort}: ${p.toFixed(2)} dB`);
+            if (jxl.length > effort0 * 0.5) panic(`patches, effort ${effort}: ${jxl.length} B, without ${effort0} B`);
+        }
+    }
+    // what the patch search finds and subtracts, on drawn shapes: touching at corners, joined below (U), wider than a
+    // patch, at the borders, in rows and columns outside of whole blocks, on two backgrounds, a gradient and noise
+    {
+        const {findPatches} = await import('../dist/codecs/jxl/patches-enc.js');
+        const w = 317, h = 230, stride = 320, planes = [0, 1, 2].map(() => new Float32Array(stride * 232));
+        const shapes = [
+            ['#...#', '#...#', '#...#', '#####'], ['#....', '.#...', '..#..', '...#.', '....#'], ['###', '#.#', '###', '#..', '#..'],
+            ['.###.', '#...#', '#####', '#....', '.###.'], ['#'.repeat(40), '#', '#'], ['##', '##']
+        ];
+        const set = (x, y, v) => {
+            if (x < w && y < h) for (let c = 0; c < 3; c++) planes[c][y * stride + x] = v * [0.02, 1, 0.9][c];
+        };
+        let seed = 1;
+        const random = () => (seed = seed * 48271 % 2147483647) / 2147483647;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) set(x, y, y < 100 ? 0.75 : y < 160 ? 0.25 : x < 160 ? 0.5 + x / 1024 : random());
+        for (let k = 0; k < 260; k++) {
+            const x0 = k % 20 * 16 + (k * 7 & 3), y0 = Math.floor(k / 20) * 18, v = [0.125, 0.5, 0.875][k % 7 % 3];
+            shapes[(k * 5 + (k >> 3)) % 6].forEach((row, y) => [...row].forEach((c, x) => c === '#' && set(x0 + x, y0 + y, v)));
+        }
+        // (not searched with fewer flat areas than asked for)
+        if (findPatches(planes, stride, w, h, 1, 0, 0.99)) panic('patches: searched in spite of few flat areas');
+        const hash = crypto.createHash('sha256');
+        if (!findPatches(planes, stride, w, h, 1, 0)) panic('patches: none found in shapes');
+        for (const plane of planes) hash.update(new Uint8Array(plane.buffer));
+        const digest = hash.digest('hex');
+        if (digest !== '0f199cbee2f96e30a65c9ac83c53aedaf0aed724e77cc926190c254bf335f1c0') panic(`patches: not the ones expected in shapes (${digest})`);
+    }
+    // the varblock search: the transforms for sharp edges (IDENTITY, DCT2X2) in colored text
+    const {xybChunks} = await import('../dist/codecs/jxl/vardct-enc.js');
+    {
+        const {initialQuantField} = await import('../dist/codecs/jxl/aq-enc.js'), {chooseVarblocks} = await import('../dist/codecs/jxl/acs-enc.js');
+        const text = await Image.renderText('Sphinx of black quartz\njudge my vow', { font: await fs.readFile('./tests/fonts/opensans bold.ttf'), size: 16, color: 0xff0000ff });
+        const page = new Image(256, 64).fill(0x0000ffff).composite(text, {x: 8, y: 8}), planes = [0, 1, 2].map(() => new Float32Array(256 * 64));
+        xybChunks({rgba: page.bitmap, width: 256, height: 64, pw: 256, planes})(0);
+        const types = await chooseVarblocks(planes, 256, 32, 8, await initialQuantField(0.62, planes, 256, 64, 0.725 / 0.62, null), 1, 5, null);
+        const sharp = types.filter(t => t === 1 || t === 2).length;
+        if (sharp < 40) panic(`colored text: ${sharp} varblocks for sharp edges`);
+        const p = psnr(page, await Image.decode(await page.encodeJXL({quality: 90})));
+        if (p < 30) panic(`colored text: ${p.toFixed(2)} dB`);
+    }
+    // patterns alternating at every pixel aren't rounded away; with text (patches) the same file with threads
+    {
+        const checks = (w, h, a, b) => {
+            const image = new Image(w, h);
+            for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) image.setPixelAt(x, y, x + y & 1 ? a : b);
+            return image;
+        };
+        for (const effort of [1, 2]) for (const [a, b] of [[0xff0000ff, 0x0000ffff], [0xff0000ff, 0x00ff00ff]]) {
+            const image = checks(16, 16, a, b), p = psnr(image, await Image.decode(await image.encodeJXL({quality: 90, effort})));
+            if (p < 20) panic(`checkerboard, effort ${effort}: ${p.toFixed(2)} dB`);
+        }
+        const text = await Image.renderText('abba cabbage\nbeach bag cab\nabba cabbage', { font: await fs.readFile('./tests/fonts/opensans bold.ttf'), size: 18, color: 0x202020ff });
+        const page = new Image(640, 512).fill(0xf4f4f4ff).composite(checks(200, 300, 0xff0000ff, 0x0000ffff), {x: 420, y: 100});
+        for (let y = 8; y < 420; y += 100) for (let x = 8; x < 400; x += 200) page.composite(text, {x, y});
+        const [one, four] = await Promise.all([1, 4].map(threads => page.encodeJXL({quality: 90, threads, metadata: {creationTime: 0}})));
+        if (Buffer.compare(Buffer.from(one), Buffer.from(four))) panic('threads, patches: not the same file');
+        // (as gain map too)
+        const mapped = new Image(64, 64).fill(0x808080ff);
+        mapped.gainMap = new GainMap(page.clone(), {max: 1});
+        const map = (await Image.decode(await mapped.encodeJXL({quality: 90}))).gainMap;
+        const p = map && psnr(page, map.image);
+        if (!(p > 25)) panic(`gain map with patches: ${p} dB`);
     }
     const pixel = await Image.decode(await new Image(1, 1).fill(0x336699ff).encodeJXL({quality: 90}));
     if (pixel.width !== 1 || Math.abs((pixel.getPixelAt(0, 0) >>> 24) - 0x33) > 2) panic('1x1 lossy');

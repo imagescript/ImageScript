@@ -1,9 +1,10 @@
 /*!
  * Lossy JPEG XL encoding (VarDCT), like libjxl (lib/jxl/enc_heuristics.cc, enc_group.cc, quantizer.cc,
  * enc_chroma_from_luma.cc, enc_xyb.cc, enc_modular.cc): XYB, the varblocks of libjxl's search (effort 1 and 2; else
- * 8x8 DCTs), a constant quantization field from the distance with libjxl's dead zones, the default matrices and block
- * contexts, chroma from luma per tile (libjxl's fast search), the edge preserving filter. Copyright (c) the JPEG XL
- * Project Authors, BSD-3-Clause License (see THIRD_PARTY_NOTICES.md)
+ * 8x8 DCTs), a constant quantization field from the distance (at effort 1 and 2 raised for patterns alternating at every
+ * pixel) with libjxl's dead zones, the default matrices and block contexts, chroma from luma per tile (libjxl's fast
+ * search), the edge preserving filter. Copyright (c) the JPEG XL Project Authors, BSD-3-Clause License (see
+ * THIRD_PARTY_NOTICES.md)
  */
 import { runChunks, shared, startThreads, type ChunkTask, type Thread } from '../../util/threads.ts';
 import { findPatches } from './patches-enc.ts';
@@ -21,7 +22,7 @@ import { naturalOrder, DEFAULT_CTX_MAP, ORDER_ID, SIZES, single, transposed } fr
 export interface VarDCTOptions {
     /** the Butteraugli distance (libjxl's -d): 1 is visually lossless, higher is smaller */
     distance: number;
-    /** 0: 8x8 DCTs only (like libjxl's effort 3), 1: libjxl's varblock search (its effort 5), 2: also the 4x8 and AFV transforms */
+    /** 0: 8x8 DCTs only (like libjxl's effort 3), 1: libjxl's varblock search (its effort 5) and patches, 2: also the 4x8 and AFV transforms */
     effort: number;
     /** at most this many worker threads (1: none) */
     threads: number;
@@ -132,7 +133,7 @@ function inverseMatrices(type: number): Float32Array[] {
  * its fast search): the multipliers of Y for X and B (in 1/84) by least squares on the HF coefficients (of the row's
  * blocks), weighted by the quantization, a bit towards zero
  */
-function chromaFromLuma(raw: Float32Array[], types: Int8Array, muls: Int32Array, pw: number, bw: number, bh: number, globalScale: number, xFromY: Int32Array, bFromY: Int32Array, ty: number): void {
+function chromaFromLuma(raw: Float32Array[], types: Int8Array, mul: number, pw: number, bw: number, bh: number, globalScale: number, xFromY: Int32Array, bFromY: Int32Array, ty: number): void {
     const tilesPerRow = Math.ceil(bw / 8);
     for (let tx = 0; tx < bw; tx += 8) {
         const sums = [0, 0, 0, 0];
@@ -142,7 +143,7 @@ function chromaFromLuma(raw: Float32Array[], types: Int8Array, muls: Int32Array,
                 const type = types[by * bw + bx];
                 if (type < 0) continue;
                 const w8 = SIZES[2 * type], h8 = SIZES[2 * type + 1], w = w8 * 8, h = h8 * 8, o = (by - ty) * 8 * pw + bx * 8, one = single(type);
-                const inv = inverseMatrices(type), q = globalScale / 65536 * 128 * muls[by * bw + bx];
+                const inv = inverseMatrices(type), q = globalScale / 65536 * 128 * mul;
                 num += w * h;
                 for (let y = 0; y < h; y++) {
                     for (let x = 0; x < w; x++) {
@@ -170,6 +171,30 @@ function chromaFromLuma(raw: Float32Array[], types: Int8Array, muls: Int32Array,
     }
 }
 
+/**
+ * The HF multiplier of a varblock of 8x8 DCTs or larger: raised where the highest frequencies outweigh the others, like
+ * in patterns alternating at every pixel, which the dead zones would else round away (one of the heuristics of libjxl's
+ * AdjustQuantBlockAC: by the channel that needs it most)
+ */
+function boostHighest(type: number, raw: Float32Array[], o: number, stride: number, matrices: Float32Array[], scale: number, mul: number, qmMul: number[]): number {
+    const w8 = SIZES[2 * type], h8 = SIZES[2 * type + 1], w = w8 * 8, h = h8 * 8;
+    let max = mul;
+    for (let c = 0; c < 3; c++) {
+        const src = raw[c], m = matrices[c], q = scale * mul * qmMul[c], weight = [70, 30, 60][c];
+        const quantized = (x: number, y: number): number => {
+            const v = Math.abs(src[o + y * stride + x] / m[y * w + x] * q);
+            return v < 0.58 ? 0 : v;
+        };
+        // (those of both axes at the end, and the last row and column from their middle on)
+        let highest = 0, all = 1;
+        for (let y = 4 * h8; y < h; y++) for (let x = y >= 7 * h8 ? 4 * w8 : 7 * w8; x < w; x++) if (y >= 7 * h8 && x >= 7 * w8 || y === h - 1 || x === w - 1) highest += quantized(x, y);
+        if (!highest) continue;
+        for (let y = 0; y < h; y++) for (let x = y < h8 ? w8 : 0; x < w; x++) all += Math.round(quantized(x, y));
+        if (weight * highest >= all) max = Math.max(max, Math.min(255, Math.trunc(mul + weight * highest / all)));
+    }
+    return max;
+}
+
 /** The XYB planes of bands of 64 rows of RGBA (see toXYB) */
 export interface XYBTask extends ChunkTask {
     rgba: Uint8Array;
@@ -192,13 +217,15 @@ export interface CoefficientTask extends ChunkTask {
     bw: number;
     bh: number;
     types: Int8Array;
-    muls: Int32Array;
+    /** the HF multiplier of the distance */
+    mul: number;
     globalScale: number;
     qmMul: number[];
-    /** whether to search chroma from luma (else X 0, B 1) */
+    /** whether to search chroma from luma (else X 0, B 1) and to raise the multipliers (see boostHighest) */
     cfl: boolean;
-    // the results: the LF of the blocks (X, Y, B), the CfL tiles' multipliers, the quantized HF coefficients (in the
-    // planes' layout)
+    // the results: the varblocks' HF multipliers, the LF of the blocks (X, Y, B), the CfL tiles' multipliers, the
+    // quantized HF coefficients (in the planes' layout)
+    muls: Int32Array;
     lfValues: Float32Array[];
     xFromY: Int32Array;
     bFromY: Int32Array;
@@ -209,7 +236,7 @@ export interface CoefficientTask extends ChunkTask {
  * The coefficients of a row of 64x64 areas (the chunk): the varblocks' transforms, chroma from luma per tile, the HF
  * coefficients quantized (Y, then X and B less the dequantized Y by the tile's factors)
  */
-export function coefficientChunks({ planes, pw, bw, bh, types, muls, globalScale, qmMul, cfl, lfValues, xFromY, bFromY, hf }: CoefficientTask): (chunk: number) => void {
+export function coefficientChunks({ planes, pw, bw, bh, types, mul, globalScale, qmMul, cfl, muls, lfValues, xFromY, bFromY, hf }: CoefficientTask): (chunk: number) => void {
     const tilesPerRow = Math.ceil(bw / 8);
     // (the row's coefficients, in the planes' layout)
     const raw = [0, 1, 2].map(() => new Float32Array(pw * 64));
@@ -229,7 +256,7 @@ export function coefficientChunks({ planes, pw, bw, bh, types, muls, globalScale
                 }
             }
         }
-        if (cfl) chromaFromLuma(raw, types, muls, pw, bw, bh, globalScale, xFromY, bFromY, ty);
+        if (cfl) chromaFromLuma(raw, types, mul, pw, bw, bh, globalScale, xFromY, bFromY, ty);
 
         for (let by = ty; by < ty + rows; by++) {
             for (let bx = 0; bx < bw; bx++) {
@@ -238,7 +265,9 @@ export function coefficientChunks({ planes, pw, bw, bh, types, muls, globalScale
                 const w8 = SIZES[2 * type], h8 = SIZES[2 * type + 1], w = w8 * 8, h = h8 * 8, o = (by - ty) * 8 * pw + bx * 8, go = by * 8 * pw + bx * 8;
                 const tile = row * tilesPerRow + (bx >> 3), k0s = [xFromY[tile] / 84, 0, 1 + bFromY[tile] / 84];
                 const [m0, m1] = defaultDequant(MATRIX_INDEX[type]), matrices = transposed(type) ? m1 : m0;
-                const hfStep = 65536 / (globalScale * muls[bi]), one = single(type);
+                const one = single(type);
+                muls[bi] = !cfl || one && type > 0 ? mul : boostHighest(type, raw, o, pw, matrices, globalScale / 65536, mul, qmMul);
+                const hfStep = 65536 / (globalScale * muls[bi]);
                 for (const c of [1, 0, 2]) {
                     const src = raw[c], m = matrices[c], out = hf[c], k0 = k0s[c];
                     const thresholds = c === 1 ? [0.56, 0.62, 0.62, 0.62] : [0.58, 0.62, 0.62, 0.62];
@@ -374,26 +403,28 @@ async function encode(rgba: Uint8Array, width: number, height: number, { distanc
     // the varblocks: a type at each one's first block (-1 elsewhere; 8x8 DCTs at effort 0, else by libjxl's search,
     // with the masking of its quantization field: of 0.62 times the distance, like libjxl's without Gaborish), their
     // HF multipliers
-    // patches at effort 2: text-like features of screenshots stored once (subtracted from the planes here)
-    const patches = effort >= 2 ? findPatches(planes, pw, width, height, distance, alpha ? 1 : 0) : null;
+    // patches: text-like features of screenshots stored once (subtracted from the planes here). At effort 1 not in images
+    // with few flat areas: photos, where the search can take a tenth of the time (of 640 images, the ones with patches
+    // have 12% and more)
+    const patches = effort ? findPatches(planes, pw, width, height, distance, alpha ? 1 : 0, effort === 1 ? 0.05 : 0) : null;
     let types: Int8Array = array(Int8Array, 1, bw * bh);
     if (effort) {
         const field = await parallel(t => initialQuantField(distance * 0.62, planes, pw, bh * 8, 0.725 / (distance * 0.62), t));
         types = await parallel(t => chooseVarblocks(planes, pw, bw, bh, field, distance, effort === 1 ? 5 : 4, t));
     }
-    const muls = array(Int32Array, 4, bw * bh).fill(mul);
 
     // the coefficients: the LF of the blocks, chroma from luma per tile of 8x8 blocks (at effort 0 X 0, B 1), the
     // quantized HF
     const tilesPerRow = Math.ceil(bw / 8), tileRows = Math.ceil(bh / 8);
     const coefficients: CoefficientTask = {
-        task: 'jxl-coefficients', planes, pw, bw, bh, types, muls, globalScale, qmMul, cfl: effort > 0,
+        task: 'jxl-coefficients', planes, pw, bw, bh, types, mul, globalScale, qmMul, cfl: effort > 0,
+        muls: array(Int32Array, 4, bw * bh),
         lfValues: [0, 1, 2].map(() => array(Float32Array, 4, bw * bh)),
         xFromY: array(Int32Array, 4, tilesPerRow * tileRows), bFromY: array(Int32Array, 4, tilesPerRow * tileRows),
         hf: [0, 1, 2].map(() => array(Int32Array, 4, pw * bh * 8)),
     };
     await parallel(t => runChunks(t, coefficients, tileRows, coefficientChunks(coefficients)));
-    const { lfValues, xFromY, bFromY, hf } = coefficients;
+    const { muls, lfValues, xFromY, bFromY, hf } = coefficients;
     const lf = [0, 1, 2].map(() => new Int32Array(bw * bh));
     for (let i = 0; i < bw * bh; i++) {
         const ly = Math.round(lfValues[1][i] / lfStep[1]);

@@ -12,7 +12,7 @@ import { u32 } from './headers-enc.ts';
 
 // XYB: how patch pixels are quantized for comparing them, and how colors' differences are weighted
 const DEQUANT = [0.01615, 0.08875, 0.1922], WEIGHTS = [30, 3, 1];
-const PATCH_SIDE = 4, EXTRA_SIDE = 4, MAX_PATCH_SIZE = 32, DISTANCE_LIMIT = 50;
+const PATCH_SIDE = 4, MAX_PATCH_SIZE = 32, DISTANCE_LIMIT = 50;
 const SIMILAR = 0.8, VERY_SIMILAR = 0.03, HAS_SIMILAR = 0.03, MIN_PEAK = 2, HAS_SIMILAR_RADIUS = 2, MIN_MAX_PATCH_SIZE = 20;
 /** the reference frame patches are saved in */
 const REFERENCE = 3;
@@ -20,10 +20,8 @@ const REFERENCE = 3;
 interface Candidate {
     w: number;
     h: number;
-    /** the pixels minus the background color, per channel */
-    fpixels: Float32Array[];
-    /** quantized (int8 like libjxl's), what makes two the same */
-    key: string;
+    /** the pixel of the planes with the background color of the first one */
+    reference: number;
     positions: Array<[number, number]>;
 }
 
@@ -53,225 +51,223 @@ function fromF16(bits: number): number {
     return e === 0 ? s * m / 1024 / 16384 : s * (1 + m / 1024) * 2 ** (e - 15);
 }
 
+// a growing array: a copy of twice the length
+const grown = (array: Int32Array): Int32Array => {
+    const larger = new Int32Array(2 * array.length);
+    larger.set(array);
+    return larger;
+};
+
 /**
- * Whether the 8-connected component of the pixels outside the background (isBackground 0) a pixel is in spans at
- * least MAX_PATCH_SIZE pixels in x or y
+ * The 8-connected components of the pixels outside the background (isBackground 0) that span less than MAX_PATCH_SIZE
+ * pixels in x and y, by their first pixels: calls found with the first one and the bounding box
  */
-function largeComponents(isBackground: Uint8Array, width: number, height: number): (pixel: number) => boolean {
-    // (the components' labels: per pixel, unions of the labels in parent; at roots their bounding boxes)
-    const labels = new Int32Array(width * height).fill(-1);
-    let parent = new Int32Array(1024), count = 0;
+function smallComponents(isBackground: Uint8Array, width: number, height: number, found: (first: number, minX: number, maxX: number, minY: number, maxY: number) => void): void {
+    // (runs of pixels in the rows: first pixel, the one after the last, label; the labels' unions, at roots their
+    // bounding boxes)
+    let runs: Int32Array = new Int32Array(3 << 12), parent: Int32Array = new Int32Array(1024), boxes: Int32Array = new Int32Array(4096);
+    let numRuns = 0, count = 0;
     const find = (l: number): number => {
         while (parent[l] !== l) l = parent[l] = parent[parent[l]];
         return l;
     };
-    const union = (a: number, b: number): number => {
-        a = find(a);
-        b = find(b);
-        if (a === b) return a;
-        if (a < b) {
-            parent[b] = a;
-            return a;
-        }
-        parent[a] = b;
-        return b;
+    const extend = (l: number, minX: number, maxX: number, minY: number, maxY: number): void => {
+        const b = 4 * l;
+        if (minX < boxes[b]) boxes[b] = minX;
+        if (maxX > boxes[b + 1]) boxes[b + 1] = maxX;
+        if (minY < boxes[b + 2]) boxes[b + 2] = minY;
+        if (maxY > boxes[b + 3]) boxes[b + 3] = maxY;
     };
-    for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-            const i = y * width + x;
-            if (isBackground[i]) continue;
-            // (the neighbors before: left, and the 3 above)
-            let l = x > 0 ? labels[i - 1] : -1;
-            if (y > 0) {
-                for (let dx = -1; dx <= 1; dx++) {
-                    if (x + dx < 0 || x + dx >= width) continue;
-                    const n = labels[i - width + dx];
-                    if (n >= 0) l = l < 0 ? n : union(l, n);
+    for (let y = 0, above = 0; y < height; y++) {
+        const row = isBackground.subarray(y * width, (y + 1) * width), up = (y - 1) * width, first = numRuns;
+        for (let x = row.indexOf(0); x >= 0;) {
+            const next = row.indexOf(1, x), end = next < 0 ? width : next;
+            // (the runs of the row above that touch it, diagonally too: the last may touch the next run as well)
+            while (above < first && runs[3 * above + 1] < up + x) above++;
+            let l = -1;
+            for (let k = above; k < first && runs[3 * k] <= up + end; k++) {
+                const other = find(runs[3 * k + 2]);
+                if (l < 0) l = other;
+                else if (other !== l) {
+                    const b = 4 * other;
+                    parent[other] = l;
+                    extend(l, boxes[b], boxes[b + 1], boxes[b + 2], boxes[b + 3]);
                 }
             }
             if (l < 0) {
                 if (count === parent.length) {
-                    const grown = new Int32Array(2 * count);
-                    grown.set(parent);
-                    parent = grown;
+                    parent = grown(parent);
+                    boxes = grown(boxes);
                 }
-                parent[count] = count;
                 l = count++;
-            }
-            labels[i] = l;
+                parent[l] = l;
+                boxes.set([x, end - 1, y, y], 4 * l);
+            } else extend(l, x, end - 1, y, y);
+            if (3 * numRuns === runs.length) runs = grown(runs);
+            runs[3 * numRuns] = y * width + x;
+            runs[3 * numRuns + 1] = y * width + end;
+            runs[3 * numRuns++ + 2] = l;
+            x = next < 0 ? -1 : row.indexOf(0, end);
         }
+        above = first;
     }
-    const box = new Int32Array(4 * count);
-    for (let l = 0; l < count; l++) {
-        box[4 * l] = box[4 * l + 2] = 0x7fffffff;
-        box[4 * l + 1] = box[4 * l + 3] = -1;
+    for (let k = 0; k < numRuns; k++) {
+        const b = 4 * find(runs[3 * k + 2]);
+        if (boxes[b + 1] - boxes[b] >= MAX_PATCH_SIZE || boxes[b + 3] - boxes[b + 2] >= MAX_PATCH_SIZE) continue;
+        found(runs[3 * k], boxes[b], boxes[b + 1], boxes[b + 2], boxes[b + 3]);
+        // (once per component)
+        boxes[b + 1] = boxes[b] + MAX_PATCH_SIZE;
     }
-    for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-            const l = labels[y * width + x];
-            if (l < 0) continue;
-            const r = 4 * find(l);
-            if (x < box[r]) box[r] = x;
-            if (x > box[r + 1]) box[r + 1] = x;
-            if (y < box[r + 2]) box[r + 2] = y;
-            if (y > box[r + 3]) box[r + 3] = y;
-        }
-    }
-    return pixel => {
-        const r = 4 * find(labels[pixel]);
-        return box[r + 1] - box[r] >= MAX_PATCH_SIZE || box[r + 3] - box[r + 2] >= MAX_PATCH_SIZE;
-    };
 }
 
 /** libjxl's FindTextLikePatches: repeated small features on flat backgrounds of screenshot-like areas */
-function candidates(planes: Float32Array[], stride: number, width: number, height: number): Candidate[] {
+function candidates(planes: Float32Array[], stride: number, width: number, height: number, minFlat: number): Candidate[] {
     const [p0, p1, p2] = planes;
-    const at = (c: number, x: number, y: number): number => planes[c][y * stride + x];
-    const same = (x1: number, y1: number, x2: number, y2: number): boolean => {
-        const i = y1 * stride + x1, j = y2 * stride + x2;
-        return Math.abs(p0[i] - p0[j]) <= 1e-4 && Math.abs(p1[i] - p1[j]) <= 1e-4 && Math.abs(p2[i] - p2[j]) <= 1e-4;
-    };
-    // (the weighted difference of two colors: of planes a at index i and planes b at index j)
-    const similar = (a: Float32Array[], i: number, b: Float32Array[], j: number, threshold: number): boolean =>
-        Math.abs(a[0][i] - b[0][j]) * WEIGHTS[0] + Math.abs(a[1][i] - b[1][j]) * WEIGHTS[1] + Math.abs(a[2][i] - b[2][j]) * WEIGHTS[2] <= threshold;
+    // (the difference of two pixels' colors: up to a tolerance, weighted)
+    const same = (i: number, j: number): boolean =>
+        Math.abs(p0[i] - p0[j]) <= 1e-4 && Math.abs(p1[i] - p1[j]) <= 1e-4 && Math.abs(p2[i] - p2[j]) <= 1e-4;
+    const similar = (i: number, j: number, threshold: number): boolean =>
+        Math.abs(p0[i] - p0[j]) * WEIGHTS[0] + Math.abs(p1[i] - p1[j]) * WEIGHTS[1] + Math.abs(p2[i] - p2[j]) * WEIGHTS[2] <= threshold;
 
-    // naturally aligned 4x4 squares of one color with mostly the same color around them
-    const sw = Math.ceil(width / PATCH_SIDE), screenshot = new Uint8Array(sw * Math.ceil(height / PATCH_SIDE));
-    let any = false;
-    for (let by = 0; by < Math.floor(height / PATCH_SIDE); by++) {
-        for (let bx = 0; bx < Math.floor(width / PATCH_SIDE); bx++) {
-            const x0 = bx * PATCH_SIDE, y0 = by * PATCH_SIDE;
-            let allSame = true;
-            for (let iy = 0; iy < PATCH_SIDE && allSame; iy++) for (let ix = 0; ix < PATCH_SIDE; ix++) if (!same(x0 + ix, y0 + iy, x0, y0)) { allSame = false; break; }
-            if (!allSame) continue;
+    // naturally aligned 4x4 squares of one color (1: up to the tolerance, 2: exactly)
+    const fw = Math.floor(width / PATCH_SIDE), fh = Math.floor(height / PATCH_SIDE), sw = Math.ceil(width / PATCH_SIDE), sh = Math.ceil(height / PATCH_SIDE);
+    const flat = new Uint8Array(sw * sh), screenshot = new Uint8Array(sw * sh);
+    for (let by = 0; by < fh; by++) {
+        for (let bx = 0; bx < fw; bx++) {
+            const o = (by * stride + bx) * PATCH_SIDE;
+            let kind = 2;
+            for (let iy = 0; iy < PATCH_SIDE && kind; iy++) {
+                for (let i = o + iy * stride, end = i + PATCH_SIDE; i < end; i++) {
+                    if (p1[i] === p1[o] && p0[i] === p0[o] && p2[i] === p2[o]) continue;
+                    kind = same(i, o) ? 1 : 0;
+                    if (!kind) break;
+                }
+            }
+            flat[by * sw + bx] = kind;
+        }
+    }
+    // the ones with mostly the same color in the squares around them
+    let areas = 0;
+    for (let by = 0; by < fh; by++) {
+        for (let bx = 0; bx < fw; bx++) {
+            if (!flat[by * sw + bx]) continue;
+            const o = (by * stride + bx) * PATCH_SIDE;
             let n = 0, nSame = 0;
-            for (let iy = -EXTRA_SIDE; iy < EXTRA_SIDE + PATCH_SIDE; iy++) {
-                for (let ix = -EXTRA_SIDE; ix < EXTRA_SIDE + PATCH_SIDE; ix++) {
-                    const x = x0 + ix, y = y0 + iy;
-                    if (x < 0 || x >= width || y < 0 || y >= height) continue;
-                    n++;
-                    if (same(x, y, x0, y0)) nSame++;
+            for (let cy = Math.max(by - 1, 0); cy <= by + 1 && cy < sh; cy++) {
+                for (let cx = Math.max(bx - 1, 0); cx <= bx + 1 && cx < sw; cx++) {
+                    const i = (cy * stride + cx) * PATCH_SIDE;
+                    const w = Math.min(PATCH_SIDE, width - cx * PATCH_SIDE), h = Math.min(PATCH_SIDE, height - cy * PATCH_SIDE);
+                    n += w * h;
+                    if (flat[cy * sw + cx] === 2) nSame += same(i, o) ? w * h : 0;
+                    else for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (same(i + y * stride + x, o)) nSame++;
                 }
             }
             if (nSame * 8 < n * 7) continue;
             screenshot[by * sw + bx] = 1;
-            any = true;
+            areas++;
         }
     }
-    if (!any) return [];
+    if (!areas || areas < minFlat * fw * fh) return [];
 
-    // the background: pixels similar enough to a screenshot-like area nearby, grown from them
-    // (a pixel is queued once: the first source that reaches it is the one libjxl's queue would take too)
-    const isBackground = new Uint8Array(width * height), queued = new Uint8Array(width * height), background = [0, 1, 2].map(() => new Float32Array(width * height));
-    const queue = new Int32Array(width * height * 4);
-    let end = 0;
-    for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-            if (!screenshot[(y / PATCH_SIDE | 0) * sw + (x / PATCH_SIDE | 0)]) continue;
-            queue[end++] = x; queue[end++] = y; queue[end++] = x; queue[end++] = y;
-            queued[y * width + x] = 1;
+    // the background: pixels similar enough to a screenshot-like area nearby, grown from the areas' borders (a pixel is
+    // queued once: the first source that reaches it is the one libjxl's queue would take too); the pixel of the planes
+    // each one has its color from
+    const isBackground = new Uint8Array(width * height), source = new Int32Array(width * height);
+    let queue: Int32Array = new Int32Array(1 << 14), queued = 0;
+    for (let y = 0; y < fh * PATCH_SIDE; y++) {
+        const by = Math.floor(y / PATCH_SIDE);
+        for (let bx = 0; bx < fw; bx++) {
+            if (!screenshot[by * sw + bx]) continue;
+            // (inside of the areas nothing grows)
+            let inside = true;
+            for (let cy = Math.max(by - 1, 0); cy <= by + 1 && cy < sh; cy++) for (let cx = Math.max(bx - 1, 0); cx <= bx + 1 && cx < sw; cx++) if (!screenshot[cy * sw + cx]) inside = false;
+            if (queued + PATCH_SIDE > queue.length) queue = grown(queue);
+            for (let x = bx * PATCH_SIDE; x < (bx + 1) * PATCH_SIDE; x++) {
+                isBackground[y * width + x] = 1;
+                source[y * width + x] = y * stride + x;
+                if (!inside) queue[queued++] = y * width + x;
+            }
         }
     }
-    for (let q = 0; q < end; q += 4) {
-        const cx = queue[q], cy = queue[q + 1], sx = queue[q + 2], sy = queue[q + 3];
-        isBackground[cy * width + cx] = 1;
-        for (let c = 0; c < 3; c++) background[c][cy * width + cx] = at(c, sx, sy);
-        const src = sy * stride + sx;
-        for (let dx = -1; dx <= 1; dx++) {
-            for (let dy = -1; dy <= 1; dy++) {
-                if (!dx && !dy) continue;
-                const nx = cx + dx, ny = cy + dy;
-                if (nx < 0 || ny < 0 || nx >= width || ny >= height || Math.abs(nx - sx) + Math.abs(ny - sy) > DISTANCE_LIMIT) continue;
-                const i = ny * width + nx;
-                if (!queued[i] && similar(planes, src, planes, ny * stride + nx, SIMILAR) && (!screenshot[(ny / PATCH_SIDE | 0) * sw + (nx / PATCH_SIDE | 0)] || same(sx, sy, nx, ny))) {
-                    queued[i] = 1;
-                    queue[end++] = nx; queue[end++] = ny; queue[end++] = sx; queue[end++] = sy;
-                }
-            }
+    // (the neighbors, column by column)
+    const DX = [-1, -1, -1, 0, 0, 1, 1, 1], around = DX.map((dx, k) => dx + [-1, 0, 1, -1, 1, -1, 0, 1][k] * width);
+    for (let q = 0; q < queued; q++) {
+        const pixel = queue[q], cx = pixel % width, src = source[pixel], sy = Math.floor(src / stride), sx = src - sy * stride;
+        const c0 = p0[src], c1 = p1[src], c2 = p2[src];
+        if (queued + 8 > queue.length) queue = grown(queue);
+        for (let k = 0; k < 8; k++) {
+            const i = pixel + around[k], nx = cx + DX[k];
+            if (i < 0 || i >= isBackground.length || isBackground[i] || nx < 0 || nx >= width) continue;
+            const ny = (i - nx) / width, n = ny * stride + nx;
+            if (Math.abs(nx - sx) + Math.abs(ny - sy) > DISTANCE_LIMIT) continue;
+            if (Math.abs(c0 - p0[n]) * WEIGHTS[0] + Math.abs(c1 - p1[n]) * WEIGHTS[1] + Math.abs(c2 - p2[n]) * WEIGHTS[2] > SIMILAR) continue;
+            isBackground[i] = 1;
+            source[i] = src;
+            queue[queued++] = i;
         }
     }
 
     // small connected components outside the background, bordered by one background color
     // (a stack of pixel indices, grown as needed: a pixel is pushed by each neighbor reaching it before it's visited)
-    // (those too large first, by their bounding boxes from a union-find labeling: skipped without the search)
-    const large = largeComponents(isBackground, width, height);
-    const visited = new Uint8Array(width * height), found: Candidate[] = [];
-    let stack = new Int32Array(1024);
-    for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-            if (isBackground[y * width + x] || visited[y * width + x] || large(y * width + x)) continue;
-            stack[0] = y * width + x;
-            let top = 1, minX = x, maxX = x, minY = y, maxY = y, reference = -1, allSimilar = true;
-            while (top) {
-                const pixel = stack[--top], cy = pixel / width | 0, cx = pixel - cy * width;
-                if (visited[pixel]) continue;
-                visited[pixel] = 1;
-                minX = Math.min(minX, cx); maxX = Math.max(maxX, cx); minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
-                for (let dx = -1; dx <= 1; dx++) {
-                    for (let dy = -1; dy <= 1; dy++) {
-                        if (!dx && !dy) continue;
-                        const nx = cx + dx, ny = cy + dy;
-                        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-                        const i = ny * width + nx;
-                        if (!isBackground[i]) {
-                            if (visited[i]) continue;
-                            if (top === stack.length) {
-                                const grown = new Int32Array(2 * top);
-                                grown.set(stack);
-                                stack = grown;
-                            }
-                            stack[top++] = i;
-                        }
-                        else if (reference < 0) reference = i;
-                        else if (!similar(background, i, background, reference, VERY_SIMILAR)) allSimilar = false;
-                    }
+    const visited = new Uint8Array(width * height), unique = new Map<string, Candidate>();
+    const quantized = new Uint8Array(3 * MAX_PATCH_SIZE * MAX_PATCH_SIZE);
+    let stack: Int32Array = new Int32Array(1024);
+    smallComponents(isBackground, width, height, (first, minX, maxX, minY, maxY) => {
+        stack[0] = first;
+        let top = 1, reference = -1, allSimilar = true;
+        while (top) {
+            const pixel = stack[--top], cx = pixel % width;
+            if (visited[pixel]) continue;
+            visited[pixel] = 1;
+            for (let k = 0; k < 8; k++) {
+                const i = pixel + around[k], nx = cx + DX[k];
+                if (i < 0 || i >= visited.length || visited[i] || nx < 0 || nx >= width) continue;
+                if (!isBackground[i]) {
+                    if (top === stack.length) stack = grown(stack);
+                    stack[top++] = i;
                 }
+                else if (reference < 0) reference = source[i];
+                else if (!similar(source[i], reference, VERY_SIMILAR)) allSimilar = false;
             }
-            if (reference < 0 || !allSimilar || maxX - minX >= MAX_PATCH_SIZE || maxY - minY >= MAX_PATCH_SIZE) continue;
-            const ref = [background[0][reference], background[1][reference], background[2][reference]];
-            let hasSimilar = false;
-            for (let iy = Math.max(minY - HAS_SIMILAR_RADIUS, 0); iy < Math.min(maxY + HAS_SIMILAR_RADIUS + 1, height) && !hasSimilar; iy++)
-                for (let ix = Math.max(minX - HAS_SIMILAR_RADIUS, 0); ix < Math.min(maxX + HAS_SIMILAR_RADIUS + 1, width); ix++)
-                    if (similar(background, reference, planes, iy * stride + ix, HAS_SIMILAR)) { hasSimilar = true; break; }
-            if (!hasSimilar) continue;
-
-            const w = maxX - minX + 1, h = maxY - minY + 1;
-            const fpixels = [0, 1, 2].map(() => new Float32Array(w * h)), quantized = new Int8Array(3 * w * h);
-            let peak = 0;
-            for (const c of [1, 0, 2]) {
-                for (let iy = 0; iy < h; iy++) {
-                    for (let ix = 0; ix < w; ix++) {
-                        const v = fpixels[c][iy * w + ix] = at(c, minX + ix, minY + iy) - ref[c];
-                        const q = Math.trunc(Math.fround(v) / DEQUANT[c]);
-                        quantized[c * w * h + iy * w + ix] = q;
-                        peak = Math.max(peak, Math.abs(q));
-                    }
-                }
-            }
-            if (peak < MIN_PEAK) continue;
-            found.push({ w, h, fpixels, key: `${w}x${h}:${quantized.join(',')}`, positions: [[minX, minY]] });
         }
-    }
+        if (reference < 0 || !allSimilar) return;
+        let hasSimilar = false;
+        for (let iy = Math.max(minY - HAS_SIMILAR_RADIUS, 0); iy < Math.min(maxY + HAS_SIMILAR_RADIUS + 1, height) && !hasSimilar; iy++)
+            for (let ix = Math.max(minX - HAS_SIMILAR_RADIUS, 0); ix < Math.min(maxX + HAS_SIMILAR_RADIUS + 1, width); ix++)
+                if (similar(reference, iy * stride + ix, HAS_SIMILAR)) { hasSimilar = true; break; }
+        if (!hasSimilar) return;
+
+        const w = maxX - minX + 1, h = maxY - minY + 1, size = w * h;
+        // (the pixels minus the background color, quantized to int8 like libjxl's: what makes two patches the same)
+        let peak = 0;
+        for (let c = 0; c < 3; c++) {
+            const p = planes[c], ref = p[reference];
+            for (let i = 0; i < size; i++) {
+                const q = Math.trunc(Math.fround(p[(minY + Math.floor(i / w)) * stride + minX + i % w] - ref) / DEQUANT[c]);
+                quantized[c * size + i] = q;
+                peak = Math.max(peak, Math.abs(q));
+            }
+        }
+        if (peak < MIN_PEAK) return;
+        const key = String.fromCharCode(w, h, ...quantized.subarray(0, 3 * size)), known = unique.get(key);
+        if (known) known.positions.push([minX, minY]);
+        else unique.set(key, { w, h, reference, positions: [[minX, minY]] });
+    });
 
     // the ones occurring at least twice, unless all of them are tiny
-    const unique = new Map<string, Candidate>();
-    for (const c of found) {
-        const u = unique.get(c.key);
-        if (u) u.positions.push(...c.positions);
-        else unique.set(c.key, c);
-    }
     const repeated = [...unique.values()].filter(c => c.positions.length >= 2);
-    if (!repeated.length || Math.max(...repeated.map(c => c.w * c.h)) < MIN_MAX_PATCH_SIZE) return [];
+    if (!repeated.some(c => c.w * c.h >= MIN_MAX_PATCH_SIZE)) return [];
     return repeated;
 }
 
 /**
  * Finds the patches of an image (XYB planes), subtracts them (as they decode) from the planes, and encodes their
  * reference frame (Modular, its XYB quantized for the distance like libjxl's, lossless with the gradient predictor)
+ * @param minFlat The share of flat, screenshot-like areas an image needs to be searched
  * @returns null without patches
  */
-export function findPatches(planes: Float32Array[], stride: number, width: number, height: number, distance: number, numExtra: number): Patches | null {
-    const info = candidates(planes, stride, width, height);
+export function findPatches(planes: Float32Array[], stride: number, width: number, height: number, distance: number, numExtra: number, minFlat = 0): Patches | null {
+    const info = candidates(planes, stride, width, height, minFlat);
     if (!info.length) return null;
 
     // bin packing: larger patches first, into the first free spot of a frame that grows until all fit
@@ -287,14 +283,18 @@ export function findPatches(planes: Float32Array[], stride: number, width: numbe
     for (; ;) {
         refW = Math.floor(refW * 1.05 + 1);
         refH = Math.floor(refH * 1.05 + 1);
-        const occupied = new Uint8Array(refW * refH);
+        // (the reference frame is a single Modular group)
+        if (refW > 1024) return null;
+        const occupied = new Uint8Array(refW * refH), starts = new Map<number, [number, number]>();
         spots = [];
         usedH = 0;
         let ok = true;
         for (const p of info) {
+            // (from the last one of its size on: what was occupied before it still is)
+            const size = p.h * 64 + p.w, start = starts.get(size) ?? [0, 0];
             let spot: [number, number] | null = null;
-            for (let y0 = 0; y0 + p.h <= refH && !spot; y0++) {
-                for (let x0 = 0; x0 + p.w <= refW;) {
+            for (let y0 = start[1]; y0 + p.h <= refH && !spot; y0++) {
+                for (let x0 = y0 === start[1] ? start[0] : 0; x0 + p.w <= refW;) {
                     let blocked = -1;
                     for (let y = y0; y < y0 + p.h && blocked < 0; y++) for (let x = x0; x < x0 + p.w; x++) if (occupied[y * refW + x]) { blocked = x; break; }
                     if (blocked < 0) { spot = [x0, y0]; break; }
@@ -304,13 +304,12 @@ export function findPatches(planes: Float32Array[], stride: number, width: numbe
             if (!spot) { ok = false; break; }
             for (let y = spot[1]; y < spot[1] + p.h; y++) occupied.fill(1, y * refW + spot[0], y * refW + spot[0] + p.w);
             spots.push(spot);
+            starts.set(size, spot);
             usedH = Math.max(usedH, spot[1] + p.h);
         }
         if (ok) break;
     }
     refH = usedH;
-    // (the reference frame is a single Modular group)
-    if (refW > 1024 || refH > 1024) return null;
 
     // the reference frame's channels: Y, X and B - Y, quantized by libjxl's factors for the distance (through the LF
     // dequantization's half floats, so they decode to what is subtracted)
@@ -321,8 +320,8 @@ export function findPatches(planes: Float32Array[], stride: number, width: numbe
         const [x0, y0] = spots[k];
         for (let y = 0; y < p.h; y++) {
             for (let x = 0; x < p.w; x++) {
-                const i = (y0 + y) * refW + x0 + x, j = y * p.w + x;
-                for (let c = 0; c < 3; c++) ints[c][i] = Math.round(p.fpixels[c][j] / steps[c]);
+                const i = (y0 + y) * refW + x0 + x, j = (p.positions[0][1] + y) * stride + p.positions[0][0] + x;
+                for (let c = 0; c < 3; c++) ints[c][i] = Math.round(Math.fround(planes[c][j] - planes[c][p.reference]) / steps[c]);
                 for (let c = 0; c < 3; c++) decoded[c][i] = Math.fround(ints[c][i] * steps[c]);
             }
         }

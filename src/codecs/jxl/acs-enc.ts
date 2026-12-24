@@ -33,12 +33,17 @@ const CHANNEL_MUL = [10.2 ** 8, 1, 1.03 ** 8];
 // (the scratch buffers: the coefficients of the 3 channels, the errors, the LF)
 const scratch = [0, 1, 2].map(() => new Float32Array(64 * 64)), errors = new Float32Array(64 * 64), lfScratch = new Float32Array(64);
 
-// the dequantization matrices of a type (in its coefficients' layout), and their inverses
+// the dequantization matrices of a type (in its coefficients' layout), and their inverses, 0 for the lowest frequencies
+// (like libjxl's DequantMatrices::EnsureComputed): they are the LF, coded apart at the same cost for every type
 const dequant = (type: number): Float32Array[] => defaultDequant(MATRIX_INDEX[type])[transposed(type) ? 1 : 0];
 const inverses = new Map<number, Float32Array[]>();
 function inverseDequant(type: number): Float32Array[] {
     let inv = inverses.get(type);
-    if (!inv) inverses.set(type, inv = dequant(type).map(m => Float32Array.from(m, v => 1 / v)));
+    if (!inv) {
+        const w8 = SIZES[2 * type], h8 = SIZES[2 * type + 1], w = w8 * 8, one = single(type);
+        const isLF = (i: number): boolean => one ? i === 0 : i % w < w8 && i < h8 * w;
+        inverses.set(type, inv = dequant(type).map(m => Float32Array.from(m, (v, i) => isLF(i) ? 0 : 1 / v)));
+    }
     return inv;
 }
 
