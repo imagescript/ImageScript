@@ -3157,9 +3157,9 @@ export class Image {
     /**
      * Creates a new image from the given SVG
      * @remarks
-     * Supports shapes, paths, transforms, use/symbol, CSS styles, gradients, patterns, strokes, markers, clip paths,
-     * masks, opacity, blend modes, filters (all primitives and the filter functions) and images embedded as data URIs
-     * (PNG, JPEG, GIF, WebP, SVG) or given with {@link SVGResourceOptions.images}, and text with the given or embedded fonts
+     * Supports shapes, paths, transforms, use/symbol, CSS styles (with custom properties and `@media`), gradients,
+     * patterns, strokes, markers, clip paths, masks, opacity, blend modes, filters (all primitives and the filter
+     * functions) and images embedded as data URIs (PNG, JPEG, GIF, WebP, SVG) or given with {@link SVGResourceOptions.images}, and text with the given or embedded fonts
      * (see {@link SVGResourceOptions.font}). Hrefs are resolved from the options and the data URIs only, never from files or URLs:
      * drawing an image that isn't given, or can't be decoded, throws. SVGs from untrusted sources are fine to render: the
      * size of the output, the layers and the images are limited by the options, and so is the work nested masks, clip
@@ -3177,7 +3177,7 @@ export class Image {
      * @throws {@link LimitError} if the output, the layers or the images exceed the limits of the options, or the SVG
      *     exceeds a fixed limit of the work it may take: more than 100000 elements drawn through `<use>` references and
      *     markers, more than 10000 markers, masks, clip paths, patterns, markers and filter images nested so deeply that
-     *     they would multiply, entities that expand past the size limit, or filters past their budget
+     *     they would multiply, entities or custom properties that expand past the size limit, or filters past their budget
      * @throws `RangeError` if the requested size is below 1 pixel (or a scale isn't above 0)
      * @throws `Error` if the SVG can't be parsed (it has no `<svg>` element) or an image in it can't be drawn (it isn't
      *     given or can't be decoded)

@@ -116,7 +116,7 @@ and this in `manifest.webmanifest`:
 - **Small sizes need their own drawing.** A logo with fine detail turns to mush at 16 pixels. Give the script a simpler
   SVG for the icon (the mark without the wordmark, thicker strokes) than the one on your pages.
 - **SVG favicons can follow the dark mode.** An SVG with a `<style>` block and `@media (prefers-color-scheme: dark)`
-  changes its colors with the browser's theme; the PNG files don't.
+  changes its colors with the browser's theme; the PNG files don't, they have the light ones.
 - **Fonts in an SVG logo.** ImageScript doesn't use the fonts installed on a machine: text in an SVG is only drawn with
   a font you pass in the `font` option of {@link Image.renderSVG}, and not at all without one. Convert the text to paths
   in your editor before you use the logo here.

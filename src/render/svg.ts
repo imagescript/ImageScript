@@ -1,9 +1,11 @@
 /*!
  * SVG renderer supporting a static subset of SVG 1.1/2:
- * shapes, paths, transforms, nested svg/use/symbol, presentation attributes, inline styles and simple
- * <style> sheets (type, class and id selectors), solid colors, linear and radial gradients, patterns, strokes
- * (joins, caps, dashes), markers, opacity, clip paths, luminance masks, images in data URIs (rasters decoded by
- * the caller, SVGs and SVGZs) and filters (all primitives, see filter.ts).
+ * shapes, paths, transforms, nested svg/use/symbol, presentation attributes, inline styles and
+ * <style> sheets (type, class, id and attribute selectors, structural pseudo-classes, :is(), :where() and :not(),
+ * combinators, custom properties with var(), @media for the document's size, the type and light colors), solid colors,
+ * linear and radial gradients, patterns, strokes (joins, caps, dashes, pathLength), markers, opacity, clip paths,
+ * luminance and alpha masks, images in data URIs (rasters decoded by the caller, SVGs and SVGZs) and filters (all
+ * primitives, see filter.ts). Other at-rules (@import, @supports, @layer, ...) and nested rules are skipped.
  * Text is supported with supplied or embedded fonts. Not supported: animation, scripting, foreignObject or automatic
  * loading of external files and URLs; images can be embedded as data URIs or supplied by the caller.
  * How patterns are rendered (a tile in device resolution, its filtering) and their reference cycles broken, and how
@@ -36,7 +38,6 @@ const INHERITED = new Set(['fill', 'fill-opacity', 'fill-rule', 'stroke', 'strok
     'font-family', 'font-weight', 'font-style', 'font-stretch', 'font-variant', 'text-anchor', 'letter-spacing', 'word-spacing', 'dominant-baseline',
     'writing-mode', 'kerning', 'font-kerning', 'text-rendering', 'font-variation-settings', 'font-optical-sizing']);
 
-// elements a switch may choose from
 // properties that aren't presentation attributes
 const CSS_ONLY = new Set(['font-kerning', 'mix-blend-mode', 'isolation', 'background-color']);
 
@@ -51,7 +52,10 @@ const SVG_ELEMENTS = new Set(['a', 'altGlyph', 'altGlyphDef', 'altGlyphItem', 'a
 
 // elements that are only rendered where they are referenced
 const NOT_RENDERED = new Set(['defs', 'symbol', 'clipPath', 'mask', 'marker', 'pattern', 'linearGradient', 'radialGradient', 'filter', 'style', 'title', 'desc', 'metadata']);
-const SWITCHABLE = new Set(['svg', 'g', 'a', 'switch', 'use', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'foreignObject']);
+// elements a switch may choose from (not a foreignObject: its content isn't drawn, what's there for viewers without it is)
+const SWITCHABLE = new Set(['svg', 'g', 'a', 'switch', 'use', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image']);
+// the ones with a path, whose length pathLength can give
+const GEOMETRY = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon']);
 
 const PROPERTIES = new Set([...INHERITED, 'opacity', 'display', 'clip-path', 'mask', 'stop-color', 'stop-opacity', 'transform', 'transform-origin', 'filter', 'flood-color',
     'flood-opacity', 'lighting-color', 'text-decoration', 'baseline-shift', 'alignment-baseline', 'mask-type', 'mix-blend-mode', 'isolation', 'background-color']);
@@ -86,7 +90,9 @@ interface XNode {
     documentStyle?: Style;
 }
 
-type Style = Record<string, string | undefined>;
+// (custom properties are kept beside the others: most elements share their parent's)
+const VARIABLES = Symbol('variables');
+type Style = Record<string, string | undefined> & { [VARIABLES]?: Variables };
 type Color = number[];
 
 interface Viewport {
@@ -149,6 +155,22 @@ interface BBox {
 interface Declarations {
     normal: Record<string, string>;
     important: Record<string, string>;
+    /** the custom properties (--name) */
+    custom?: { normal: Record<string, string>, important: Record<string, string> };
+}
+
+/** the custom properties declared on an element (null: without a value), and the ones it inherits */
+interface Variables {
+    own: Map<string, string | null | Variable>;
+    parent: Variables | null;
+}
+
+/** a custom property with var() in its value, which is replaced once it's needed */
+interface Variable {
+    text: string;
+    value: string | null | undefined;
+    /** whether its value leads back to itself, so it has none */
+    cyclic: boolean;
 }
 
 interface Rule {
@@ -219,6 +241,12 @@ const MAX_EXPANDED = 2 ** 24;
 // the computed styles of elements kept for the next time they are drawn (some 3 KB each, so 400 MB: a million elements
 // took 3.5 GB). The ones after them are computed each time
 const MAX_KEPT_STYLES = 2 ** 17;
+// how deep selectors can be nested in each other (:not(:is(...))), and conditions of @media
+const MAX_NESTED_CSS = 16;
+// how deep var() can lead to others (in values and fallbacks), and the most characters a value has with them replaced:
+// custom properties that repeat each other grow exponentially. What's replaced takes steps, and long values count
+// against MAX_EXPANDED together
+const MAX_VARIABLE_DEPTH = 100, MAX_SUBSTITUTED = 2 ** 20, LONG_VALUE = 1024;
 const newWork = (): Work => ({ steps: MAX_STEPS, units: MAX_UNITS, embedded: MAX_EMBEDDED_UNITS, expanded: MAX_EXPANDED, styles: MAX_KEPT_STYLES, boxes: new Map() });
 // (rendering is synchronous: the work left of the render that runs, unlimited outside of one)
 let work: Work = { steps: Infinity, units: Infinity, embedded: Infinity, expanded: Infinity, styles: Infinity, boxes: new Map() };
@@ -723,9 +751,125 @@ function blockEnd(text: string, open: number): number {
     return text.length;
 }
 
-// style rules (selectors { declarations }); at-rules (@media, @import, ...) and malformed rules are skipped. Scanned
-// with indexOf, linear in the length (regular expressions backtracked quadratically on text without braces)
-function parseStyleSheet(text: string, embedded: boolean): Rule[] {
+// the parts of a text between separators that aren't in parentheses or strings
+function splitTop(text: string, separator: string): string[] {
+    const parts: string[] = [];
+    let depth = 0, quote = '', start = 0;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) {
+            if (c === quote) quote = '';
+        } else if (c === '"' || c === '\'') quote = c;
+        else if (c === '(') depth++;
+        else if (c === ')') depth = Math.max(0, depth - 1);
+        else if (c === separator && !depth) {
+            parts.push(text.slice(start, i));
+            start = i + 1;
+        }
+    }
+    parts.push(text.slice(start));
+    return parts;
+}
+
+// the parenthesis closing the one at text[open] (strings and nested ones left out), -1 if it isn't closed
+function closing(text: string, open: number): number {
+    let depth = 0, quote = '';
+    for (let i = open; i < text.length; i++) {
+        const c = text[i];
+        if (quote) {
+            if (c === quote) quote = '';
+        } else if (c === '"' || c === '\'') quote = c;
+        else if (c === '(') depth++;
+        else if (c === ')' && !--depth) return i;
+    }
+    return -1;
+}
+
+// whether a list of media queries matches an image of the given size, like in a browser: on a screen, in light colors
+function matchesMedia(list: string, size: Viewport): boolean {
+    const text = list.trim().toLowerCase();
+    return !text || splitTop(text, ',').some(query => matchesQuery(query.trim(), size) === true);
+}
+
+// one media query (null: can't be told, or it's invalid; the opposite of that can't be told either)
+function matchesQuery(query: string, size: Viewport): boolean | null {
+    const match = /^(?:(not|only)\s+)?([a-z-]+)(?![\w(-])(?:\s+and\s+([^]*))?$/.exec(query);
+    if (!match) return matchesCondition(query, size, true, 0);
+    const [, prefix, type, condition] = match;
+    if (/^(not|only|and|or|layer)$/.test(type)) return null;
+    const matches = type !== 'all' && type !== 'screen' ? false : condition === undefined ? true : matchesCondition(condition, size, false, 0);
+    return prefix === 'not' && matches !== null ? !matches : matches;
+}
+
+// conditions in parentheses joined with "and" or "or", or one after "not"
+function matchesCondition(text: string, size: Viewport, or: boolean, depth: number): boolean | null {
+    if (depth > MAX_NESTED_CSS) return null;
+    const name = /[\w-]*/y, join = /\s*(?:(and|or)\s+)?/y;
+    const not = /^not\s+/.exec(text);
+    let result: boolean | null = null, operator = '';
+    for (let i = not ? not[0].length : 0; ;) {
+        name.lastIndex = i;
+        const isFunction = name.exec(text)?.[0] !== '', open = isFunction ? name.lastIndex : i;
+        const end = text[open] === '(' ? closing(text, open) : -1;
+        if (end < 0) return null;
+        let value: boolean | null = null;
+        if (!isFunction) {
+            const inner = text.slice(open + 1, end).trim();
+            value = /^(\(|not\s|[\w-]+\()/.test(inner) ? matchesCondition(inner, size, true, depth + 1) : matchesFeature(inner, size);
+        }
+        // (one that can't be told only matters if the others don't decide)
+        const deciding = operator === 'or';
+        result = !operator ? value : result === deciding || value === deciding ? deciding : result === null || value === null ? null : !deciding;
+
+        join.lastIndex = end + 1;
+        const next = join.exec(text)?.[1];
+        i = join.lastIndex;
+        if (i >= text.length && !next) return not && result !== null ? !result : result;
+        if (!next || not || (operator && next !== operator) || (next === 'or' && !or)) return null;
+        operator = next;
+    }
+}
+
+// a media feature: the ones that depend on the size (min-width: 10px, width >= 10px, 1px < width < 9px) and the colors
+function matchesFeature(text: string, size: Viewport): boolean | null {
+    const length = (value: string): number | null => {
+        // (a rem is the initial font size here, like an em; only 0 needs no unit)
+        const match = /\s/.test(value) ? null : LENGTH.exec(value.replace(/rem$/, 'em'));
+        return match && (match[2] ? match[2] !== '%' : Number(match[1]) === 0) ? parseLength(match[0], null) : null;
+    };
+    const parts = text.split(/([<>]=?|=)/).map(part => part.trim());
+    if (parts.length > 1) {
+        const at = parts.findIndex(part => part === 'width' || part === 'height');
+        const valid = parts.length === 3 ? at === 0 || at === 2 : parts.length === 5 && at === 2 && parts[1][0] === parts[3][0] && parts[1] !== '=';
+        if (!valid) return null;
+        const actual = size[parts[at] as 'width' | 'height'];
+        let result = true;
+        for (let i = 1; i < parts.length; i += 2) {
+            const a = i - 1 === at ? actual : length(parts[i - 1]), b = i + 1 === at ? actual : length(parts[i + 1]), operator = parts[i];
+            if (a === null || b === null) return null;
+            if (!(operator[0] === '<' ? a < b : operator[0] === '>' && a > b) && !(operator.endsWith('=') && a === b)) result = false;
+        }
+        return result;
+    }
+    const colon = text.indexOf(':'), name = (colon < 0 ? text : text.slice(0, colon)).trim(), value = colon < 0 ? null : text.slice(colon + 1).trim();
+    const orientation = size.height >= size.width ? 'portrait' : 'landscape';
+    switch (name) {
+        case 'orientation': return value === null || value === orientation ? true : value === 'portrait' || value === 'landscape' ? false : null;
+        case 'prefers-color-scheme': return value === null || value === 'light' ? true : value === 'dark' ? false : null;
+        case 'width': case 'height': case 'min-width': case 'min-height': case 'max-width': case 'max-height': {
+            const actual = size[name.endsWith('width') ? 'width' : 'height'];
+            if (value === null) return name.includes('-') ? null : actual !== 0;
+            const limit = length(value);
+            return limit === null ? null : name.startsWith('min') ? actual >= limit : name.startsWith('max') ? actual <= limit : actual === limit;
+        }
+        default: return null;
+    }
+}
+
+// style rules (selectors { declarations }), the ones in @media blocks if those match; other at-rules (@import, ...) and
+// malformed rules are skipped. Scanned with indexOf, linear in the length (regular expressions backtracked
+// quadratically on text without braces)
+function parseStyleSheet(text: string, embedded: boolean, size: Viewport): Rule[] {
     const rules: Rule[] = [];
     text = stripComments(text);
 
@@ -749,7 +893,10 @@ function parseStyleSheet(text: string, embedded: boolean): Rule[] {
         // an at-rule: up to its semicolon, or its block
         if (at >= 0 && at < open) {
             const semicolon = next(';', at);
-            i = semicolon >= 0 && semicolon < open ? semicolon + 1 : blockEnd(text, open) + 1;
+            if (semicolon >= 0 && semicolon < open) i = semicolon + 1;
+            // (reading goes on in an @media block that matches: its closing brace is a stray one then)
+            else if (/^@media(?![\w-])/i.test(text.slice(at, at + 7)) && !text.slice(start, at).trim() && matchesMedia(text.slice(at + 6, open), size)) i = open + 1;
+            else i = blockEnd(text, open) + 1;
             continue;
         }
         const end = blockEnd(text, open);
@@ -760,12 +907,12 @@ function parseStyleSheet(text: string, embedded: boolean): Rule[] {
         const declarations = parseDeclarations(body);
         const displays = 'display' in declarations.normal || 'display' in declarations.important;
         let cost = 2;
-        for (const values of [declarations.normal, declarations.important])
+        for (const values of [declarations.normal, declarations.important, declarations.custom?.normal, declarations.custom?.important])
             for (const name in values) {
                 takeUnits(1, embedded);
                 cost += 32 + values[name].length;
             }
-        for (const selector of text.slice(start, open).split(',')) {
+        for (const selector of splitTop(text.slice(start, open), ',')) {
             const parsed = parseSelector(selector.trim(), embedded);
             if (parsed) rules.push({ ...parsed, order: order++, declarations, cost, displays });
         }
@@ -774,20 +921,119 @@ function parseStyleSheet(text: string, embedded: boolean): Rule[] {
     return rules.sort((a, b) => a.specificity - b.specificity || a.order - b.order);
 }
 
-// supports type, universal, class, id, attribute and :first-child selectors with descendant, child and sibling combinators
-function parseSelector(selector: string, embedded: boolean): Pick<Rule, 'specificity' | 'match' | 'key'> | null {
-    const tokens = selector.match(/\s*[>+~]\s*|\s+|[^\s>+~]+/g);
-    if (!tokens) return null;
+// what an id, a class (or attribute, or pseudo-class) and a name add to a selector's specificity
+const ID_WEIGHT = 2 ** 32, CLASS_WEIGHT = 2 ** 16, NAME_WEIGHT = 1;
 
-    const compounds: Array<{ combinator: string | null, test: (node: XNode) => boolean }> = [];
+// pseudo-classes for states that nothing in an image is in
+const NEVER_MATCHING = new Set(['hover', 'active', 'focus', 'focus-visible', 'focus-within', 'visited', 'target', 'target-within', 'checked', 'disabled', 'enabled']);
+
+// the steps of testing a pseudo-class, and those of matching a selector within one (some 200 ns, several calls)
+const PSEUDO_STEPS = 4, NESTED_STEPS = 8;
+
+// the parts of a compound selector: a name, id, class, attribute or pseudo-class
+const SELECTOR_PART = /([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s"'][^\]\s]*))\s*)?\]|:([a-zA-Z-]+)(\()?/y;
+const COMBINATOR = /\s*([>+~])\s*|\s+/y;
+
+// for the elements within one: each one's place among those of its name, and its place from their end
+const typePlaces = new WeakMap<XNode, Int32Array>();
+
+// an element's place among its parent's children, or those of its name, counted from 1 from the start or the end
+function placeOf(node: XNode, ofType: boolean, fromEnd: boolean): number {
+    const parent = node.parent;
+    if (!parent) return 1;
+    const siblings = parent.children;
+    // (an feImage's image isn't among them)
+    if (siblings[node.index] !== node) return 0;
+    if (!ofType) return fromEnd ? siblings.length - node.index : node.index + 1;
+    let places = typePlaces.get(parent);
+    if (!places) {
+        // (counted once for all of them)
+        spend(4 * siblings.length);
+        places = new Int32Array(2 * siblings.length);
+        const counts = new Map<string, number>();
+        for (let i = 0; i < siblings.length; i++) {
+            const count = (counts.get(siblings[i].name) ?? 0) + 1;
+            counts.set(siblings[i].name, count);
+            places[2 * i] = count;
+        }
+        for (let i = 0; i < siblings.length; i++) places[2 * i + 1] = (counts.get(siblings[i].name) as number) + 1 - places[2 * i];
+        typePlaces.set(parent, places);
+    }
+    return places[2 * node.index + (fromEnd ? 1 : 0)];
+}
+
+// a test for the places An+B gives (odd, even, 3, 2n+1, -n+3), null if it's invalid
+function parseNth(text: string): ((place: number) => boolean) | null {
+    text = text.trim().toLowerCase();
+    if (text === 'odd') text = '2n+1';
+    else if (text === 'even') text = '2n';
+    const match = /^(?:([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))$/.exec(text);
+    if (!match) return null;
+    const [, a, sign, b, only] = match;
+    if (only !== undefined) return place => place === Number(only) && place > 0;
+    const step = /\d/.test(a) ? Number(a) : a === '-' ? -1 : 1, start = b === undefined ? 0 : sign === '-' ? -Number(b) : Number(b);
+    return place => place > 0 && (step === 0 ? place === start : (place - start) % step === 0 && (place - start) / step >= 0);
+}
+
+// a pseudo-class: its test and what it adds to the specificity, null if it's invalid or not supported. `argument` is
+// what's in its parentheses
+function parsePseudoClass(name: string, argument: string | null, embedded: boolean, depth: number): { test: (node: XNode) => boolean, weight: number } | null {
+    const weight = CLASS_WEIGHT;
+    if (argument === null) {
+        if (NEVER_MATCHING.has(name)) return { test: () => false, weight };
+        switch (name) {
+            case 'root': case 'scope': return { test: node => !node.parent, weight };
+            case 'empty': return { test: node => !node.children.length && !node.text, weight };
+            case 'first-child': return { test: node => placeOf(node, false, false) === 1, weight };
+            case 'last-child': return { test: node => placeOf(node, false, true) === 1, weight };
+            case 'only-child': return { test: node => placeOf(node, false, false) === 1 && placeOf(node, false, true) === 1, weight };
+            case 'first-of-type': return { test: node => placeOf(node, true, false) === 1, weight };
+            case 'last-of-type': return { test: node => placeOf(node, true, true) === 1, weight };
+            case 'only-of-type': return { test: node => placeOf(node, true, false) === 1 && placeOf(node, true, true) === 1, weight };
+            default: return null;
+        }
+    }
+    const nth = /^nth-(last-)?(child|of-type)$/.exec(name);
+    if (nth) {
+        const matches = parseNth(argument), fromEnd = nth[1] !== undefined, ofType = nth[2] === 'of-type';
+        return matches && { test: node => matches(placeOf(node, ofType, fromEnd)), weight };
+    }
+    if (name !== 'is' && name !== 'where' && name !== 'not') return null;
+    if (depth >= MAX_NESTED_CSS) throw new LimitError(`SVG too complex: the selectors of its style sheets are nested more than ${MAX_NESTED_CSS} deep`);
+    const list: Array<Pick<Rule, 'specificity' | 'match'>> = [];
+    let highest = 0;
+    for (const text of splitTop(argument, ',')) {
+        const selector = parseSelector(text.trim(), embedded, depth + 1);
+        // (:is() and :where() leave out the invalid ones)
+        if (!selector) {
+            if (name === 'not') return null;
+            continue;
+        }
+        list.push(selector);
+        highest = Math.max(highest, selector.specificity);
+    }
+    const any = (node: XNode): boolean => list.some(selector => {
+        spend(NESTED_STEPS);
+        return selector.match(node);
+    });
+    return { test: name === 'not' ? node => !any(node) : any, weight: name === 'where' ? 0 : highest };
+}
+
+// a selector: compounds of names, *, classes, ids, attributes and pseudo-classes, joined with descendant, child and
+// sibling combinators; null if it's invalid or not supported. `depth` is how many it's nested in
+function parseSelector(selector: string, embedded: boolean, depth = 0): Pick<Rule, 'specificity' | 'match' | 'key'> | null {
+    const compounds: Array<{ combinator: string | null, steps: number, test: (node: XNode) => boolean }> = [];
     let combinator = null;
     let specificity = 0;
     let key: RuleKey = { type: 'any', value: '' };
 
-    for (const token of tokens) {
-        const trimmed = token.trim();
-        if (!trimmed || trimmed === '>' || trimmed === '+' || trimmed === '~') {
-            if (compounds.length) combinator = trimmed || ' ';
+    for (let i = 0; i < selector.length;) {
+        COMBINATOR.lastIndex = i;
+        const gap = COMBINATOR.exec(selector);
+        if (gap) {
+            if (compounds.length) combinator = gap[1] ?? ' ';
+            else if (depth && gap[1]) return null;
+            i = COMBINATOR.lastIndex;
             continue;
         }
 
@@ -795,19 +1041,24 @@ function parseSelector(selector: string, embedded: boolean): Pick<Rule, 'specifi
         const tests: Array<(node: XNode) => boolean> = [];
         // (the last compound's id, else a class, else its name)
         key = { type: 'any', value: '' };
-        const part = /([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*)))?\s*\]|:(first-child)|(.)/g;
-        for (const m of trimmed.matchAll(part)) {
-            if (m[10] !== undefined) return null;
+        const start = i;
+        let steps = 0;
+        for (; i < selector.length; steps++) {
+            SELECTOR_PART.lastIndex = i;
+            const m = SELECTOR_PART.exec(selector);
+            if (!m) break;
+            i = SELECTOR_PART.lastIndex;
+            if (tests.length) takeUnits(1, embedded);
             if (m[1]) {
                 if (m[1] !== '*') {
                     tests.push(node => node.name === m[1]);
                     if (key.type === 'any') key = { type: 'name', value: m[1] };
-                    specificity += 1;
+                    specificity += NAME_WEIGHT;
                 }
             } else if (m[2]) {
                 tests.push(node => node.attrs.id === m[2]);
                 key = { type: 'id', value: m[2] };
-                specificity += 100;
+                specificity += ID_WEIGHT;
             } else if (m[3]) {
                 tests.push(node => {
                     const classes = classesOf(node);
@@ -815,7 +1066,7 @@ function parseSelector(selector: string, embedded: boolean): Pick<Rule, 'specifi
                     return classes.includes(m[3]);
                 });
                 if (key.type !== 'id') key = { type: 'class', value: m[3] };
-                specificity += 10;
+                specificity += CLASS_WEIGHT;
             } else if (m[4]) {
                 const name = m[4], op = m[5], value = m[6] !== undefined ? m[6] : m[7] !== undefined ? m[7] : m[8];
                 tests.push(node => {
@@ -831,28 +1082,32 @@ function parseSelector(selector: string, embedded: boolean): Pick<Rule, 'specifi
                     if (op === '*=') return v.includes(value);
                     return v === value || v.startsWith(value + '-');
                 });
-                specificity += 10;
-            } else if (m[9]) {
-                tests.push(node => {
-                    if (!node.parent) return true;
-                    for (const child of node.parent.children) {
-                        if (child.name) return child === node;
-                        spend(1);
-                    }
-                    return false;
-                });
-                specificity += 10;
+                specificity += CLASS_WEIGHT;
+            } else {
+                let argument = null;
+                if (m[10]) {
+                    const end = closing(selector, i - 1);
+                    if (end < 0) return null;
+                    argument = selector.slice(i, end);
+                    i = end + 1;
+                }
+                const pseudo = parsePseudoClass(m[9].toLowerCase(), argument, embedded, depth);
+                if (!pseudo) return null;
+                tests.push(pseudo.test);
+                steps += PSEUDO_STEPS - 1;
+                specificity += pseudo.weight;
             }
         }
+        if (i === start) return null;
 
-        compounds.push({ combinator: compounds.length ? combinator || ' ' : null, test: tests.length === 1 ? tests[0] : node => tests.every(t => t(node)) });
+        compounds.push({ combinator: compounds.length ? combinator || ' ' : null, steps, test: tests.length === 1 ? tests[0] : node => tests.every(t => t(node)) });
         combinator = null;
     }
 
-    if (!compounds.length) return null;
+    if (!compounds.length || (depth && combinator && combinator !== ' ')) return null;
 
     const test = (node: XNode, index: number): boolean => {
-        spend(1);
+        spend(compounds[index].steps);
         return compounds[index].test(node);
     };
     // the nearest ancestor from a node on, and the nearest sibling before a node, that match a compound
@@ -991,33 +1246,129 @@ function parseDeclarations(text: string): Declarations {
     text = stripComments(text);
 
     // (semicolons in parentheses and strings, like in data: URIs, don't end a declaration)
-    const parts: string[] = [];
-    let depth = 0, quote = '', start = 0;
-    for (let i = 0; i < text.length; i++) {
-        const c = text[i];
-        if (quote) {
-            if (c === quote) quote = '';
-        } else if (c === '"' || c === '\'') quote = c;
-        else if (c === '(') depth++;
-        else if (c === ')') depth = Math.max(0, depth - 1);
-        else if (c === ';' && !depth) {
-            parts.push(text.slice(start, i));
-            start = i + 1;
-        }
-    }
-    parts.push(text.slice(start));
-
-    for (const part of parts) {
+    for (const part of splitTop(text, ';')) {
         const colon = part.indexOf(':');
         if (colon === -1) continue;
-        const name = part.slice(0, colon).trim().toLowerCase();
+        let name = part.slice(0, colon).trim();
+        // (the names of custom properties are case-sensitive)
+        const custom = name.startsWith('--') && name.length > 2;
+        if (!custom) name = name.toLowerCase();
         let value = part.slice(colon + 1).trim();
         const important = /!\s*important\s*$/i.test(value);
         if (important) value = value.replace(/!\s*important\s*$/i, '').trim();
-        if (name && value) (important ? declarations.important : declarations.normal)[name] = lowerKeywords(name, value);
+        const variable = hasVariable(value);
+        if (variable && !validVariables(value)) continue;
+        if (custom) {
+            declarations.custom ??= { normal: {}, important: {} };
+            declarations.custom[important ? 'important' : 'normal'][name] = value;
+        } else if (name && value) (important ? declarations.important : declarations.normal)[name] = variable ? value : lowerKeywords(name, value);
     }
 
     return declarations;
+}
+
+// the next var( in a value from a position on, -1 without one: not in strings and urls without quotes
+function nextVariable(value: string, from: number): number {
+    for (let i = from; i < value.length; i++) {
+        const c = value[i];
+        if (c === '"' || c === '\'') {
+            i = value.indexOf(c, i + 1);
+            if (i < 0) return -1;
+        } else if (c === '(') {
+            const name = /(?:^|[^\w-])(var|url)$/i.exec(value.slice(Math.max(0, i - 4), i))?.[1].toLowerCase();
+            if (name === 'var') return i - 3;
+            if (name !== 'url') continue;
+            while (i + 1 < value.length && /\s/.test(value[i + 1])) i++;
+            if (value[i + 1] === '"' || value[i + 1] === '\'') continue;
+            i = value.indexOf(')', i);
+            if (i < 0) return -1;
+        }
+    }
+    return -1;
+}
+
+const hasVariable = (value: string): boolean => value.includes('(') && /var\(/i.test(value) && nextVariable(value, 0) >= 0;
+
+// what's in the parentheses of a var(): the name of a custom property, and a comma if there's a fallback
+const VARIABLE_REFERENCE = /\(\s*(--[^\s,(){}"';!]+)\s*(,|\)|$)/y;
+
+// whether every var() of a value is well-formed (one that isn't makes its declaration invalid)
+function validVariables(value: string): boolean {
+    for (let at = nextVariable(value, 0); at >= 0; at = nextVariable(value, VARIABLE_REFERENCE.lastIndex)) {
+        VARIABLE_REFERENCE.lastIndex = at + 3;
+        if (!VARIABLE_REFERENCE.test(value)) return false;
+    }
+    return true;
+}
+
+// a value with its var() replaced, null if a custom property has no value and there's no fallback. `reading` are the
+// custom properties it's in the values of
+function substitute(text: string, variables: Variables | null, reading: Variable[], depth: number): string | null {
+    if (depth > MAX_VARIABLE_DEPTH) throw new LimitError(`SVG too complex: its custom properties lead to each other more than ${MAX_VARIABLE_DEPTH} deep`);
+    spend(8 + text.length);
+    let out = '';
+    const add = (part: string): void => {
+        if (!part) return;
+        if (out.length + part.length > MAX_SUBSTITUTED) throw new LimitError(`SVG too complex: a value has more than ${MAX_SUBSTITUTED} characters with its custom properties`);
+        // (what's next to each other stays apart: a number and a unit don't make a length)
+        const last = out[out.length - 1];
+        if (out && /[\w.%#-]/.test(last) && /[\w.%(-]/.test(part[0])) out += /[\d.]/.test(last) && /[a-z%]/i.test(part[0]) ? '/**/' : ' ';
+        out += part;
+    };
+    let from = 0;
+    for (let at = nextVariable(text, 0); at >= 0; at = nextVariable(text, from)) {
+        add(text.slice(from, at));
+        VARIABLE_REFERENCE.lastIndex = at + 3;
+        const reference = VARIABLE_REFERENCE.exec(text), fallback = VARIABLE_REFERENCE.lastIndex;
+        if (!reference) return null;
+        const close = closing(text, at + 3), end = close < 0 ? text.length : close;
+        let value = variableOf(reference[1], variables, reading, depth);
+        if (value === null && reference[2] === ',') value = substitute(text.slice(fallback, end).trim(), variables, reading, depth + 1);
+        if (value === null) return null;
+        add(value);
+        from = end + 1;
+    }
+    add(text.slice(from));
+    spend(out.length);
+    if (out.length > LONG_VALUE && (work.expanded -= out.length) < 0) throw new LimitError(`SVG too complex: its custom properties expand to more than ${MAX_EXPANDED} characters`);
+    return out.trim();
+}
+
+// the value of a custom property, null without one
+function variableOf(name: string, variables: Variables | null, reading: Variable[], depth: number): string | null {
+    let scope = variables;
+    spend(1);
+    while (scope && !scope.own.has(name)) {
+        spend(1);
+        scope = scope.parent;
+    }
+    let found = scope?.own.get(name) ?? null;
+    if (!scope || found === null) return null;
+    if (typeof found === 'string') {
+        spendLong(found);
+        if (!hasVariable(found)) return found;
+        scope.own.set(name, found = { text: found, value: undefined, cyclic: false });
+    }
+    if (found.value !== undefined) return found.value;
+    const start = reading.indexOf(found);
+    if (start >= 0) {
+        for (let i = start; i < reading.length; i++) reading[i].cyclic = true;
+        return null;
+    }
+    reading.push(found);
+    const value = substitute(found.text, scope, reading, depth + 1);
+    reading.pop();
+    return found.value = found.cyclic ? null : value;
+}
+
+// a property's value with its var() replaced; an invalid one counts like unset, not like a declaration that isn't there
+function substituted(name: string, value: string, variables: Variables | null): string {
+    const replaced = substitute(value, variables, [], 0);
+    const result = replaced && lowerKeywords(name, replaced);
+    if (!result) return 'unset';
+    const valid = CSS_WIDE.has(result) || (name === 'font' ? fontShorthand(result) !== null
+        : name === 'stroke-width' || name === 'stroke-dashoffset' ? LENGTH.test(result) : validProperty(name, result));
+    return valid ? result : 'unset';
 }
 
 // rejects values that would be ignored by the cascade
@@ -1161,7 +1512,7 @@ class Document {
     constructor(root: XNode, embedded = false) {
         this.ids = new Map();
         this.active = new Set(); // clip paths and masks being rendered, to break reference cycles
-        const styles: string[] = [];
+        const styles: string[] = [], size = documentSize(root);
 
         // in document order, with a stack instead of recursion (documents can nest elements arbitrarily deep)
         const stack = [root], nodes = this.elements;
@@ -1170,7 +1521,7 @@ class Document {
             node.order = node.last = nodes.length;
             nodes.push(node);
             if (node.attrs.id && !this.ids.has(node.attrs.id)) this.ids.set(node.attrs.id, node);
-            if (node.name === 'style' && node.svg && (!node.attrs.type || node.attrs.type === 'text/css')) styles.push(node.text);
+            if (node.name === 'style' && node.svg && (!node.attrs.type || node.attrs.type === 'text/css') && matchesMedia(node.attrs.media ?? '', size)) styles.push(node.text);
             for (let i = node.children.length - 1; i >= 0; i--) {
                 const child = node.children[i];
                 child.parent = node;
@@ -1186,7 +1537,7 @@ class Document {
         }
 
         this.root = root;
-        this.rules = new RuleIndex(parseStyleSheet(styles.join('\n'), embedded));
+        this.rules = new RuleIndex(parseStyleSheet(styles.join('\n'), embedded, size));
         this.embedded = embeddedFonts(styles.join('\n'));
         for (const name of ['fill', 'stroke']) this.breakPatternCycles(name);
         this.breakImageCycles();
@@ -1292,6 +1643,10 @@ class Document {
     computeStyle(node: XNode, parent: Style | null): Style {
         if (node.computed && node.computedParent === parent) return node.computed;
 
+        const rules = this.rules.match(node);
+        const inline = node.attrs.style ? parseDeclarations(node.attrs.style) : null;
+        const variables = this.variablesOf(rules, inline, parent);
+
         const own: Record<string, string> = {};
         const set = (name: string, value: string): void => {
             // (the initial origin is the center: the one at 0 0 without a transform-origin is from the browser's own style sheet)
@@ -1303,7 +1658,7 @@ class Document {
         };
         const apply = (declarations: Record<string, string>): void => {
             for (const name in declarations) {
-                const value = declarations[name];
+                const declared = declarations[name], value = hasVariable(declared) ? substituted(name, declared, variables) : declared;
                 // (what the declaration overrides stays)
                 if (value === 'revert-layer') continue;
                 // (the marker shorthand only exists in CSS, not as an attribute)
@@ -1317,17 +1672,22 @@ class Document {
 
         const presentation: Record<string, string> = {};
         // presentation attributes are CSS values, with the spaces around them insignificant
-        for (const name in node.attrs) if (PROPERTIES.has(name) && !CSS_ONLY.has(name)) presentation[name] = lowerKeywords(name, node.attrs[name].trim());
+        for (const name in node.attrs) {
+            if (!PROPERTIES.has(name) || CSS_ONLY.has(name)) continue;
+            const value = node.attrs[name].trim();
+            // (the transform attribute has a syntax of its own, without var())
+            if (!hasVariable(value)) presentation[name] = lowerKeywords(name, value);
+            else if (name !== 'transform' && validVariables(value)) presentation[name] = value;
+        }
         apply(presentation);
 
-        const rules = this.rules.match(node);
-        const inline = node.attrs.style ? parseDeclarations(node.attrs.style) : null;
         for (const rule of rules) apply(rule.declarations.normal);
         if (inline) apply(inline.normal);
         for (const rule of rules) apply(rule.declarations.important);
         if (inline) apply(inline.important);
 
         const style: Style = {};
+        if (variables) style[VARIABLES] = variables;
         for (const name of PROPERTIES) {
             let value: string | undefined = own[name];
             if (value === 'inherit' || (value === undefined && INHERITED.has(name))) value = parent ? parent[name] : DEFAULTS[name];
@@ -1349,6 +1709,26 @@ class Document {
         node.computed = style;
         node.computedParent = parent;
         return style;
+    }
+
+    // an element's custom properties: its parent's, if it doesn't declare any
+    private variablesOf(rules: Rule[], inline: Declarations | null, parent: Style | null): Variables | null {
+        const inherited = parent?.[VARIABLES] ?? null;
+        if (!inline?.custom && !rules.some(rule => rule.declarations.custom)) return inherited;
+        const own: Variables['own'] = new Map();
+        const declare = (declarations: Record<string, string> | undefined): void => {
+            for (const name in declarations) {
+                const value = declarations[name], keyword = value.length < 16 ? value.toLowerCase() : '';
+                if (keyword === 'initial') own.set(name, null);
+                else if (keyword === 'inherit' || keyword === 'unset' || keyword === 'revert') own.delete(name);
+                else if (keyword !== 'revert-layer') own.set(name, value);
+            }
+        };
+        for (const rule of rules) declare(rule.declarations.custom?.normal);
+        declare(inline?.custom?.normal);
+        for (const rule of rules) declare(rule.declarations.custom?.important);
+        declare(inline?.custom?.important);
+        return own.size ? { own, parent: inherited } : inherited;
     }
 
     // style of an element inheriting along its document ancestors
@@ -1407,12 +1787,14 @@ class Document {
         const opacity = clamp01(parseNumber(style.opacity, 1));
         if (opacity <= 0) return;
 
-        // missing and recursive references are ignored, references to other elements disable rendering
+        // missing and recursive references are ignored, and references to other elements (like browsers do)
         const clip = this.reference(style['clip-path']);
         const mask = this.reference(style.mask);
-        if ((clip && clip.name !== 'clipPath') || (mask && mask.name !== 'mask')) return;
-        const clipping = clip && !this.active.has(clip);
-        const masking = mask && !this.active.has(mask);
+        const clipping = clip && clip.name === 'clipPath' && !this.active.has(clip);
+        const masking = mask && mask.name === 'mask' && !this.active.has(mask);
+
+        // (but the root's mask is one of its CSS box in browsers, which hides it then)
+        if (root && mask && !masking && mask.name !== 'mask') return;
 
         // filters: invalid ones disable rendering, ones with primitives that aren't supported are left out
         spendLong(style.filter, 8);
@@ -2052,7 +2434,7 @@ class Document {
 
         for (const part of paintOrder(style['paint-order'])) {
             if (part === 'fill') this.paintFill(subpaths, bbox, node, ctx);
-            else if (part === 'stroke') this.paintStroke(subpaths, bbox, tolerance, ctx);
+            else if (part === 'stroke') this.paintStroke(subpaths, bbox, tolerance, node, ctx);
             else if (style.visibility === 'visible') this.renderMarkers(path, bbox, node, ctx);
         }
     }
@@ -2067,7 +2449,7 @@ class Document {
         if (coverage) layer.fill(crisp(coverage, style), fill);
     }
 
-    paintStroke(subpaths: Subpath[], bbox: BBox | null, tolerance: number, ctx: Context): void {
+    paintStroke(subpaths: Subpath[], bbox: BBox | null, tolerance: number, node: XNode, ctx: Context): void {
         const { matrix, layer } = ctx;
         const style = ctx.style as Style;
         const stroke = this.paint(style.stroke, style, bbox, matrix, style['stroke-opacity'], ctx);
@@ -2076,9 +2458,13 @@ class Document {
 
         const lines = subpaths;
         const fontSize = parseNumber(style['font-size'], 16);
-        const dashes = parseDashArray(style['stroke-dasharray'], ctx.viewport, fontSize);
+        const pattern = parseDashArray(style['stroke-dasharray'], ctx.viewport, fontSize);
+        const dashScale = pattern ? pathLengthScale(node, subpaths) : 1;
+        const dashes = pattern && dashScale !== 1 ? pattern.map(d => d * dashScale) : pattern;
+        const dashOffset = dashes ? parseLength(style['stroke-dashoffset'], ctx.viewport, fontSize, 'diagonal') * dashScale : 0;
         const miterLimit = Math.max(1, parseNumber(style['stroke-miterlimit'], 4));
-        if (dashes) {
+        // (an infinite pattern strokes the path solid)
+        if (dashes && dashes.every(Number.isFinite) && Number.isFinite(dashOffset)) {
             // dashes whose stroke can't reach the layer are left out (their polygons would be anyway, see rasterize):
             // the stroke reaches past a dash's points by half its width, at most the miter limit times that at a
             // join, scaled by the matrix (its Frobenius norm is at least how much it stretches)
@@ -2096,7 +2482,7 @@ class Document {
             };
             // stroked and rasterized a batch of dashes at a time, their coverage added up: dashes don't overlap (but at
             // sharp turns of wide strokes), so it's the same, and a million dashes don't take a gigabyte at once
-            const generated = dash(subpaths, dashes, parseLength(style['stroke-dashoffset'], ctx.viewport, fontSize, 'diagonal'), visible);
+            const generated = dash(subpaths, dashes, dashOffset, visible);
             let total: Coverage | null = null;
             for (let batch = take(generated, DASH_BATCH); batch.length; batch = take(generated, DASH_BATCH)) {
                 const coverage = this.strokeCoverage(batch, strokeWidth, miterLimit, tolerance, ctx);
@@ -2515,7 +2901,7 @@ class Document {
     }
 
     // an element's filters (url references and filter functions), like usvg's: 'invalid' if it's not to be rendered
-    // (only invalid references), null if they can't be applied (primitives that aren't supported)
+    // (only invalid filters), null if they can't be applied (primitives that aren't supported)
     filtersOf(node: XNode, style: Style, viewport: Viewport): Filter[] | 'invalid' | null {
         const value = (style.filter || '').trim();
         const items = functionList(value);
@@ -2526,8 +2912,10 @@ class Document {
         let invalid = false;
         for (const item of items) {
             if (/^url\(/i.test(item)) {
+                // (references to missing and other elements are ignored, like in browsers)
                 const target = this.reference(item);
-                const filter = target && target.name === 'filter' ? this.filterOf(target, bbox, viewport) : 'invalid';
+                if (!target || target.name !== 'filter') continue;
+                const filter = this.filterOf(target, bbox, viewport);
                 if (filter === 'invalid') invalid = true;
                 else if (filter === null) return null;
                 else filters.push(filter);
@@ -2930,7 +3318,7 @@ class Document {
             if (child.name === 'use') {
                 spend(8 * NODE_STEPS);
                 const target = this.reference(this.href(child));
-                if (!target || !['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'].includes(target.name)) continue;
+                if (!target || !GEOMETRY.has(target.name)) continue;
                 childMatrix = multiply(childMatrix, [1, 0, 0, 1, parseLength(child.attrs.x, context.viewport, 16, 'x'), parseLength(child.attrs.y, context.viewport, 16, 'y')]);
                 const targetStyle = this.computeStyle(target, childStyle);
                 if (targetStyle.transform) childMatrix = multiply(childMatrix, transformOf(targetStyle, context.viewport));
@@ -3120,7 +3508,7 @@ class Document {
         if (nested && nested.name === 'mask' && !this.active.has(nested)) {
             const outer = this.maskValues(nested, node, matrix, context, area);
             for (let i = 0; i < values.length; i++) values[i] *= outer[i];
-        } else if (nested) values.fill(0);
+        } else if (nested && nested.name === 'mask') values.fill(0);
 
         this.active.delete(mask);
 
@@ -4433,17 +4821,32 @@ function transformPoints(points: number[], m: Matrix): number[] {
     return out;
 }
 
-// splits polylines into dashes, the ones visible says can be seen, as they are made (a path can have a million)
-function* dash(subpaths: Subpath[], pattern: number[], offset: number, visible: (points: number[]) => boolean = () => true): Generator<Subpath> {
-    const total = pattern.reduce((a, b) => a + b, 0);
-
-    // too many dashes stroke the path solid, as Skia does (they'd take any amount of memory)
+// the length of polylines
+function lengthOf(subpaths: Subpath[]): number {
     let length = 0;
     for (const { points, closed } of subpaths) {
         const pts = closed ? [...points, points[0], points[1]] : points;
         for (let i = 0; i + 3 < pts.length; i += 2) length += Math.hypot(pts[i + 2] - pts[i], pts[i + 3] - pts[i + 1]);
     }
-    if (!(length / total * pattern.length <= MAX_DASHES)) {
+    return length;
+}
+
+// what a shape's dashes are scaled by: its length by the one its pathLength says it has. Like in browsers a negative one
+// is ignored, 0 scales them infinitely, and so does one that isn't a number
+function pathLengthScale(node: XNode, subpaths: Subpath[]): number {
+    const value = node.attrs.pathLength;
+    if (value === undefined || !GEOMETRY.has(node.name)) return 1;
+    const given = parsePlainNumber(value) ?? 0;
+    if (given < 0) return 1;
+    return given === 0 || given === Infinity ? Infinity : lengthOf(subpaths) / given || 1;
+}
+
+// splits polylines into dashes, the ones visible says can be seen, as they are made (a path can have a million)
+function* dash(subpaths: Subpath[], pattern: number[], offset: number, visible: (points: number[]) => boolean = () => true): Generator<Subpath> {
+    const total = pattern.reduce((a, b) => a + b, 0);
+
+    // too many dashes stroke the path solid, as Skia does (they'd take any amount of memory)
+    if (!(lengthOf(subpaths) / total * pattern.length <= MAX_DASHES)) {
         yield* subpaths;
         return;
     }
