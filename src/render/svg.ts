@@ -106,6 +106,8 @@ interface ContextElement {
 interface Paint {
     (x: number, y: number): Color;
     solid?: Color;
+    /** the work of a pixel, see charge() (without one that of a gradient) */
+    cost?: number;
 }
 
 interface Coverage {
@@ -274,9 +276,12 @@ function renderDocument(source: string | Uint8Array, mode: 'scale' | 'width' | '
     outWidth = Math.max(1, outWidth);
     outHeight = Math.max(1, outHeight);
 
-    // (a nested render, of an SVG embedded as an image, takes its points from the render it is in)
+    // (a nested render, of an SVG embedded as an image, takes its points and its work from the render it is in)
     const outermost = pointsLeft === Infinity;
-    if (outermost) pointsLeft = MAX_POINTS + POINTS_PER_PIXEL * outWidth * outHeight;
+    if (outermost) {
+        pointsLeft = MAX_POINTS + POINTS_PER_PIXEL * outWidth * outHeight;
+        workLeft = MAX_WORK + WORK_PER_PIXEL * outWidth * outHeight + WORK_PER_ELEMENT / ELEMENT_UNITS * (MAX_UNITS - work.units);
+    }
     // (and so do its fonts)
     const previousFontWork = outermost ? useFontWork(newFontWork(outWidth * outHeight)) : null;
     if (outermost) paintGlyphs = { rasters: new WeakMap(), pixels: 0 };
@@ -287,7 +292,8 @@ function renderDocument(source: string | Uint8Array, mode: 'scale' | 'width' | '
         return { width: outWidth, height: outHeight, pixels: canvas.toRGBA() };
     } finally {
         if (outermost) {
-            pointsLeft = Infinity;
+            pointsLeft = workLeft = Infinity;
+            spare.length = 0;
             useFontWork(previousFontWork);
             paintGlyphs = null;
         }
@@ -987,9 +993,30 @@ const MAX_DASHES = 1000000;
 // the most pixels of a pattern's tile
 const MAX_TILE = 4096 * 1024;
 
+// the most work of one render, in units of some 5 to 10 ns: 2^30, 256 for each pixel of the output and 4096 for each element
+// of the document, so large images and documents have room and what multiplies (masks, clip paths, layers, filters and
+// texts drawn again and again, or inside each other) reaches it after some 10 s. What is drawn is weighted by the time it
+// takes and counted before it's done
+const MAX_WORK = 2 ** 30, WORK_PER_PIXEL = 256, WORK_PER_ELEMENT = 4096;
+// what an element drawn and a shape filled take at least, a layer, mask or clip path (however small), and a character laid out
+const ELEMENT_WORK = 512, MIN_LAYER_WORK = 2048, CHARACTER_WORK = 1024;
+// the most path commands of all texts' glyphs: their layouts are kept until the render ends, at some 250 bytes a command (so
+// 1 GB, for some 200,000 characters)
+const MAX_OUTLINES = 2 ** 22;
+// the most pixels of a bitmap glyph (emoji fonts have ones of 160 x 160, larger ones than this aren't drawn)
+const MAX_BITMAP_GLYPH_PIXELS = 2048 * 2048;
+// what is left of the work in the render that runs, unlimited outside of one
+let workLeft = Infinity;
+
+/** counts work against the render's budget, a LimitError when it's spent */
+function charge(units: number): void {
+    if (!((workLeft -= units) >= 0))
+        throw new LimitError('SVG too complex: its shapes, layers, masks, clip paths, filters and texts take more work than a render of this size allows');
+}
+
 class Document {
-    /** elements rendered through <use> references and embedded SVGs so far (shared with the embedded SVGs' documents) */
-    budget = { instances: 0 };
+    /** elements rendered through <use> references and embedded SVGs and commands of texts' glyphs so far (shared with the embedded SVGs' documents) */
+    budget = { instances: 0, outlines: 0 };
     ids: Map<string, XNode>;
     active: Set<XNode>;
     root: XNode;
@@ -1223,6 +1250,7 @@ class Document {
         // <use> references can multiply each other ("billion laughs"): their elements are counted
         if (context.instanced && ++this.budget.instances > MAX_INSTANCES) throw new Error(`SVG: more than ${MAX_INSTANCES} elements rendered through <use> references or embedded SVGs`);
 
+        charge(ELEMENT_WORK);
         const kept = node.computed, style = this.computeStyle(node, context.style);
         if (style !== kept && --work.styles < 0) node.computed = null;
         if (style.display === 'none') return;
@@ -1278,11 +1306,12 @@ class Document {
         if (clipping) alpha = this.clipMask(clip, node, matrix, context);
         if (masking) {
             const values = this.maskValues(mask, node, matrix, context);
-            if (alpha) for (let i = 0; i < alpha.length; i++) alpha[i] *= values[i];
+            if (alpha) multiplyMask(alpha, values);
             else alpha = values;
         }
 
         context.layer.composite(layer, opacity, alpha, blend);
+        layer.release();
     }
 
     // renders into a layer clipped to a rectangle in user space (viewports of nested svg and symbol elements)
@@ -1291,7 +1320,7 @@ class Document {
         draw(layer);
 
         const { width: w } = ctx.layer;
-        const alpha = new Float32Array(w * ctx.layer.height);
+        const alpha = zeros(w * ctx.layer.height);
         const coverage = rasterize([transformPoints([x, y, x + width, y, x + width, y + height, x, y + height], ctx.matrix)], false, w, ctx.layer.height);
         if (coverage)
             for (let row = 0; row < coverage.h; row++)
@@ -1299,6 +1328,9 @@ class Document {
                     alpha[(coverage.y0 + row) * w + coverage.x0 + column] = coverage.data[row * coverage.w + column];
 
         ctx.layer.composite(layer, 1, alpha);
+        layer.release();
+        if (coverage) recycle(alpha, w, coverage.x0, coverage.y0, coverage.x0 + coverage.w, coverage.y0 + coverage.h);
+        else recycle(alpha, w, 0, 0, 0, 0);
     }
 
     renderNestedSvg(node: XNode, ctx: Context): void {
@@ -1359,6 +1391,7 @@ class Document {
             const layer = new Layer(ctx.layer.width, ctx.layer.height);
             draw(layer);
             ctx.layer.composite(layer, opacity, null);
+            layer.release();
             return;
         }
 
@@ -1390,7 +1423,11 @@ class Document {
                 if (!(err instanceof RangeError) || err instanceof LimitError) throw err;
             }
         }
-        if (layout) for (const span of layout.spans) glyphPaths.add(span.glyphs);
+        if (layout) for (const span of layout.spans) {
+            charge(64 * span.glyphs.length);
+            if ((this.budget.outlines += span.glyphs.length) > MAX_OUTLINES) throw new LimitError(`SVG too complex: the glyphs of its texts have more than ${MAX_OUTLINES} path commands`);
+            glyphPaths.add(span.glyphs);
+        }
         this.texts.set(node, { style, width: viewport.width, height: viewport.height, scale, layout });
         return layout;
     }
@@ -1482,6 +1519,7 @@ class Document {
         for (const leaf of leaves) codepoints.set(leaf, Array.from(leaf.text, c => c.codePointAt(0) as number));
         const count = (item: Item): number => item.children.reduce((n, c) => n + ('text' in c ? (codepoints.get(c) as number[]).length : count(c)), 0);
         const total = count(root);
+        charge(CHARACTER_WORK / 16 * total);
         const fontSizeOf = (item: Item): number => parseFloat(item.style['font-size'] as string);
 
         // x, y, dx and dy of text and tspan elements for their characters (later ones override), rotate of all
@@ -1600,6 +1638,9 @@ class Document {
             }
         };
         collect(root);
+        // (each span looks at all characters of its chunk, each character on a path at the path's segments)
+        for (const { codepoints, spans, path } of chunks)
+            charge(4 * CHARACTER_WORK * spans.length + codepoints.length * (CHARACTER_WORK + 16 * spans.length + (path ? CHARACTER_WORK + path.path.length : 0)));
 
         const mode = textStyle['writing-mode'];
         return { chunks, dx, dy, rotate: rotations, vertical: mode === 'tb' || mode === 'tb-rl' || mode === 'vertical-rl' || mode === 'vertical-lr', scale };
@@ -1610,6 +1651,7 @@ class Document {
         const target = this.reference(this.href(node));
         const raw = target ? shapePath(target, viewport, fontSize) : null;
         if (!target || !raw || !raw.length) return null;
+        charge(256 * raw.length);
         const m = target.attrs.transform ? originTransform(target.attrs.transform, target.attrs['transform-origin'], viewport) : null;
         const path = m ? raw.map(c => [c[0], ...transformPoints(c.slice(1) as number[], m)] as PathCommand) : raw;
         const offset = (node.attrs.startOffset ?? '').trim();
@@ -1666,9 +1708,13 @@ class Document {
             const s = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
             const bitmap = tables.bitmaps(Math.round(s * font.unitsPerEm))?.(g.glyph) ?? tables.bitmaps(g.fontSize)?.(g.glyph);
             if (!bitmap) return;
+            // (decoded for each time it's drawn: a pixel of the size its header declares takes as long as compositing 4)
+            const { png } = bitmap, size = (at: number): number => (png[at] << 24 | png[at + 1] << 16 | png[at + 2] << 8 | png[at + 3]) >>> 0;
+            if (size(16) * size(20) > MAX_BITMAP_GLYPH_PIXELS) return;
+            charge(4 * size(16) * size(20));
             let decoded;
             try {
-                decoded = decodePNG(bitmap.png);
+                decoded = decodePNG(png);
             } catch {
                 return;
             }
@@ -1738,7 +1784,7 @@ class Document {
         const layout = this.textOf(node, style, viewport);
         if (!layout) return null;
         const path: PathCommand[] = [];
-        for (const span of layout.spans) if (span.visible) for (const part of [...span.before, { path: span.glyphs }, ...span.after]) path.push(...part.path);
+        for (const span of layout.spans) if (span.visible) for (const part of [...span.before, { path: span.glyphs }, ...span.after]) for (const command of part.path) path.push(command);
         glyphPaths.add(path);
         return path.length ? path : null;
     }
@@ -2223,10 +2269,12 @@ class Document {
         if (lw <= 0 || lh <= 0 || lw * lh > 1 << 26) return;
 
         const shifted = multiply([1, 0, 0, 1, -lx, -ly], scaled);
+        // (its pixels are converted to 8 bits and back)
+        charge(8 * lw * lh);
         const layer = new Layer(lw, lh);
         draw(layer, shifted);
         const pixmap = layer.toPixmap();
-        for (const filter of filters) applyFilter(filter, shifted, pixmap);
+        for (const filter of filters) applyFilter(filter, shifted, pixmap, charge);
         const result = Layer.fromPixmap(pixmap);
         if (result.x1 <= result.x0) return;
 
@@ -2617,7 +2665,9 @@ class Document {
     // renders a clipPath into a coverage mask
     clipMask(clip: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
         const { width, height } = context.layer;
-        const alpha = new Float32Array(width * height);
+        // (the masks and clip paths it's within keep their pixels meanwhile: a chain of thousands took gigabytes)
+        charge(MIN_LAYER_WORK + this.active.size * width * height);
+        const alpha = zeros(width * height);
         const style = this.styleOf(clip);
         this.active.add(clip);
 
@@ -2663,6 +2713,7 @@ class Document {
             const ownMask = own && own.name === 'clipPath' && !this.active.has(own) ? this.clipMask(own, shape, childMatrix, context) : null;
 
             const { x0, y0, w, h, data } = coverage;
+            charge(w * h);
             for (let y = 0; y < h; y++)
                 for (let x = 0; x < w; x++) {
                     let c = data[y * w + x];
@@ -2676,7 +2727,7 @@ class Document {
         const nested = this.reference(style['clip-path']);
         if (nested && nested.name === 'clipPath' && !this.active.has(nested)) {
             const outer = this.clipMask(nested, node, matrix, context);
-            for (let i = 0; i < alpha.length; i++) alpha[i] *= outer[i];
+            multiplyMask(alpha, outer);
         }
 
         this.active.delete(clip);
@@ -2694,6 +2745,7 @@ class Document {
     groupBoundingBox(node: XNode, viewport: Viewport, matrix: Matrix = [1, 0, 0, 1, 0, 0]): BBox | null {
         let box: BBox | null = null;
         const visit = (n: XNode, matrix: Matrix): void => {
+            charge(64);
             // (an image's bounding box is its rectangle)
             const image = n.name === 'image' ? this.imageOf(n, viewport) : null;
             const path = image ? [['M', image.x, image.y], ['L', image.x + image.width, image.y], ['L', image.x + image.width, image.y + image.height],
@@ -2714,7 +2766,8 @@ class Document {
     // renders a mask's content and returns its luminance times alpha
     maskValues(mask: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
         const { width, height } = context.layer;
-        const values = new Float32Array(width * height);
+        charge(MIN_LAYER_WORK + this.active.size * width * height);
+        const values = zeros(width * height);
 
         const path = shapePath(node, context.viewport, 16);
         const bbox = path ? boundingBox(flatten(path, 0.1)) : this.groupBoundingBox(node, context.viewport);
@@ -2757,11 +2810,13 @@ class Document {
         // limit to the mask region
         const regionCoverage = rasterize([transformPoints([rx, ry, rx + rw, ry, rx + rw, ry + rh, rx, ry + rh], matrix)], false, width, height);
         if (!regionCoverage) {
+            layer.release();
             this.active.delete(mask);
             return values;
         }
 
         const { x0, y0, w, h, data } = regionCoverage;
+        charge(w * h);
         const d = layer.data;
         for (let y = 0; y < h; y++)
             for (let x = 0; x < w; x++) {
@@ -2770,11 +2825,13 @@ class Document {
                 values[i] = data[y * w + x] * (alphaMask ? d[i * 4 + 3] : 0.2125 * d[i * 4] + 0.7154 * d[i * 4 + 1] + 0.0721 * d[i * 4 + 2]);
             }
 
+        layer.release();
+
         // the mask element itself may be masked
         const nested = this.reference(maskStyle.mask);
         if (nested && nested.name === 'mask' && !this.active.has(nested)) {
             const outer = this.maskValues(nested, node, matrix, context);
-            for (let i = 0; i < values.length; i++) values[i] *= outer[i];
+            multiplyMask(values, outer);
         } else if (nested) values.fill(0);
 
         this.active.delete(mask);
@@ -3025,7 +3082,7 @@ function sampler(d: Float32Array, width: number, height: number, matrix: Matrix,
         w[3] = (7 / 18 * t - 6 / 18) * t * t;
     };
     const [m0, m1, m2, m3, m4, m5] = matrix;
-    return (px, py) => {
+    const paint = (px: number, py: number): Color => {
         const u = m0 * px + m2 * py + m4 - 0.5, v = m1 * px + m3 * py + m5 - 0.5;
         let r = 0, g = 0, b = 0, a = 0;
         if (filter === 0) {
@@ -3061,6 +3118,9 @@ function sampler(d: Float32Array, width: number, height: number, matrix: Matrix,
         color[3] = a * opacity;
         return color;
     };
+    // (16 pixels are read for each)
+    if (filter) paint.cost = 24;
+    return paint;
 }
 
 function solidPaint(color: Color): Paint {
@@ -3091,6 +3151,30 @@ function gradientLookup(stops: Stop[], opacity: number): Color[] {
     return table;
 }
 
+// the arrays of layers and clips that are done with, all zero again, for the next ones of their size: making one for a large
+// canvas takes longer than most of what is drawn into it. Emptied when the render ends
+const spare: Float32Array[] = [], MAX_SPARE = 4;
+
+function zeros(length: number): Float32Array {
+    const i = spare.findIndex(data => data.length === length);
+    if (i >= 0) return spare.splice(i, 1)[0];
+    charge(length * 3 / 32);
+    return new Float32Array(length);
+}
+
+// takes back an array of rows, zero outside of the columns x0 to x1 of the rows y0 to y1
+function recycle(data: Float32Array, row: number, x0: number, y0: number, x1: number, y1: number): void {
+    for (let y = y0; y < y1; y++) data.fill(0, y * row + x0, y * row + x1);
+    if (spare.length >= MAX_SPARE) spare.shift();
+    spare.push(data);
+}
+
+// a mask (or a clip path) within another one
+function multiplyMask(mask: Float32Array, other: Float32Array): void {
+    charge(mask.length / 2);
+    for (let i = 0; i < mask.length; i++) mask[i] *= other[i];
+}
+
 // premultiplied float RGBA surface
 class Layer {
     width: number;
@@ -3105,7 +3189,13 @@ class Layer {
     constructor(width: number, height: number) {
         this.width = width;
         this.height = height;
-        this.data = new Float32Array(width * height * 4);
+        charge(MIN_LAYER_WORK);
+        this.data = zeros(width * height * 4);
+    }
+
+    /** gives its array to the next layer: nothing may read this one after it */
+    release(): void {
+        recycle(this.data, this.width * 4, this.x0 * 4, this.y0, this.x1 * 4, this.y1);
     }
 
     extend(x0: number, y0: number, x1: number, y1: number): void {
@@ -3119,6 +3209,7 @@ class Layer {
     fill({ x0, y0, w, h, data }: Coverage, paint: Paint): void {
         const d = this.data;
         const solid = paint.solid;
+        if (!solid) charge((paint.cost ?? 4) * w * h);
         this.extend(x0, y0, x0 + w, y0 + h);
 
         for (let y = 0; y < h; y++) {
@@ -3201,6 +3292,7 @@ class Layer {
 
     composite(layer: Layer, opacity: number, mask: Float32Array | null, blend = 'normal'): void {
         if (layer.x1 <= layer.x0) return;
+        charge((layer.x1 - layer.x0) * (layer.y1 - layer.y0) * (blend === 'normal' ? 2 : 8));
         this.extend(layer.x0, layer.y0, layer.x1, layer.y1);
 
         const s = layer.data, d = this.data;
@@ -3285,6 +3377,7 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
     // the edges (not horizontal ones) as columns: top, bottom, x at the top, slope, direction
     let numPoints = 0;
     for (const points of polygons) numPoints += points.length >> 1;
+    charge(ELEMENT_WORK + 16 * numPoints);
     const tops = scratch.f64(0, numPoints), bottoms = scratch.f64(1, numPoints), xs = scratch.f64(2, numPoints), slopes = scratch.f64(3, numPoints), dirs = scratch.i32(0, numPoints);
     let numEdges = 0, minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
@@ -3320,6 +3413,7 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
     if (x0 >= x1 || y0 >= y1) return null;
 
     const w = x1 - x0, h = y1 - y0;
+    charge(w * h * 3 / 4);
     const data = new Float32Array(w * h);
     const row = scratch.f32(0, w + 2);
     const steps = scratch.f32(1, w + 2);
@@ -3365,6 +3459,7 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
         for (let k = rowStarts[py - y0]; k < rowStarts[py - y0 + 1]; k++) active[numActive++] = order[k];
         // (insertion sort by x in the row's middle: nearly sorted from the row before)
         const mid = py + 0.5;
+        let moved = 0;
         for (let k = 0; k < numActive; k++) {
             const e = active[k], key = xs[e] + (Math.min(Math.max(mid, tops[e]), bottoms[e]) - tops[e]) * slopes[e];
             let j = k - 1;
@@ -3374,7 +3469,13 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
             }
             keys[j + 1] = key;
             active[j + 1] = e;
+            // (new edges can be far from their place, like those of a long line of text)
+            if ((moved += k - 1 - j) > 65536) {
+                charge(moved / 4);
+                moved = 0;
+            }
         }
+        charge(moved / 4);
 
         // each active edge's crossings go to the sub-scanlines it spans (the bounds by the test of each sub-scanline,
         // sy >= top and sy < bottom), each sub-scanline's in the edges' order
@@ -3392,6 +3493,7 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
             for (let s = s0; s <= s1; s++) counts[s]++;
             if (s1 >= s0) total += s1 - s0 + 1;
         }
+        charge(5 * total);
         const crossings = scratch.f64(5, 2 * total);
         for (let s = 0, at = 0; s < SAMPLES; s++) {
             starts[s] = at;
@@ -3578,7 +3680,7 @@ function coveredPixels(path: PathCommand[], m: Matrix, layer: Layer): number {
 /** counts points against the render's budget */
 function chargePoints(points: number): void {
     if ((pointsLeft -= points) < 0)
-        throw new RangeError(`SVG too complex: its paths are made of more points than a render of this size allows (${MAX_POINTS} and ${POINTS_PER_PIXEL} per output pixel)`);
+        throw new LimitError(`SVG too complex: its paths are made of more points than a render of this size allows (${MAX_POINTS} and ${POINTS_PER_PIXEL} per output pixel)`);
 }
 
 function parsePath(d: string): PathCommand[] {
@@ -3774,7 +3876,7 @@ function flatten(path: PathCommand[], tolerance: number): Subpath[] {
     const count = (points: number): void => {
         chargePoints(points);
         if (limited && (pathPoints += points) > MAX_PATH_POINTS)
-            throw new RangeError(`SVG too complex: a path is made of more than ${MAX_PATH_POINTS} points`);
+            throw new LimitError(`SVG too complex: a path is made of more than ${MAX_PATH_POINTS} points`);
     };
     const subpaths: Subpath[] = [];
     let current: Subpath | null = null;

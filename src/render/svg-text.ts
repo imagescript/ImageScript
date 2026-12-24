@@ -1015,6 +1015,8 @@ export function layOutText<S>(text: TextInput<S>, fonts: FontFace[]): TextOutput
         const position = chunk.path ? positionOnPath(text, chunk, clusters, shiftOf) : positionLinear(text, chunk, clusters);
 
         const textMatrix = text.vertical && !chunk.path ? rotate(IDENTITY, 90, x, y) : IDENTITY;
+        // (the box of all clusters is the same for spans with the same shift)
+        const boxed = new Set<number>();
         for (const span of chunk.spans) {
             const face = primary.get(span);
             if (!face) continue;
@@ -1048,12 +1050,15 @@ export function layOutText<S>(text: TextInput<S>, fonts: FontFace[]): TextOutput
             decoration(span.lineThrough, text.vertical ? 0 : -face.lineThroughPosition * s, out.after);
 
             let any = false;
+            const shift = chunk.path ? 0 : shiftOf(span), measure = !boxed.has(shift);
+            boxed.add(shift);
             for (const c of clusters) {
-                if (!c.visible) continue;
+                const own = c.start >= span.start && c.start < span.end;
+                if (!c.visible || !(own || measure)) continue;
                 // (the bounding box from the metrics, of all clusters)
                 const m = multiply(spanMatrix, multiply(c.transform, c.pathTransform));
-                extend(rectPath(m, 0, -c.ascent, c.advance > 0 ? c.advance : 1, c.ascent - c.descent));
-                if (c.start < span.start || c.start >= span.end) continue;
+                if (measure) extend(rectPath(m, 0, -c.ascent, c.advance > 0 ? c.advance : 1, c.ascent - c.descent));
+                if (!own) continue;
                 any = true;
                 for (const g of c.glyphs) {
                     const gs = c.fontSize / g.face.font.unitsPerEm, matrix = scale(translate(scale(m, gs, gs), g.x, -g.y), 1, -1);

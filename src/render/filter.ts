@@ -207,17 +207,30 @@ const scaleOf = (m: Matrix): [number, number] => [Math.hypot(m[0], m[1]), Math.h
 
 /**
  * Applies a filter to pixels rendered with a matrix (user space to the pixels), in place; an invalid region leaves
- * them transparent (like resvg's apply)
+ * them transparent (like resvg's apply). `charge` is called with the work of each primitive before it runs, and throws
+ * to stop a filter that takes too much
  */
-export function applyFilter(filter: Filter, ts: Matrix, source: Pixmap): void {
-    const result = filterResult(filter, ts, source);
+export function applyFilter(filter: Filter, ts: Matrix, source: Pixmap, charge: (work: number) => void): void {
+    const result = filterResult(filter, ts, source, charge);
     source.data.fill(0);
     if (!result) return;
     const { image, region } = result;
     draw(source, inColorSpace(image, false).pixmap, region.x, region.y);
 }
 
-function filterResult(filter: Filter, ts: Matrix, full: Pixmap): { image: Result, region: Rect } | null {
+// the work of a pass over a pixel, in the units of a render's budget (see charge() in svg.ts)
+const PASS_WORK = 16;
+
+// the passes over its region a primitive takes: a blur, morphology or lighting two, a convolution its kernel's taps (a 3x3
+// kernel is one pass), turbulence its octaves, a merge a quarter for each node
+function passes(kind: Kind): number {
+    if (kind.type === 'convolve') return Math.max(1, kind.columns * kind.rows / 9);
+    if (kind.type === 'turbulence') return Math.max(1, kind.octaves);
+    if (kind.type === 'merge') return 1 + kind.inputs.length / 4;
+    return kind.type === 'blur' || kind.type === 'dropShadow' || kind.type === 'morphology' || kind.type === 'lighting' ? 2 : 1;
+}
+
+function filterResult(filter: Filter, ts: Matrix, full: Pixmap, charge: (work: number) => void): { image: Result, region: Rect } | null {
     // the filter region, within the pixels
     const r = intRect(filter.rect, ts);
     const x0 = Math.max(r.x, 0), y0 = Math.max(r.y, 0), x1 = Math.min(r.x + r.width, full.width), y1 = Math.min(r.y + r.height, full.height);
@@ -247,6 +260,7 @@ function filterResult(filter: Filter, ts: Matrix, full: Pixmap): { image: Result
     let last: Result | null = null;
     for (const primitive of filter.primitives) {
         const { kind } = primitive;
+        charge(PASS_WORK * (32 + region.width * region.height) * passes(kind));
         let subregion = intRect(primitive.rect, matrix);
         if (kind.type === 'offset' && typeof kind.input === 'object') subregion = results.get(kind.input.result)?.region ?? subregion;
 
