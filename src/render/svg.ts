@@ -120,11 +120,15 @@ interface Paint {
     solid?: Color;
 }
 
-interface Coverage {
+/** a rectangle of whole device pixels */
+interface Area {
     x0: number;
     y0: number;
     w: number;
     h: number;
+}
+
+interface Coverage extends Area {
     data: Float32Array;
 }
 
@@ -309,12 +313,13 @@ function renderDocument(source: string | Uint8Array, mode: 'scale' | 'width' | '
     const previousFontWork = previousPaths ? null : useFontWork(newFontWork(outWidth * outHeight)), previousPaints = paintGlyphs;
     paintGlyphs ??= { rasters: new WeakMap(), pixels: 0 };
     try {
-        const canvas = new Layer(outWidth, outHeight);
+        const canvas = Layer.whole(outWidth, outHeight);
         // (a transform on the root element (SVG 2) applies before the viewBox mapping)
         doc.renderRoot([outWidth / width, 0, 0, outHeight / height, 0, 0], canvas, 0);
         return { width: outWidth, height: outHeight, pixels: canvas.toRGBA() };
     } finally {
         layerBudget = previous;
+        sparePixels = null;
         crossingsLeft = previousCrossings;
         filterWorkLeft = previousFilterWork;
         paintLeft = previousPaint;
@@ -336,6 +341,8 @@ export interface ImageError {
 
 // the pixels the layers of the render running now may still allocate (the canvas included), see maxLayerPixels
 let layerBudget: { left: number, limit: number } | null = null;
+// the pixels of the layer released last in it, and the part of them that's painted
+let sparePixels: (Coverage & { stride: number }) | null = null;
 
 /** a decoded image, RGBA */
 export interface RasterImage {
@@ -375,7 +382,7 @@ const glyphDocuments = new WeakMap<Font, Map<number, Document | null>>();
 // bicubic; like tiny-skia, the nearest pixel where the image is only translated)
 function drawRaster(layer: Layer, image: RasterImage, matrix: Matrix, filter: number): void {
     const inverse = invert(matrix);
-    const coverage = inverse && rasterize([transformPoints([0, 0, image.width, 0, image.width, image.height, 0, image.height], matrix)], false, layer.width, layer.height);
+    const coverage = inverse && rasterize([transformPoints([0, 0, image.width, 0, image.width, image.height, 0, image.height], matrix)], false, layer.width, layer.height, layer.window);
     if (!coverage) return;
     const translated = Math.abs(matrix[0] - 1) < 1e-6 && Math.abs(matrix[3] - 1) < 1e-6 && matrix[1] === 0 && matrix[2] === 0;
     layer.fill(coverage, sampler(premultiplied(image), image.width, image.height, inverse, false, translated ? 0 : filter, 1));
@@ -1440,35 +1447,31 @@ class Document {
         if (opacity >= 1 && !clipping && !masking && blend === 'normal' && style.isolation !== 'isolate') return draw(context.layer);
 
         // render into a separate (isolated) layer, then composite with opacity, clip path, mask and blend mode
-        const layer = new Layer(context.layer.width, context.layer.height);
+        const layer = context.layer.another();
         draw(layer);
 
-        let alpha = null;
-        if (clipping) alpha = this.clipMask(clip, node, matrix, context);
+        // (clip paths and masks are rendered where the layer is painted only)
+        const area = layer.painted();
+        let alpha: Float32Array | null = null;
+        if (clipping) alpha = this.clipMask(clip, node, matrix, context, area);
         if (masking) {
-            const values = this.maskValues(mask, node, matrix, context);
+            const values = this.maskValues(mask, node, matrix, context, area);
             if (alpha) for (let i = 0; i < alpha.length; i++) alpha[i] *= values[i];
             else alpha = values;
         }
 
-        context.layer.composite(layer, opacity, alpha, blend);
+        context.layer.composite(layer, opacity, alpha && { ...area, data: alpha }, blend);
         layer.release();
     }
 
     // renders into a layer clipped to a rectangle in user space (viewports of nested svg and symbol elements)
     clipped(ctx: Context, x: number, y: number, width: number, height: number, draw: (layer: Layer) => void): void {
-        const layer = new Layer(ctx.layer.width, ctx.layer.height);
+        const { layer: outer } = ctx;
+        const coverage = rasterize([transformPoints([x, y, x + width, y, x + width, y + height, x, y + height], ctx.matrix)], false, outer.width, outer.height, outer.window);
+        // (one beside the image is drawn into nothing: an image in it that can't be read is an error like elsewhere)
+        const layer = outer.another(coverage ?? NOTHING);
         draw(layer);
-
-        const { width: w } = ctx.layer;
-        const alpha = new Float32Array(w * ctx.layer.height);
-        const coverage = rasterize([transformPoints([x, y, x + width, y, x + width, y + height, x, y + height], ctx.matrix)], false, w, ctx.layer.height);
-        if (coverage)
-            for (let row = 0; row < coverage.h; row++)
-                for (let column = 0; column < coverage.w; column++)
-                    alpha[(coverage.y0 + row) * w + coverage.x0 + column] = coverage.data[row * coverage.w + column];
-
-        ctx.layer.composite(layer, 1, alpha);
+        outer.composite(layer, 1, coverage);
         layer.release();
     }
 
@@ -1527,7 +1530,7 @@ class Document {
                 : this.clipped({ ...ctx, matrix: outer, layer }, 0, 0, width, height, inner => this.renderChildren(target, { ...innerContext, layer: inner }));
 
             if (opacity >= 1) return draw(ctx.layer);
-            const layer = new Layer(ctx.layer.width, ctx.layer.height);
+            const layer = ctx.layer.another();
             draw(layer);
             ctx.layer.composite(layer, opacity, null);
             layer.release();
@@ -2029,7 +2032,7 @@ class Document {
         const background = parseColor(rootStyle['background-color']);
         if (background && background[3] > 0) {
             const [x, y, w, h] = viewBox || [0, 0, width, height];
-            const coverage = rasterize([transformPoints([x, y, x + w, y, x + w, y + h, x, y + h], matrix0)], false, layer.width, layer.height);
+            const coverage = rasterize([transformPoints([x, y, x + w, y, x + w, y + h, x, y + h], matrix0)], false, layer.width, layer.height, layer.window);
             if (coverage) layer.fill(coverage, solidPaint(background));
         }
         this.renderNode(root, { matrix: matrix0, style: null, viewport, layer, depth, instanced }, true);
@@ -2060,7 +2063,7 @@ class Document {
         const fill = node.name === 'line' ? null : this.paint(style.fill, style, bbox, matrix, style['fill-opacity'], ctx);
         if (!fill) return;
         const polygons = subpaths.map(points => transformPoints(points.points, matrix));
-        const coverage = rasterize(polygons, style['fill-rule'] === 'evenodd', layer.width, layer.height);
+        const coverage = rasterize(polygons, style['fill-rule'] === 'evenodd', layer.width, layer.height, layer.window);
         if (coverage) layer.fill(crisp(coverage, style), fill);
     }
 
@@ -2120,7 +2123,7 @@ class Document {
         const style = ctx.style as Style;
         const polygons = strokePolygons(lines, strokeWidth / 2, style['stroke-linecap'], style['stroke-linejoin'],
             miterLimit, tolerance).map(points => transformPoints(points, ctx.matrix));
-        return rasterize(polygons, false, ctx.layer.width, ctx.layer.height);
+        return rasterize(polygons, false, ctx.layer.width, ctx.layer.height, ctx.layer.window);
     }
 
     // draws the markers of a shape (like usvg's markers, crates/usvg/src/parser/marker.rs)
@@ -2441,13 +2444,13 @@ class Document {
         if (viewBox) contentMatrix = multiply(contentMatrix, viewBoxTransform(viewBox, tw, th, attrs.preserveAspectRatio));
         else if (contentBox) contentMatrix = multiply(contentMatrix, [box.width, 0, 0, box.height, 0, 0]);
 
-        const tile = new Layer(width, height);
+        const tile = Layer.whole(width, height);
         this.active.add(node);
         this.indirect(width * height, () => this.renderChildren(content, { ...ctx, matrix: contentMatrix, style: this.styleOf(content), layer: tile, depth: ctx.depth + 1,
             viewport: viewBox ? { width: viewBox[2], height: viewBox[3] } : ctx.viewport }));
         this.active.delete(node);
         // (the paint samples the tile while the shape it fills is drawn, right after: at most MAX_TILE pixels)
-        tile.release();
+        tile.release(false);
         if (tile.x1 <= tile.x0) return null;
 
         // the repeated tile sampled like resvg's: the nearest pixel where the tile is only translated, else bicubic (a
@@ -2491,7 +2494,7 @@ class Document {
         if (lw <= 0 || lh <= 0) return;
 
         const shifted = multiply([1, 0, 0, 1, -lx, -ly], scaled);
-        const layer = new Layer(lw, lh);
+        const layer = Layer.whole(lw, lh);
         draw(layer, shifted);
         const pixmap = layer.toPixmap();
         layer.release();
@@ -2506,7 +2509,7 @@ class Document {
         // (rotated or skewed: drawn through the rest of the matrix, interpolated bilinearly)
         const place = multiply(rest, [1, 0, 0, 1, lx, ly]);
         const inverse = invert(place);
-        const coverage = inverse && rasterize([transformPoints([0, 0, lw, 0, lw, lh, 0, lh], place)], false, target.width, target.height);
+        const coverage = inverse && rasterize([transformPoints([0, 0, lw, 0, lw, lh, 0, lh], place)], false, target.width, target.height, target.window);
         if (coverage) target.fill(coverage, sampler(result.data, lw, lh, inverse, false, 1, 1));
         result.release();
     }
@@ -2773,7 +2776,7 @@ class Document {
         return {
             type: 'image',
             draw: (matrix, width, height) => {
-                const layer = new Layer(width, height);
+                const layer = Layer.whole(width, height);
                 this.active.add(node);
                 const parentStyle = (target || node).parent && ((target || node).parent as XNode).name !== '#root' ? this.styleOf((target || node).parent as XNode) : null;
                 const ctx: Context = { matrix, style: parentStyle, viewport, layer, depth: 16 };
@@ -2895,13 +2898,13 @@ class Document {
     }
 
     // renders a clipPath into a coverage mask
-    clipMask(clip: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
-        return this.indirect(context.layer.width * context.layer.height, () => this.clipMaskOf(clip, node, matrix, context));
+    clipMask(clip: XNode, node: XNode, matrix: Matrix, context: Context, area: Area): Float32Array {
+        return this.indirect(area.w * area.h, () => this.clipMaskOf(clip, node, matrix, context, area));
     }
 
-    clipMaskOf(clip: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
+    clipMaskOf(clip: XNode, node: XNode, matrix: Matrix, context: Context, area: Area): Float32Array {
         const { width, height } = context.layer;
-        const alpha = new Float32Array(width * height);
+        const alpha = new Float32Array(area.w * area.h);
         const style = this.styleOf(clip);
         this.active.add(clip);
 
@@ -2941,18 +2944,19 @@ class Document {
 
             const scale = Math.sqrt(Math.abs(childMatrix[0] * childMatrix[3] - childMatrix[1] * childMatrix[2])) || 1e-9;
             const polygons = flatten(path, 0.1 / scale).map(points => transformPoints(points.points, childMatrix));
-            const coverage = rasterize(polygons, !text && this.computeStyle(shape, childStyle)['clip-rule'] === 'evenodd', width, height);
+            const coverage = rasterize(polygons, !text && this.computeStyle(shape, childStyle)['clip-rule'] === 'evenodd', width, height, area);
             if (!coverage) continue;
 
             // a child's own clip-path intersects with its shape
             const own = this.reference(childStyle['clip-path']);
-            const ownMask = own && own.name === 'clipPath' && !this.active.has(own) ? this.clipMask(own, shape, childMatrix, context) : null;
+            const ownMask = own && own.name === 'clipPath' && !this.active.has(own) ? this.clipMask(own, shape, childMatrix, context, area) : null;
 
-            const { x0, y0, w, h, data } = coverage;
-            for (let y = 0; y < h; y++)
-                for (let x = 0; x < w; x++) {
+            const { x0, y0, w, data } = coverage;
+            const shown = intersect(coverage, area), left = shown.x0 - x0, top = shown.y0 - y0;
+            for (let y = top; y < top + shown.h; y++)
+                for (let x = left; x < left + shown.w; x++) {
                     let c = data[y * w + x];
-                    const i = (y0 + y) * width + x0 + x;
+                    const i = (y0 + y - area.y0) * area.w + x0 + x - area.x0;
                     if (ownMask) c *= ownMask[i];
                     alpha[i] = alpha[i] + c - alpha[i] * c;
                 }
@@ -2961,7 +2965,7 @@ class Document {
         // the clipPath element itself may be clipped
         const nested = this.reference(style['clip-path']);
         if (nested && nested.name === 'clipPath' && !this.active.has(nested)) {
-            const outer = this.clipMask(nested, node, matrix, context);
+            const outer = this.clipMask(nested, node, matrix, context, area);
             for (let i = 0; i < alpha.length; i++) alpha[i] *= outer[i];
         }
 
@@ -3045,13 +3049,13 @@ class Document {
     }
 
     // renders a mask's content and returns its luminance times alpha
-    maskValues(mask: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
-        return this.indirect(context.layer.width * context.layer.height, () => this.maskValuesOf(mask, node, matrix, context));
+    maskValues(mask: XNode, node: XNode, matrix: Matrix, context: Context, area: Area): Float32Array {
+        return this.indirect(area.w * area.h, () => this.maskValuesOf(mask, node, matrix, context, area));
     }
 
-    maskValuesOf(mask: XNode, node: XNode, matrix: Matrix, context: Context): Float32Array {
+    maskValuesOf(mask: XNode, node: XNode, matrix: Matrix, context: Context, area: Area): Float32Array {
         const { width, height } = context.layer;
-        const values = new Float32Array(width * height);
+        const values = new Float32Array(area.w * area.h);
 
         const path = shapePath(node, context.viewport, 16);
         const bbox = path ? boundingBox(flatten(path, 0.1)) : this.groupBoundingBox(node, context.viewport);
@@ -3083,7 +3087,7 @@ class Document {
             rh = fraction('height', 1.2) * box.height;
         }
 
-        const layer = new Layer(width, height);
+        const layer = new Layer(width, height, area);
         let contentMatrix = matrix;
         if (contentBox) contentMatrix = multiply(contentMatrix, [box.width, 0, 0, box.height, box.x, box.y]);
         const maskStyle = this.styleOf(mask);
@@ -3092,28 +3096,29 @@ class Document {
         const alphaMask = maskStyle['mask-type'] === 'alpha';
 
         // limit to the mask region
-        const regionCoverage = rasterize([transformPoints([rx, ry, rx + rw, ry, rx + rw, ry + rh, rx, ry + rh], matrix)], false, width, height);
+        const regionCoverage = rasterize([transformPoints([rx, ry, rx + rw, ry, rx + rw, ry + rh, rx, ry + rh], matrix)], false, width, height, area);
         if (!regionCoverage) {
             this.active.delete(mask);
             layer.release();
             return values;
         }
 
-        const { x0, y0, w, h, data } = regionCoverage;
+        const { x0, y0, w, data } = regionCoverage;
         const d = layer.data;
-        for (let y = 0; y < h; y++)
-            for (let x = 0; x < w; x++) {
-                const i = (y0 + y) * width + x0 + x;
+        const shown = intersect(regionCoverage, layer.painted()), n = shown.w;
+        for (let y = shown.y0; y < shown.y0 + shown.h; y++) {
+            const to = (y - area.y0) * area.w + shown.x0 - area.x0, from = (y - y0) * w + shown.x0 - x0;
+            for (let x = 0, i = ((y - layer.oy) * layer.stride + shown.x0 - layer.ox) * 4; x < n; x++, i += 4)
                 // luminance of premultiplied color equals luminance * alpha
-                values[i] = data[y * w + x] * (alphaMask ? d[i * 4 + 3] : 0.2125 * d[i * 4] + 0.7154 * d[i * 4 + 1] + 0.0721 * d[i * 4 + 2]);
-            }
+                values[to + x] = data[from + x] * (alphaMask ? d[i + 3] : 0.2125 * d[i] + 0.7154 * d[i + 1] + 0.0721 * d[i + 2]);
+        }
 
         layer.release();
 
         // the mask element itself may be masked
         const nested = this.reference(maskStyle.mask);
         if (nested && nested.name === 'mask' && !this.active.has(nested)) {
-            const outer = this.maskValues(nested, node, matrix, context);
+            const outer = this.maskValues(nested, node, matrix, context, area);
             for (let i = 0; i < values.length; i++) values[i] *= outer[i];
         } else if (nested) values.fill(0);
 
@@ -3462,11 +3467,30 @@ function gradientColors(stops: Stop[], opacity: number): (t: number) => Color {
     };
 }
 
-// premultiplied float RGBA surface
+const NO_PIXELS = new Float32Array(0);
+const NOTHING: Area = { x0: 0, y0: 0, w: 0, h: 0 };
+// the part of its window from which on a layer holds all of it, at first and when it grows: copying a large one takes
+// longer than allocating pixels that are never painted
+const WHOLE_LAYER = 1 / 8, WHOLE_GROWN_LAYER = 1 / 16;
+
+// what two areas have in common, with a width or height of 0 if that's nothing
+function intersect(a: Area, b: Area): Area {
+    const x0 = Math.max(a.x0, b.x0), y0 = Math.max(a.y0, b.y0);
+    return { x0, y0, w: Math.max(0, Math.min(a.x0 + a.w, b.x0 + b.w) - x0), h: Math.max(0, Math.min(a.y0 + a.h, b.y0 + b.h) - y0) };
+}
+
+// premultiplied float RGBA surface. It holds the pixels painted so far only, in the coordinates of the whole layer
 class Layer {
     width: number;
     height: number;
-    data: Float32Array;
+    /** the pixels that are used later: what is painted outside of them is left out */
+    window: Area;
+    /** the pixels from ox, oy on, in rows of `stride` */
+    data: Float32Array = NO_PIXELS;
+    ox = 0;
+    oy = 0;
+    stride = 0;
+    private rows = 0;
     // the rectangle painted so far (everything outside is transparent), so compositing and conversion skip the rest
     x0 = Infinity;
     y0 = Infinity;
@@ -3476,23 +3500,81 @@ class Layer {
     // the pixels taken from the render's layer budget (given back by release())
     private budgeted = 0;
 
-    constructor(width: number, height: number) {
+    constructor(width: number, height: number, window: Area = { x0: 0, y0: 0, w: width, h: height }) {
         this.width = width;
         this.height = height;
-        const budget = layerBudget;
-        if (budget) {
-            // (checked before the layer is allocated)
-            if (!(width * height <= budget.left))
-                throw new LimitError(`SVG too complex: its layers (for opacity, masks, filters, ...) exceed ${budget.limit} pixels at once (the render options' maxLayerPixels)`);
-            budget.left -= width * height;
-            this.budgeted = width * height;
-        }
-        this.data = new Float32Array(width * height * 4);
+        this.window = window;
     }
 
-    // gives the layer's pixels back to the render's budget, once it's composited (its memory is garbage then)
-    release(): void {
-        if (layerBudget) layerBudget.left += this.budgeted;
+    // a layer with all of its pixels, for the ones read as a whole
+    static whole(width: number, height: number): Layer {
+        const layer = new Layer(width, height);
+        layer.reserve(layer.window);
+        return layer;
+    }
+
+    // a layer that will be composited onto this one, within an area
+    another(area: Area = this.window): Layer {
+        return new Layer(this.width, this.height, intersect(area, this.window));
+    }
+
+    // the rectangle painted so far
+    painted(): Area {
+        return this.x1 > this.x0 ? { x0: this.x0, y0: this.y0, w: this.x1 - this.x0, h: this.y1 - this.y0 } : NOTHING;
+    }
+
+    // makes room for an area that is about to be painted (within the window)
+    private reserve({ x0, y0, w, h }: Area): void {
+        const { ox, oy, stride, rows, window } = this;
+        let x1 = x0 + w, y1 = y0 + h;
+        if (rows) {
+            const right = ox + stride, bottom = oy + rows;
+            if (x0 >= ox && y0 >= oy && x1 <= right && y1 <= bottom) return;
+            // (by at least half of its size on a side that grows, so many small shapes don't copy the layer each time)
+            x0 = x0 < ox ? Math.max(window.x0, Math.min(x0, ox - (stride >> 1))) : ox;
+            y0 = y0 < oy ? Math.max(window.y0, Math.min(y0, oy - (rows >> 1))) : oy;
+            x1 = x1 > right ? Math.min(window.x0 + window.w, Math.max(x1, right + (stride >> 1))) : right;
+            y1 = y1 > bottom ? Math.min(window.y0 + window.h, Math.max(y1, bottom + (rows >> 1))) : bottom;
+        }
+        if ((x1 - x0) * (y1 - y0) >= window.w * window.h * (rows ? WHOLE_GROWN_LAYER : WHOLE_LAYER)) {
+            x0 = window.x0;
+            y0 = window.y0;
+            x1 = x0 + window.w;
+            y1 = y0 + window.h;
+        }
+        const width = x1 - x0, height = y1 - y0, budget = layerBudget;
+        if (budget) {
+            // (checked before the pixels are allocated; the ones they replace are garbage once they're copied)
+            if (!(width * height <= budget.left + this.budgeted))
+                throw new LimitError(`SVG too complex: its layers (for opacity, masks, filters, ...) exceed ${budget.limit} pixels at once (the render options' maxLayerPixels)`);
+            budget.left -= width * height - this.budgeted;
+            this.budgeted = width * height;
+        }
+        // (the pixels of the layer released last are used again if they are as many, else they are left to the garbage
+        // collector: new ones take longer than clearing the painted ones, and add up until they are collected)
+        const spare = sparePixels?.data.length === width * height * 4 ? sparePixels : null;
+        sparePixels = null;
+        const data = spare ? spare.data : new Float32Array(width * height * 4);
+        if (spare) for (let y = spare.y0; y < spare.y0 + spare.h; y++)
+            data.fill(0, (y * spare.stride + spare.x0) * 4, (y * spare.stride + spare.x0 + spare.w) * 4);
+        for (let y = this.y0; y < this.y1; y++) {
+            const row = ((y - oy) * stride - ox) * 4;
+            data.set(this.data.subarray(row + this.x0 * 4, row + this.x1 * 4), ((y - y0) * width + this.x0 - x0) * 4);
+        }
+        this.data = data;
+        this.ox = x0;
+        this.oy = y0;
+        this.stride = width;
+        this.rows = height;
+    }
+
+    // gives the layer's pixels back to the render's budget, once it's composited: the next layer may use its memory,
+    // unless it's still read (`reusable` false)
+    release(reusable = true): void {
+        if (layerBudget) {
+            layerBudget.left += this.budgeted;
+            if (reusable && this.rows) sparePixels = { data: this.data, stride: this.stride, x0: this.x0 - this.ox, y0: this.y0 - this.oy, w: this.x1 - this.x0, h: this.y1 - this.y0 };
+        }
         this.budgeted = 0;
     }
 
@@ -3504,8 +3586,11 @@ class Layer {
     }
 
     // composites a paint through a coverage mask (source over)
-    fill({ x0, y0, w, h, data }: Coverage, paint: Paint): void {
-        const d = this.data;
+    fill(coverage: Coverage, paint: Paint): void {
+        const shown = intersect(coverage, this.window), { x0, y0, w, h } = shown;
+        if (!w || !h) return;
+        this.reserve(shown);
+        const d = this.data, { data } = coverage;
         // (what is painted counts, and a sixteenth of the box for skipping the rest: a thin line across the image
         // paints few of the pixels of its box)
         let painted = 0;
@@ -3513,9 +3598,9 @@ class Layer {
         this.extend(x0, y0, x0 + w, y0 + h);
 
         for (let y = 0; y < h; y++) {
-            let i = ((y0 + y) * this.width + x0) * 4;
+            let i = ((y0 + y - this.oy) * this.stride + x0 - this.ox) * 4;
 
-            for (let x = 0, o = y * w; x < w; x++, o++, i += 4) {
+            for (let x = 0, o = (y0 + y - coverage.y0) * coverage.w + x0 - coverage.x0; x < w; x++, o++, i += 4) {
                 const c = data[o];
                 if (c <= 0) continue;
 
@@ -3564,7 +3649,7 @@ class Layer {
     }
 
     static fromPixmap(p: Pixmap): Layer {
-        const layer = new Layer(p.width, p.height), d = layer.data;
+        const layer = Layer.whole(p.width, p.height), d = layer.data;
         let painted = false;
         for (let i = 0; i < d.length; i++) {
             d[i] = p.data[i] / 255;
@@ -3576,13 +3661,15 @@ class Layer {
 
     // draws a layer at an offset (source over)
     blit(layer: Layer, ox: number, oy: number): void {
-        const s = layer.data, d = this.data;
-        const x0 = Math.max(0, ox), y0 = Math.max(0, oy), x1 = Math.min(this.width, ox + layer.width), y1 = Math.min(this.height, oy + layer.height);
+        const shown = intersect({ x0: ox, y0: oy, w: layer.width, h: layer.height }, this.window), { x0, y0 } = shown;
+        const x1 = x0 + shown.w, y1 = y0 + shown.h;
         if (x1 <= x0 || y1 <= y0) return;
+        this.reserve(shown);
         this.extend(x0, y0, x1, y1);
+        const s = layer.data, d = this.data;
         for (let y = y0; y < y1; y++)
             for (let x = x0; x < x1; x++) {
-                const i = (y * this.width + x) * 4, j = ((y - oy) * layer.width + x - ox) * 4;
+                const i = ((y - this.oy) * this.stride + x - this.ox) * 4, j = ((y - oy) * layer.width + x - ox) * 4;
                 const a = s[j + 3];
                 if (a <= 0) continue;
                 const inv = 1 - a;
@@ -3593,27 +3680,30 @@ class Layer {
             }
     }
 
-    composite(layer: Layer, opacity: number, mask: Float32Array | null, blend = 'normal'): void {
+    composite(layer: Layer, opacity: number, mask: Coverage | null, blend = 'normal'): void {
         if (layer.x1 <= layer.x0) return;
         charge((layer.x1 - layer.x0) * (layer.y1 - layer.y0));
+        this.reserve(layer.painted());
         this.extend(layer.x0, layer.y0, layer.x1, layer.y1);
 
-        const s = layer.data, d = this.data;
-        if (blend !== 'normal') {
-            for (let y = layer.y0; y < layer.y1; y++) {
-                for (let p = y * this.width + layer.x0, end = y * this.width + layer.x1, i = p * 4; p < end; p++, i += 4) {
-                    const f = mask ? opacity * mask[p] : opacity;
+        // (a view of each row: one index for both, two of them took a sixth longer)
+        const n = (layer.x1 - layer.x0) * 4;
+        for (let y = layer.y0; y < layer.y1; y++) {
+            const from = ((y - layer.oy) * layer.stride + layer.x0 - layer.ox) * 4, to = ((y - this.oy) * this.stride + layer.x0 - this.ox) * 4;
+            const s = layer.data.subarray(from, from + n), d = this.data.subarray(to, to + n);
+            const alpha = mask?.data, first = mask ? (y - mask.y0) * mask.w + layer.x0 - mask.x0 : 0;
+            if (blend !== 'normal') {
+                for (let i = 0; i < n; i += 4) {
+                    const f = alpha ? opacity * alpha[first + (i >> 2)] : opacity;
                     if (s[i + 3] <= 0 || f <= 0) continue;
                     blendPixel(blend, s[i] * f, s[i + 1] * f, s[i + 2] * f, s[i + 3] * f, d, i);
                     for (let k = i; k < i + 4; k++) d[k] = Math.min(Math.max(d[k], 0), 1);
                 }
+                continue;
             }
-            return;
-        }
-        for (let y = layer.y0; y < layer.y1; y++) {
-            for (let p = y * this.width + layer.x0, end = y * this.width + layer.x1, i = p * 4; p < end; p++, i += 4) {
+            for (let i = 0; i < n; i += 4) {
                 if (s[i + 3] <= 0) continue;
-                const f = mask ? opacity * mask[p] : opacity;
+                const f = alpha ? opacity * alpha[first + (i >> 2)] : opacity;
                 if (f <= 0) continue;
 
                 const a = s[i + 3] * f;
@@ -3663,7 +3753,7 @@ const scratch = (() => {
 })();
 
 /**
- * Computes anti-aliased coverage of polygons with a nonzero or even-odd fill rule:
+ * Computes anti-aliased coverage of polygons with a nonzero or even-odd fill rule, within a window of the image:
  * SAMPLES sub-scanlines per pixel row with exact horizontal span coverage
  * @param {Array<Array<number>>} polygons flat [x0, y0, x1, y1, ...] lists in device pixels, implicitly closed
  * @return {{x0: number, y0: number, w: number, h: number, data: Float32Array}|null}
@@ -3676,7 +3766,7 @@ function crisp(coverage: Coverage, style: Style): Coverage {
     return coverage;
 }
 
-function rasterize(polygons: number[][], evenOdd: boolean, width: number, height: number): Coverage | null {
+function rasterize(polygons: number[][], evenOdd: boolean, width: number, height: number, window: Area): Coverage | null {
     // the edges (not horizontal ones) as columns: top, bottom, x at the top, slope, direction
     let numPoints = 0;
     for (const points of polygons) numPoints += points.length >> 1;
@@ -3721,8 +3811,10 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
 
     if (!numEdges) return null;
 
-    const x0 = Math.max(0, Math.floor(minX)), x1 = Math.min(width, Math.ceil(maxX));
-    const y0 = Math.max(0, Math.floor(minY)), y1 = Math.min(height, Math.ceil(maxY));
+    // (only the window is needed; the column before it takes what spans that start left of it add to their first pixel,
+    // so the ones in the window are the same to the last bit)
+    const x0 = Math.max(0, window.x0 - 1, Math.floor(minX)), x1 = Math.min(width, window.x0 + window.w, Math.ceil(maxX));
+    const y0 = Math.max(0, window.y0, Math.floor(minY)), y1 = Math.min(height, window.y0 + window.h, Math.ceil(maxY));
     if (x0 >= x1 || y0 >= y1) return null;
 
     const w = x1 - x0, h = y1 - y0;
@@ -3791,7 +3883,13 @@ function rasterize(polygons: number[][], evenOdd: boolean, width: number, height
                 newKeys[n] = keyOf(order[first + n]);
                 ranks[n] = n;
             }
-            ranks.sort((a, b) => newKeys[a] - newKeys[b]);
+            if (added > 48) ranks.sort((a, b) => newKeys[a] - newKeys[b]);
+            else for (let n = 1; n < added; n++) {
+                const r = ranks[n], key = newKeys[r];
+                let j = n - 1;
+                for (; j >= 0 && newKeys[ranks[j]] > key; j--) ranks[j + 1] = ranks[j];
+                ranks[j + 1] = r;
+            }
             let i = kept - 1, n = added - 1, out = kept + added - 1;
             while (n >= 0) {
                 if (i >= 0 && keys[i] > newKeys[ranks[n]]) {
@@ -4271,7 +4369,7 @@ function flatten(path: PathCommand[], tolerance: number): Subpath[] {
                 break;
             case 'C': {
                 if (!current) current = start(x, y);
-                const [, c1x, c1y, c2x, c2y, ex, ey] = command;
+                const c1x = command[1], c1y = command[2], c2x = command[3], c2y = command[4], ex = command[5], ey = command[6];
                 const ddx = Math.max(Math.abs(x - 2 * c1x + c2x), Math.abs(c1x - 2 * c2x + ex));
                 const ddy = Math.max(Math.abs(y - 2 * c1y + c2y), Math.abs(c1y - 2 * c2y + ey));
                 const n = Math.min(512, Math.max(1, Math.ceil(Math.sqrt(0.75 * Math.hypot(ddx, ddy) / tolerance))));

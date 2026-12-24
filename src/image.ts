@@ -542,9 +542,9 @@ export interface SVGResourceOptions {
     maxPixels?: number;
     /**
      * Maximum pixels of the layers rendering uses at once, the output's included. Groups with opacity, masks, clip
-     * paths of nested viewports, filters and blend modes are each rendered into a layer of their own (up to the
-     * output's size, 16 bytes per pixel) while their content is drawn, so deeply nested ones multiply the memory a
-     * small SVG takes. Exceeding it throws a {@link LimitError} (a RangeError). With the defaults, rendering can take
+     * paths of nested viewports, filters and blend modes are each rendered into a layer of their own (for what
+     * is painted in it, up to the output's size, 16 bytes per pixel) while their content is drawn, so deeply nested
+     * ones multiply the memory a small SVG takes. Exceeding it throws a {@link LimitError} (a RangeError). With the defaults, rendering can take
      * about 90 bytes per pixel of `maxPixels` (64 for the layers, up to 20 for the images, 4 for the output): lower
      * `maxPixels` to bound it for untrusted SVGs.
      *

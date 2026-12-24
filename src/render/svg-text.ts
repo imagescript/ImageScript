@@ -999,23 +999,24 @@ function baselineShift<S>(span: SpanInput<S>, face: FontFace, vertical: boolean)
 /** a glyph outline (font units, y up) placed with a matrix, quadratics raised to cubics */
 export function placeOutline(out: PathCommand[], outline: PathCommand[], m: Matrix): void {
     let x = 0, y = 0;
+    const [a, b, cc, d, e, f] = m;
     for (const c of outline) {
         switch (c[0]) {
             case 'M': case 'L': {
-                out.push([c[0], ...apply(m, c[1], c[2])]);
+                out.push([c[0], a * c[1] + cc * c[2] + e, b * c[1] + d * c[2] + f]);
                 x = c[1];
                 y = c[2];
                 break;
             }
             case 'Q': {
-                const c1 = apply(m, x + 2 / 3 * (c[1] - x), y + 2 / 3 * (c[2] - y)), c2 = apply(m, c[3] + 2 / 3 * (c[1] - c[3]), c[4] + 2 / 3 * (c[2] - c[4]));
-                out.push(['C', ...c1, ...c2, ...apply(m, c[3], c[4])]);
+                const x1 = x + 2 / 3 * (c[1] - x), y1 = y + 2 / 3 * (c[2] - y), x2 = c[3] + 2 / 3 * (c[1] - c[3]), y2 = c[4] + 2 / 3 * (c[2] - c[4]);
+                out.push(['C', a * x1 + cc * y1 + e, b * x1 + d * y1 + f, a * x2 + cc * y2 + e, b * x2 + d * y2 + f, a * c[3] + cc * c[4] + e, b * c[3] + d * c[4] + f]);
                 x = c[3];
                 y = c[4];
                 break;
             }
             case 'C': {
-                out.push(['C', ...apply(m, c[1], c[2]), ...apply(m, c[3], c[4]), ...apply(m, c[5], c[6])]);
+                out.push(['C', a * c[1] + cc * c[2] + e, b * c[1] + d * c[2] + f, a * c[3] + cc * c[4] + e, b * c[3] + d * c[4] + f, a * c[5] + cc * c[6] + e, b * c[5] + d * c[6] + f]);
                 x = c[5];
                 y = c[6];
                 break;
@@ -1045,17 +1046,24 @@ export function layOutText<S>(text: TextInput<S>, fonts: FontFace[], fallback: F
 
     const spans: SpanOutput<S>[] = [];
     let box: { x0: number, y0: number, x1: number, y1: number } | null = null;
-    const extend = (path: PathCommand[]): void => {
-        for (const c of path) for (let i = 1; i + 1 < c.length; i += 2) {
-            const x = c[i] as number, y = c[i + 1] as number;
-            if (!box) box = { x0: x, y0: y, x1: x, y1: y };
-            else {
-                box.x0 = Math.min(box.x0, x);
-                box.y0 = Math.min(box.y0, y);
-                box.x1 = Math.max(box.x1, x);
-                box.y1 = Math.max(box.y1, y);
-            }
+    const extendPoint = (x: number, y: number): void => {
+        if (!box) box = { x0: x, y0: y, x1: x, y1: y };
+        else {
+            box.x0 = Math.min(box.x0, x);
+            box.y0 = Math.min(box.y0, y);
+            box.x1 = Math.max(box.x1, x);
+            box.y1 = Math.max(box.y1, y);
         }
+    };
+    const extend = (path: PathCommand[]): void => {
+        for (const c of path) for (let i = 1; i + 1 < c.length; i += 2) extendPoint(c[i] as number, c[i + 1] as number);
+    };
+    const extendRect = (m: Matrix, x: number, y: number, w: number, h: number): void => {
+        const r = x + w, b = y + h;
+        extendPoint(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        extendPoint(m[0] * r + m[2] * y + m[4], m[1] * r + m[3] * y + m[5]);
+        extendPoint(m[0] * r + m[2] * b + m[4], m[1] * r + m[3] * b + m[5]);
+        extendPoint(m[0] * x + m[2] * b + m[4], m[1] * x + m[3] * b + m[5]);
     };
 
     let lastX = 0, lastY = 0;
@@ -1131,7 +1139,7 @@ export function layOutText<S>(text: TextInput<S>, fonts: FontFace[], fallback: F
                 for (const c of clusters) {
                     if (!c.visible) continue;
                     // (the bounding box from the metrics, of all clusters)
-                    extend(rectPath(multiply(spanMatrix, multiply(c.transform, c.pathTransform)), 0, -c.ascent, c.advance > 0 ? c.advance : 1, c.ascent - c.descent));
+                    extendRect(multiply(spanMatrix, multiply(c.transform, c.pathTransform)), 0, -c.ascent, c.advance > 0 ? c.advance : 1, c.ascent - c.descent);
                 }
             }
             for (const i of own) {

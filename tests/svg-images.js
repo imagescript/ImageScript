@@ -191,9 +191,10 @@ const crc32 = bytes => {
             await throwsA(Image.renderSVG(svg(body), {images: two, maxImagePixels: value}), type, `maxImagePixels ${value}`);
     }
 
-    // maxLayerPixels: the layers alive at once (nested groups with opacity each take one), by default 4 * maxPixels
+    // maxLayerPixels: the layers alive at once (nested groups with opacity each take one, for what
+    // is painted in them), by default 4 * maxPixels
     {
-        const nest = depth => '<g opacity="0.9">'.repeat(depth) + '<rect width="8" height="3"/>' + '</g>'.repeat(depth);
+        const nest = depth => '<g opacity="0.9"><rect width="8" height="3"/>'.repeat(depth) + '</g>'.repeat(depth);
         // the canvas and 3 layers fit 4 * maxPixels
         await Image.renderSVG(svg(nest(3)), {maxPixels: 24});
         await throwsA(Image.renderSVG(svg(nest(4)), {maxPixels: 24}), RangeError, 'nested layers over 4 * maxPixels');
