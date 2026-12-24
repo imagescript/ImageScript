@@ -54,7 +54,8 @@ jobs:
         node-version: 24.x
         registry-url: https://registry.npmjs.org
 
-    - run: npm install
+    # the versions of package-lock.json, and none of their install scripts: this job may publish
+    - run: npm ci --ignore-scripts
     - run: node scripts/version.js "$VERSION"
       env:
         VERSION: ${{ needs.check.outputs.version }}
