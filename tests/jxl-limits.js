@@ -36,7 +36,8 @@ const repeat = (n, data) => Array(n).fill(data);
 (async () => {
     // frames larger than the image: layers, references
     await limited('a large crop', file(1, 1, frame(1, 1, {crop: [1500, 1500]})), {maxPixels: 1000});
-    await limited('a large reference', file(1, 1, frame(1, 1, {type: 2, crop: [1500, 1500]}), frame(1, 1)), {maxPixels: 1000});
+    const place = (ref, size) => ({flags: PATCHES, features: w => code(w, 10, [1, ref, size - 1, 0, 0, 2, 0, 0, 0, 0])});
+    await limited('a large reference', file(8, 8, frame(8, 8, {type: 2, crop: [1500, 1500]}), frame(8, 8, place(0, 8))), {maxPixels: 1000});
     await decodes('a crop within the limit', file(1, 1, frame(1, 1, {crop: [300, 300]})), {maxPixels: 90000});
     await decodes('a layer larger than the image, the limit being its size', file(64, 64, frame(64, 64, {crop: [80, 90]})), {maxPixels: 4096});
     await decodes('a large crop without a limit', file(1, 1, frame(1, 1, {crop: [300, 300]})), {maxPixels: Infinity});
@@ -48,14 +49,45 @@ const repeat = (n, data) => Array(n).fill(data);
     await decodes('256 extra channels within the limit', channels(256));
 
     // frames that aren't shown
-    const hidden = frame(256, 256, {last: false}), last = frame(256, 256);
+    // (each added to the one before)
+    const hidden = frame(256, 256, {last: false, blend: 1}), last = frame(256, 256, {blend: 1});
     await limited('hidden frames', file(256, 256, ...repeat(40, hidden), last), {maxPixels: 65536 * 20});
-    await limited('hidden frames of an animation', Buffer.concat([header(256, 256, {animation: true}), ...repeat(40, frame(256, 256, {last: false, animation: true})),
-        frame(256, 256, {animation: true, duration: 1})]), {maxPixels: 65536 * 20}, Animation);
+    await limited('hidden frames of an animation', Buffer.concat([header(256, 256, {animation: true}), ...repeat(40, frame(256, 256, {last: false, blend: 1, animation: true})),
+        frame(256, 256, {blend: 1, animation: true, duration: 1})]), {maxPixels: 65536 * 20}, Animation);
     await limited('tiny hidden frames', file(8, 8, ...repeat(1000, frame(8, 8, {last: false})), frame(8, 8)), {maxPixels: 100000});
     await limited('small layers of a large image', file(1000, 1000, ...repeat(100, frame(1000, 1000, {last: false, crop: [1, 1]})), frame(1000, 1000)), {maxPixels: 1e6});
-    await limited('filtered hidden frames', file(256, 256, ...repeat(40, frame(256, 256, {last: false, filters: true})), last), {maxPixels: 65536 * 60});
+    await limited('filtered hidden frames', file(256, 256, ...repeat(40, frame(256, 256, {last: false, blend: 1, filters: true})), last), {maxPixels: 65536 * 60});
     await decodes('10 layers, the limit being the image\'s size', file(256, 256, ...repeat(10, hidden), last), {maxPixels: 65536});
+
+    // (frames with data take less of the limit, up to twice the limit in all: animations without durations are like these)
+    const withData = (n, size) => file(256, 256, ...repeat(n, frame(256, 256, {last: false, blend: 1, global: w => modular(w).put(0, 8 * size)})), last);
+    await decodes('hidden frames with data', withData(40, 100), {maxPixels: 65536 * 20});
+    await limited('hidden frames with little data', withData(40, 10), {maxPixels: 65536 * 20});
+    await limited('many hidden frames with data', withData(100, 100), {maxPixels: 65536 * 20});
+
+    // frames that aren't shown and that nothing uses, like an animation's without a duration: not decoded
+    const filled = (value, options) => frame(256, 256, {last: false, writeTree: w => code(code(w, 6, 0), 1, value), ...options});
+    const pixels = async (name, frames, options) => createHash('sha1').update((await decodes(name, file(256, 256, ...frames), options)).bitmap).digest('hex');
+    const replaced = filled(200, {filters: true}), end = filled(20, {last: true});
+    if (await pixels('replaced frames', [...repeat(1000, replaced), end], {maxPixels: 65536 * 20}) !== await pixels('a frame', [end])) panic('replaced frames: other pixels');
+    await limited('many replaced frames', file(8, 8, ...repeat(1e5, frame(8, 8, {last: false})), frame(8, 8)));
+    // (used: blended onto, a few frames later, or by patches; not used: saved elsewhere, replaced by a reference frame)
+    const add = filled(20, {last: true, blend: 1, source: 2}), other = filled(90, {save: 1}), saved = filled(60, {save: 2}), reference = filled(60, {type: 2, save: 2});
+    const seen = await pixels('a blended frame', [saved, add]), alone = await pixels('a frame blended onto nothing', [add]);
+    if (seen === alone) panic('a blended frame: not seen');
+    if (await pixels('a frame blended onto later', [other, saved, other, other, add]) !== seen) panic('a frame blended onto later: other pixels');
+    if (await pixels('a replaced frame before a blended one', [filled(90, {save: 2}), other, saved, add]) !== seen) panic('a replaced frame before a blended one: other pixels');
+    if (await pixels('a frame saved elsewhere', [other, add]) !== alone) panic('a frame saved elsewhere: other pixels');
+    const patchedLast = filled(20, {last: true, ...place(2, 256)}), withPatch = await pixels('a patch', [reference, patchedLast]);
+    if (withPatch === await pixels('a frame', [end])) panic('a patch: not seen');
+    if (await pixels('a patch of a later frame', [filled(90, {type: 2, save: 2}), reference, other, patchedLast]) !== withPatch) panic('a patch of a later frame: other pixels');
+    await limited('frames that patches use', file(256, 256, ...repeat(40, Buffer.concat([reference, filled(20, {save: 2, ...place(2, 256)})])), end), {maxPixels: 65536 * 20});
+    // (as cjxl writes frames with text: each with patches of a small reference of its own)
+    const letters = [frame(256, 256, {type: 2, crop: [8, 8], save: 3}), filled(20, {filters: true, ...place(3, 8)})];
+    await decodes('replaced frames with patches', file(256, 256, ...repeat(100, Buffer.concat(letters)), end), {maxPixels: 65536 * 20});
+    // (the noise of a frame that isn't shown depends on how many there were before)
+    const noisy = filled(20, {save: 2, flags: NOISE, features: w => { for (let i = 0; i < 8; i++) w.put(300, 10); }});
+    if (await pixels('noise after replaced frames', [replaced, replaced, noisy, add]) !== '36529571c861dc7e70155a59a4e32f4f0edad9d9') panic('noise after replaced frames: other pixels');
 
     // shown frames larger than the image: their filters count too
     const shown = (width, height, n, options) => Buffer.concat([header(width, height, {animation: true}), ...repeat(n, frame(width, height, {animation: true, duration: 1, last: false, ...options}))]);
@@ -87,28 +119,25 @@ const repeat = (n, data) => Array(n).fill(data);
         if (got !== hash) panic(`${name} of ${width}x${height}: other pixels (${got})`);
     }
 
-    // what these steps take, compared to frames of as many pixels: upsampling what's flat, filtering a row
-    // (coverage slows them down differently)
-    if (!process.env.NODE_V8_COVERAGE) {
-        const fastest = async data => {
-            let best = Infinity;
-            for (let i = 0; i < 4; i++) {
-                const start = performance.now();
-                await Image.decode(data, {threads: 1});
-                best = Math.min(best, performance.now() - start);
-            }
-            return best;
-        };
-        const ratio = async (name, data, other, most) => {
-            const r = await fastest(data) / await fastest(other);
-            if (process.env.JXL_LIMITS_TIMES) console.log(name, 'takes', r.toFixed(2), 'times as long');
-            if (r > most) panic(`${name}: took ${r.toFixed(1)} times as long`);
-        };
-        await ratio('upsampling', file(1024, 1024, frame(1024, 1024, {upsampling: 3})), file(1024, 1024, frame(1024, 1024)), 4);
-        // (a tree of one leaf that predicts the sample to the left)
-        const ramp = (width, height) => file(width, height, frame(width, height, {filters: true, writeTree: w => code(code(w, 6, [0, 0, 1, 0, 0, 0]), 1, 2)}));
-        await ratio('filtering a row', ramp(2 ** 17, 1), ramp(512, 256), 3.5);
-    }
+    // work these steps save: none of upsampling's kernels (which are NaN here) for what's flat, no differences for the
+    // filter there, and few more for a row than for a square of as many pixels
+    const {upsample} = await import('../dist/codecs/jxl/upsample.js'), {epf} = await import('../dist/codecs/jxl/filters.js');
+    const flat = upsample(new Float32Array(64).fill(0.5), 8, 8, 8, {up8: Array(210).fill(NaN)}, 64, 64);
+    if (!flat.every(v => v === 0.5)) panic('upsampling: kernels for a flat image');
+    const differences = (width, height, value) => {
+        const plane = Float32Array.from({length: width * height}, (_, i) => value(i)), {abs} = Math;
+        let n = 0;
+        Math.abs = v => { n++; return abs(v); };
+        try {
+            epf([plane, plane, plane], width, height, {iters: 3, channelScale: [40, 5, 3.5], pass0SigmaScale: 0.9, pass2SigmaScale: 6.5, borderSadMul: 2 / 3, sigmaForModular: 1}, null, 0);
+        } finally {
+            Math.abs = abs;
+        }
+        return n;
+    };
+    if (differences(300, 200, () => 0.5)) panic('filters: differences of a flat image');
+    const row = differences(2 ** 14, 1, i => i % 7), square = differences(128, 128, i => i % 7);
+    if (!square || row > 3.5 * square) panic(`filtering a row: ${row} differences, ${square} for a square`);
 
     // splines: long ones outside the frame, wide ones, many
     const splines = (n, points, delta, coefficient, start, bits = 0) => w => {
@@ -149,7 +178,7 @@ const repeat = (n, data) => Array(n).fill(data);
     if (Date.now() - start > 10000 * slack) panic('info: a large ICC profile took too long');
 
     // tables of VarDCT frames of a single block: coefficient orders, dequantization matrices
-    const block = hf => frame(8, 8, {vardct: true, last: false, hf: w => code(hf(w), 7425, 0)});
+    const block = hf => frame(8, 8, {vardct: true, last: false, blend: 1, hf: w => code(hf(w), 7425, 0)});
     await limited('coefficient orders', file(8, 8, ...repeat(60, block(w => code(w.bool(1).u32(3, 1 << 11, 13), 8, 32000))), frame(8, 8)));
     await limited('dequantization matrices', file(8, 8, ...repeat(60, block(w => {
         w.bool(0);

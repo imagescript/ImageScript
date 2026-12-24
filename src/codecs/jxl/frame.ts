@@ -106,8 +106,13 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     const image = state.image;
     const f = frameHeader(r, image);
     const t = toc(r, f);
-    // (before anything of the frame's size is allocated)
     const work = state.work;
+    if (t.end <= d.length && unused(d, t.end, f, image, work)) {
+        state.budget.skip();
+        state.invisible++;
+        return { header: f, canvas: null, end: t.end };
+    }
+    // (before anything of the frame's size is allocated)
     state.budget.take(f, Math.min(t.end, d.length) - at, work);
     const sections = new Sections(d, t);
     // (the index among the visible frames, and the invisible ones since, seed the noise)
@@ -208,6 +213,31 @@ export async function decodeFrame(d: Uint8Array, r: BitReader, state: DecoderSta
     // (scaled down, there is none: it averages out)
     if (lf.noise && numColor === 3 && scale === 1) renderNoise(planes, lf.noise, f.groupDim, state.visible, state.invisible, baseX, baseB);
     return { ...await render(planes, f, state, pool), end: t.end };
+}
+
+/**
+ * Whether a frame isn't shown and none of those after it (from at on) uses it: they neither blend onto it nor take patches
+ * from it before another one is saved in its place, like an animation's frames that last no time and are replaced by the
+ * next one. (Each frame is looked at for up to 4 others, as many as can be saved at a time)
+ */
+function unused(d: Uint8Array, at: number, f: FrameHeader, image: ImageHeader, work: WorkBudget): boolean {
+    if (f.isLast || f.duration !== 0 || f.type === FRAME_LF) return false;
+    const saved = f.saveAsReference;
+    try {
+        while (at < d.length) {
+            const r = new BitReader(d, at), next = frameHeader(r, image), t = toc(r, next);
+            const normal = next.type === FRAME_REGULAR || next.type === FRAME_SKIP_PROGRESSIVE;
+            if (normal && !fullReplace(next) && [next.blending, ...next.ecBlending].some(b => b.source === saved)) return false;
+            // (the patches are the first of a frame's data)
+            if (next.flags & FLAG_PATCHES && readPatches(new Sections(d, t).get(0), image.extraChannels, next.width, next.height, work).some(p => p.ref === saved)) return false;
+            if (next.isLast || (referenced(next) && next.saveAsReference === saved)) return true;
+            at = t.end;
+        }
+    } catch {
+        // (a damaged frame: decoding gets there)
+        return false;
+    }
+    return true;
 }
 
 /** Whether a frame can be decoded scaled down: a single one, replacing everything, and lossy (VarDCT) */
@@ -598,6 +628,9 @@ function floatSample(v: number, bits: number, expBits: number): number {
 // whether a frame can be saved as a reference
 const referenced = (f: FrameHeader): boolean => !f.isLast && (f.duration === 0 || f.saveAsReference !== 0) && f.type !== FRAME_LF;
 
+// whether a frame replaces the whole canvas
+const fullReplace = (f: FrameHeader): boolean => !f.haveCrop && f.blending.mode === BLEND_REPLACE && f.ecBlending.every(b => b.mode === BLEND_REPLACE);
+
 // whether only toRGBA uses the planes of a frame (if of the image's size): shown as it is, replacing all, not
 // referenced; with straight alpha only
 const shownAsIs = (f: FrameHeader, image: ImageHeader): boolean => (f.type === FRAME_REGULAR || f.type === FRAME_SKIP_PROGRESSIVE) && !f.haveCrop
@@ -649,8 +682,7 @@ const blending = (b: FrameHeader['blending']): Blending => ({ mode: PB_MODES[b.m
 function blend(p: Planes, f: FrameHeader, state: DecoderState): Planes {
     const image = state.image, W = Math.ceil(image.width / state.scale), H = Math.ceil(image.height / state.scale), numExtra = image.extraChannels.length;
     const n = p.channels.length, numColor = n - numExtra;
-    const fullReplace = !f.haveCrop && f.blending.mode === BLEND_REPLACE && f.ecBlending.every(b => b.mode === BLEND_REPLACE);
-    if (fullReplace && p.width === W && p.height === H) return p;
+    if (fullReplace(f) && p.width === W && p.height === H) return p;
     const source = (c: number): Planes | null => state.references[c < numColor ? f.blending.source : f.ecBlending[c - numColor].source];
     for (let c = 0; c < n; c++) if (state.referenceIsXYB[c < numColor ? f.blending.source : f.ecBlending[c - numColor].source] && source(c)) throw new Error('JPEG XL: blending onto an XYB reference');
     // the background: the sources

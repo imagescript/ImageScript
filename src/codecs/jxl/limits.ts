@@ -65,6 +65,13 @@ const CHANNELS_PER_PIXEL = 8;
 const PIXELS_PER_BYTE = 64;
 
 /**
+ * How many pixels (of filtering or not) each byte of the frames that aren't shown pays for besides, up to PAID_LIMITS times
+ * the pixel limit in all: animations without durations whose frames are blended onto each other have 20 to 80 pixels per
+ * byte, filtered up to 5 times, and more where little changes. PAID_FRAME is what a frame takes however many bytes it has
+ */
+const PAID_PER_BYTE = 768, PAID_LIMITS = 2, PAID_FRAME = 8 * FRAME_PIXELS;
+
+/**
  * How much longer the filters, noise and upsampling of a frame take than decoding an empty one (measured). Shown frames up
  * to the image's size aren't held to it, maxPixels bounds them: flat animations of cjxl at low quality have the same
  * filters and thousands of pixels per byte
@@ -85,6 +92,8 @@ export class FrameBudget {
      * image's size, still 16 layers of it (up to 64 megapixels), or 64 tiny ones
      */
     private hidden: number;
+    /** the pixels that bytes can still pay for */
+    private payable: number;
 
     constructor(private readonly image: ImageHeader, private readonly limit: number) {
         this.weight = 1 + Math.max(0, 3 + image.extraChannels.length - CHANNELS_PER_PIXEL);
@@ -93,6 +102,7 @@ export class FrameBudget {
         if (!(this.canvas <= limit)) this.fail(image.width, image.height);
         this.largest = Math.max(limit, 2 * this.canvas);
         this.hidden = Math.max(Math.min(limit, Math.max(64 * this.canvas, 2 ** 26)), Math.min(16 * this.canvas, 2 ** 26), 64 * FRAME_PIXELS);
+        this.payable = PAID_LIMITS * limit;
     }
 
     private fail(width: number, height: number): never {
@@ -109,8 +119,26 @@ export class FrameBudget {
         const shown = normal && (f.isLast || f.duration !== 0);
         const counted = shown ? Math.max(0, pixels - this.canvas) : Math.max(pixels, FRAME_PIXELS);
         // (filters take up to 10 times as long as empty frames: they count for frames with too little data to be images)
-        this.hidden -= counted + Math.max(0, filterCost(f) * Math.min(counted, pixels) - PIXELS_PER_BYTE * bytes) + (!shown && normal && f.haveCrop ? this.canvas / 4 : 0);
-        if (!(this.hidden >= 0)) throw new LimitError(`Image too large: the frames that aren't shown, or are larger than the image, exceed the limit of 64 times the image's or ${this.limit} pixels (the decode options' maxPixels)`);
+        const taken = counted + Math.max(0, filterCost(f) * Math.min(counted, pixels) - PIXELS_PER_BYTE * bytes) + (!shown && normal && f.haveCrop ? this.canvas / 4 : 0);
+        this.hidden -= shown ? taken : this.unpaid(taken, bytes);
+        this.check();
         work.allow(w * h * (3 + this.image.extraChannels.length), bytes, shown);
+    }
+
+    /** What is left of the pixels a frame takes after those its bytes pay for */
+    private unpaid(taken: number, bytes: number): number {
+        const paid = Math.max(0, Math.min(taken - PAID_FRAME, PAID_PER_BYTE * bytes, this.payable));
+        this.payable -= paid;
+        return taken - paid;
+    }
+
+    /** Counts a frame that isn't decoded because nothing uses it: only its headers are read */
+    skip(): void {
+        this.hidden -= FRAME_PIXELS;
+        this.check();
+    }
+
+    private check(): void {
+        if (!(this.hidden >= 0)) throw new LimitError(`Image too large: the frames that aren't shown, or are larger than the image, exceed the limit of 64 times the image's or ${this.limit} pixels (the decode options' maxPixels)`);
     }
 }
