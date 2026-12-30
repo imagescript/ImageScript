@@ -13,8 +13,8 @@
     "@silvia-odwyer/photon-node": "0.3.4",
     "image-js": "1.7.1",
     "imagescript": "4.5.1",
-    "jimp": "2.3.1",
-    "purejsimage": "0.29.0",
+    "jimp": "2.4.0",
+    "purejsimage": "0.33.0",
     "sharp": "0.35.6",
     "tinybench": "6.2.6"
   }
