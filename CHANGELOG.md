@@ -1,5 +1,37 @@
 # Changelog
 
+## 4.6.0
+
+### New
+
+- SVG style sheets support custom properties (`var()` with fallbacks), `@media` (the image's size and orientation, media types, light colors) and the selectors `:root`, `:empty`, `:not()`, `:is()`, `:where()` and the `:nth-child()` and `:nth-of-type()` families
+
+### Fixes
+
+- JPEG XL animations with many frames of no duration decode again, as `cjxl` makes them from GIFs with delays of 0: they threw a `LimitError` since 4.5.0. Frames that are never seen are skipped
+- Lossy `encodeJXL` keeps colors that alternate at every pixel, which were blurred into one
+- AVIFs whose crop isn't on whole pixels decode, with the crop rounded to them, instead of throwing. `ImageType.info` gives the size of the decoded image for them, and throws for an invalid crop
+- SVG elements whose `filter`, `clip-path` or `mask` refers to an element of another kind, or to a missing filter, are drawn instead of left out, like in browsers
+- A `<switch>` with a `foreignObject` in an SVG draws its fallback, such as the labels of draw.io diagrams
+- `pathLength` scales the dashes of strokes in SVGs, as donut charts use it
+- Some SVGs that threw a `LimitError` render, such as 200 small elements that share a mask of the image's size: the limits count the pixels that layers, masks and clip paths really take
+- PNGs that give their color space in a cICP chunk or by their gamma (gAMA, cHRM) are converted to sRGB when decoded, like in browsers: linear and Display P3 PNGs without an ICC profile came out in the wrong colors, and were saved that way. `applyColorProfile: false` keeps the stored values
+- `resize` with `mode: 'bicubic'` keeps the colors at the edges of transparent areas, where opaque pixels came out up to about 10% too bright
+- `encodePNG` and `encodeAPNG` with `colors` keep an entry for opaque pixels when most pixels are translucent, and use all the entries: images with few or similar colors got only a part of them, and lost colors that would have fit
+- `recolor(image)` works when both images are views of the same memory
+- Hinted TrueType glyphs match FreeType 2.15, and no longer depend on the glyphs rendered before them. Small text can change by a few edge pixels, dots on letters by up to 2 pixels in some fonts, and some ligatures are no longer far too wide (`ĳ` in DejaVu Serif)
+
+### Performance
+
+- SVGs with many small groups that have opacity, blend modes, clip paths or masks, and with many symbols or markers, render several times faster and with less memory: their layers are as large as what is painted in them, not as the image (200 masked elements at 1920x1080: 3.4 to 0.2 s). The pixels are unchanged
+- SVGs with much text render 15 to 30% faster. The pixels are unchanged
+- Lossy `encodeJXL` makes much smaller files of screenshots, by about 35% at the same visual quality: repeated text and symbols are stored once at the default effort too, and the block types for sharp edges are chosen, which almost never happened before. They take 8 to 18% more CPU time. Photos are about as large as before at the same visual quality, and up to 5% larger at the same `quality`
+- `encodeAVIF` with `effort: 0` makes smaller files at the same quality, by about 5% for photos and 15% for graphics, and takes 10 to 20% less CPU time for most images
+- `encodeAVIF` takes 8 to 25% less CPU time at the default effort and about 7% less at `effort: 2`. The files are unchanged
+- Lossless `encodeWebP` takes about 20% less CPU time for photos and about 15% less for large graphics at the default effort, and makes smaller files of some pages and graphics (a page with text 47%, on average 1 to 2%): it compares ways to code the image on parts of it, instead of only estimating them. Files of photos are about as large as before
+- Lossy WebPs decode 10 to 20% faster. The pixels are unchanged
+- JPEG XLs with upsampled frames decode faster, above all flat ones, and very wide ones take much less memory. The pixels are unchanged
+
 ## 4.5.1
 
 ### Performance
