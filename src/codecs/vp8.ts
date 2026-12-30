@@ -949,65 +949,63 @@ function predictSubblock(mode: number, edge: Uint8Array, L: Uint8Array, p: Uint8
 
 const s8 = (v: number): number => v < -128 ? -128 : v > 127 ? 127 : v;
 
-// common_adjust: moves p0 and q0 closer; returns the filter value a
-function commonAdjust(p: Uint8Array, i: number, step: number, outerTaps: boolean): number {
-    const p1 = p[i - 2 * step] - 128, p0 = p[i - step] - 128, q0 = p[i] - 128, q1 = p[i + step] - 128;
-    let a = s8((outerTaps ? s8(p1 - q1) : 0) + 3 * (q0 - p0));
-    const b = s8(a + 3) >> 3;
-    a = s8(a + 4) >> 3;
-    p[i] = s8(q0 - a) + 128;
-    p[i - step] = s8(p0 + b) + 128;
-    return a;
+// common_adjust with the outer taps: moves p0 and q0 closer
+function commonAdjust(p: Uint8ClampedArray, i: number, step: number): void {
+    const p0 = p[i - step], q0 = p[i], a = s8(s8(p[i - 2 * step] - p[i + step]) + 3 * (q0 - p0));
+    p[i] = q0 - (s8(a + 4) >> 3);
+    p[i - step] = p0 + (s8(a + 3) >> 3);
 }
 
-const edgeOk = (p: Uint8Array, i: number, step: number, limit: number): boolean =>
+const edgeOk = (p: Uint8ClampedArray, i: number, step: number, limit: number): boolean =>
     Math.abs(p[i - step] - p[i]) * 2 + (Math.abs(p[i - 2 * step] - p[i + step]) >> 1) <= limit;
 
 /**
  * Filters the segments across an edge: `count` positions starting at i, each `along` apart, pixels `step` apart
+ * (p is clamped: it limits the filtered values like the signed ones of the RFC)
  */
-function filterEdge(p: Uint8Array, i: number, along: number, step: number, count: number, macroblock: boolean, edgeLimit: number, interior: number, hevThreshold: number): void {
-    for (let k = 0; k < count; k++, i += along) {
-        const p3 = p[i - 4 * step], p2 = p[i - 3 * step], p1 = p[i - 2 * step], p0 = p[i - step];
-        const q0 = p[i], q1 = p[i + step], q2 = p[i + 2 * step], q3 = p[i + 3 * step];
-
+function filterEdge(p: Uint8ClampedArray, i: number, along: number, step: number, count: number, macroblock: boolean, edgeLimit: number, interior: number, hevThreshold: number): void {
+    const step2 = 2 * step, step3 = 3 * step, step4 = 4 * step;
+    for (const end = i + count * along; i < end; i += along) {
+        const p1 = p[i - step2], p0 = p[i - step], q0 = p[i], q1 = p[i + step];
         // filter_yes: edge difference and interior differences within their limits
-        if (Math.abs(p0 - q0) * 2 + (Math.abs(p1 - q1) >> 1) > edgeLimit
-            || Math.abs(p3 - p2) > interior || Math.abs(p2 - p1) > interior || Math.abs(p1 - p0) > interior
-            || Math.abs(q3 - q2) > interior || Math.abs(q2 - q1) > interior || Math.abs(q1 - q0) > interior) continue;
+        if (Math.abs(p0 - q0) * 2 + (Math.abs(p1 - q1) >> 1) > edgeLimit) continue;
+        const dp = Math.abs(p1 - p0), dq = Math.abs(q1 - q0);
+        if (dp > interior || dq > interior) continue;
+        const p2 = p[i - step3], q2 = p[i + step2];
+        if (Math.abs(p2 - p1) > interior || Math.abs(q2 - q1) > interior || Math.abs(p[i - step4] - p2) > interior || Math.abs(p[i + step3] - q2) > interior) continue;
 
-        const hev = Math.abs(p1 - p0) > hevThreshold || Math.abs(q1 - q0) > hevThreshold;
-        if (macroblock) {
-            if (hev) {
-                commonAdjust(p, i, step, true);
-                continue;
-            }
-            const w = s8(s8(p1 - q1) + 3 * (q0 - p0));
-            let a = s8(27 * w + 63 >> 7);
-            p[i] = s8(q0 - 128 - a) + 128;
-            p[i - step] = s8(p0 - 128 + a) + 128;
-            a = s8(18 * w + 63 >> 7);
-            p[i + step] = s8(q1 - 128 - a) + 128;
-            p[i - 2 * step] = s8(p1 - 128 + a) + 128;
-            a = s8(9 * w + 63 >> 7);
-            p[i + 2 * step] = s8(q2 - 128 - a) + 128;
-            p[i - 3 * step] = s8(p2 - 128 + a) + 128;
-        } else {
-            const a = commonAdjust(p, i, step, hev) + 1 >> 1;
+        const hev = dp > hevThreshold || dq > hevThreshold;
+        if (hev || !macroblock) {
+            const w = s8((hev ? s8(p1 - q1) : 0) + 3 * (q0 - p0));
+            const f = (w > 123 ? 127 : w + 4) >> 3;
+            p[i] = q0 - f;
+            p[i - step] = p0 + ((w > 124 ? 127 : w + 3) >> 3);
             if (!hev) {
-                p[i + step] = s8(q1 - 128 - a) + 128;
-                p[i - 2 * step] = s8(p1 - 128 + a) + 128;
+                const a = f + 1 >> 1;
+                p[i + step] = q1 - a;
+                p[i - step2] = p1 + a;
             }
+        } else {
+            // (|w| is at most 128: none of the steps exceeds 8 bits)
+            const w = s8(s8(p1 - q1) + 3 * (q0 - p0));
+            const a = 27 * w + 63 >> 7, b = 18 * w + 63 >> 7, c = 9 * w + 63 >> 7;
+            p[i] = q0 - a;
+            p[i - step] = p0 + a;
+            p[i + step] = q1 - b;
+            p[i - step2] = p1 + b;
+            p[i + step2] = q2 - c;
+            p[i - step3] = p2 + c;
         }
     }
 }
 
-function filterEdgeSimple(p: Uint8Array, i: number, along: number, step: number, count: number, limit: number): void {
+function filterEdgeSimple(p: Uint8ClampedArray, i: number, along: number, step: number, count: number, limit: number): void {
     for (let k = 0; k < count; k++, i += along)
-        if (edgeOk(p, i, step, limit)) commonAdjust(p, i, step, true);
+        if (edgeOk(p, i, step, limit)) commonAdjust(p, i, step);
 }
 
-function loopFilter(h: Header, Y: Uint8Array, U: Uint8Array, V: Uint8Array, ys: number, cs: number, mbw: number, mbh: number, segments: Uint8Array, inner: Uint8Array, bpred: Uint8Array): void {
+function loopFilter(h: Header, luma: Uint8Array, u: Uint8Array, v: Uint8Array, ys: number, cs: number, mbw: number, mbh: number, segments: Uint8Array, inner: Uint8Array, bpred: Uint8Array): void {
+    const [Y, U, V] = [luma, u, v].map(p => new Uint8ClampedArray(p.buffer, p.byteOffset, p.length));
     for (let mby = 0; mby < mbh; mby++)
         for (let mbx = 0; mbx < mbw; mbx++) {
             const mb = mby * mbw + mbx;
@@ -1072,11 +1070,11 @@ function loopFilter(h: Header, Y: Uint8Array, U: Uint8Array, V: Uint8Array, ys: 
 const multHi = (v: number, coeff: number): number => v * coeff >> 8;
 const clip8 = (v: number): number => (v & ~16383) === 0 ? v >> 6 : v < 0 ? 0 : 255;
 
-// a pixel as a 32-bit word (little endian: red is the low byte)
-function yuvToWord(y: number, u: number, v: number): number {
-    const yy = multHi(y, 19077);
-    return (clip8(yy + multHi(v, 26149) - 14234) | clip8(yy - multHi(u, 6419) - multHi(v, 13320) + 8708) << 8
-        | clip8(yy + multHi(u, 33050) - 17685) << 16 | 0xff000000) >>> 0;
+// a pixel as a 32-bit word (little endian: red is the low byte), of chroma as u | v << 16
+function yuvToWord(y: number, uv: number): number {
+    const yy = multHi(y, 19077), u = uv & 255, v = uv >> 16 & 255;
+    return clip8(yy + multHi(v, 26149) - 14234) | clip8(yy - multHi(u, 6419) - multHi(v, 13320) + 8708) << 8
+        | clip8(yy + multHi(u, 33050) - 17685) << 16 | 0xff000000;
 }
 
 /**
@@ -1113,30 +1111,32 @@ function toRGBA(Y: Uint8Array, U: Uint8Array, V: Uint8Array, ys: number, cs: num
 }
 
 // one pair of rows: top is nearer to the chroma row "top", bottom nearer to "current" (no bottom row if -1)
+// U and V are interpolated together, as the halves of a word: their sums stay below 16 bits, and what a shift moves from
+// V's half to U's is above the 8 bits that are used
 function upsamplePair(Y: Uint8Array, U: Uint8Array, V: Uint8Array, topY: number, bottomY: number, topC: number, curC: number, out: Uint32Array, topOut: number, bottomOut: number, width: number): void {
-    let tlu = U[topC], tlv = V[topC], lu = U[curC], lv = V[curC];
-    out[topOut] = yuvToWord(Y[topY], 3 * tlu + lu + 2 >> 2, 3 * tlv + lv + 2 >> 2);
-    if (bottomY >= 0) out[bottomOut] = yuvToWord(Y[bottomY], 3 * lu + tlu + 2 >> 2, 3 * lv + tlv + 2 >> 2);
+    let tl = U[topC] | V[topC] << 16, l = U[curC] | V[curC] << 16;
+    out[topOut] = yuvToWord(Y[topY], 3 * tl + l + 0x20002 >> 2);
+    if (bottomY >= 0) out[bottomOut] = yuvToWord(Y[bottomY], 3 * l + tl + 0x20002 >> 2);
 
     const pairs = width - 1 >> 1;
     for (let x = 1; x <= pairs; x++) {
-        const tu = U[topC + x], tv = V[topC + x], u = U[curC + x], v = V[curC + x];
-        const avgU = tlu + tu + lu + u + 8, avgV = tlv + tv + lv + v + 8;
-        const d12u = avgU + 2 * (tu + lu) >> 3, d03u = avgU + 2 * (tlu + u) >> 3;
-        const d12v = avgV + 2 * (tv + lv) >> 3, d03v = avgV + 2 * (tlv + v) >> 3;
-
-        out[topOut + 2 * x - 1] = yuvToWord(Y[topY + 2 * x - 1], d12u + tlu >> 1, d12v + tlv >> 1);
-        out[topOut + 2 * x] = yuvToWord(Y[topY + 2 * x], d03u + tu >> 1, d03v + tv >> 1);
+        const t = U[topC + x] | V[topC + x] << 16, c = U[curC + x] | V[curC + x] << 16;
+        const sum = tl + t + l + c + 0x80008;
+        const d12 = (sum + 2 * (t + l) >> 3) & 0x1fff1fff, d03 = (sum + 2 * (tl + c) >> 3) & 0x1fff1fff;
+        const i = 2 * x - 1;
+        out[topOut + i] = yuvToWord(Y[topY + i], d12 + tl >> 1);
+        out[topOut + i + 1] = yuvToWord(Y[topY + i + 1], d03 + t >> 1);
         if (bottomY >= 0) {
-            out[bottomOut + 2 * x - 1] = yuvToWord(Y[bottomY + 2 * x - 1], d03u + lu >> 1, d03v + lv >> 1);
-            out[bottomOut + 2 * x] = yuvToWord(Y[bottomY + 2 * x], d12u + u >> 1, d12v + v >> 1);
+            out[bottomOut + i] = yuvToWord(Y[bottomY + i], d03 + l >> 1);
+            out[bottomOut + i + 1] = yuvToWord(Y[bottomY + i + 1], d12 + c >> 1);
         }
-        tlu = tu; tlv = tv; lu = u; lv = v;
+        tl = t;
+        l = c;
     }
 
     if (!(width & 1)) {
         const x = width - 1;
-        out[topOut + x] = yuvToWord(Y[topY + x], 3 * tlu + lu + 2 >> 2, 3 * tlv + lv + 2 >> 2);
-        if (bottomY >= 0) out[bottomOut + x] = yuvToWord(Y[bottomY + x], 3 * lu + tlu + 2 >> 2, 3 * lv + tlv + 2 >> 2);
+        out[topOut + x] = yuvToWord(Y[topY + x], 3 * tl + l + 0x20002 >> 2);
+        if (bottomY >= 0) out[bottomOut + x] = yuvToWord(Y[bottomY + x], 3 * l + tl + 0x20002 >> 2);
     }
 }
