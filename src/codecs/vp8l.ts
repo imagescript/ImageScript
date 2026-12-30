@@ -938,6 +938,8 @@ export interface Tuning {
     colorTransform: boolean;
     /** whether the transforms are picked by estimated entropy (else subtract green and predict) */
     analyze: boolean;
+    /** whether the closest choices of transforms are compared on a few bands of the image (see chooseTransforms) */
+    compare: boolean;
     /** the predictor modes tried per block */
     modes: number[];
     /** whether images with 17-256 colors are also tried predicted instead of with a palette */
@@ -952,9 +954,9 @@ const ALL_MODES = Array.from({ length: 14 }, (_, i) => i);
  * color transform, no palette-or-predicted comparison), 2 everything
  */
 export const TUNING: Tuning[] = [
-    { chain: 4, predictedChain: 0, lazy: false, cacheSearch: false, groups: false, colorTransform: false, analyze: true, modes: [1, 2, 11], tryPredicted: false },
-    { chain: 8, nearOnly: true, lazy: true, cacheSearch: true, groups: true, colorTransform: false, analyze: true, modes: ALL_MODES, tryPredicted: false },
-    { chain: 24, nearOnly: true, lazy: true, cacheSearch: true, groups: true, colorTransform: true, analyze: true, modes: ALL_MODES, tryPredicted: true },
+    { chain: 4, predictedChain: 0, lazy: false, cacheSearch: false, groups: false, colorTransform: false, analyze: true, compare: false, modes: [1, 2, 11], tryPredicted: false },
+    { chain: 8, nearOnly: true, lazy: true, cacheSearch: true, groups: true, colorTransform: false, analyze: true, compare: false, modes: ALL_MODES, tryPredicted: false },
+    { chain: 24, nearOnly: true, lazy: true, cacheSearch: true, groups: true, colorTransform: true, analyze: true, compare: true, modes: ALL_MODES, tryPredicted: true },
 ];
 
 /**
@@ -977,12 +979,14 @@ function tokenize(pixels: Uint32Array, width: number, tuning: Tuning = TUNING[2]
     // distances are coded with at most 20 bits (minus the 120 short codes)
     const HASH_BITS = 15, CHAIN = tuning.chain, MAX_LENGTH = 4096, MIN_LENGTH = 3, WINDOW = (1 << 20) - 120;
     const head = new Int32Array(1 << HASH_BITS).fill(-1);
-    const chain = new Int32Array(n);
+    // (neither if only the pixels to the left and above are looked at)
+    const chain = new Int32Array(CHAIN ? n : 0);
     // hashes of the pixel pairs starting at every index (but the last)
-    const hashes = new Int32Array(n);
-    for (let i = 0; i + 1 < n; i++) hashes[i] = Math.imul(Math.imul(pixels[i], 0x1e35a7bd) ^ pixels[i + 1], 0x9e3779b1) >>> 32 - HASH_BITS;
+    const hashes = new Int32Array(CHAIN ? n : 0);
+    if (CHAIN) for (let i = 0; i + 1 < n; i++) hashes[i] = Math.imul(Math.imul(pixels[i], 0x1e35a7bd) ^ pixels[i + 1], 0x9e3779b1) >>> 32 - HASH_BITS;
     let inserted = 0;
     const insertUpTo = (end: number): void => {
+        if (!CHAIN) return;
         for (; inserted < end && inserted + 1 < n; inserted++) {
             const h = hashes[inserted];
             chain[inserted] = head[h];
@@ -1010,7 +1014,7 @@ function tokenize(pixels: Uint32Array, width: number, tuning: Tuning = TUNING[2]
             const l = matchLength(i, i - width);
             if (l > bestLength) { bestLength = l; bestDistance = width; }
         }
-        if (i + 1 < n && bestLength < MAX_LENGTH) {
+        if (CHAIN && i + 1 < n && bestLength < MAX_LENGTH) {
             for (let j = head[hashes[i]], k = 0; j >= 0 && k < CHAIN && i - j <= WINDOW; j = chain[j], k++) {
                 // the chain goes from near to far: a candidate no closer than the best one only wins by being
                 // longer, which it can't be if it differs right after the best length
@@ -1098,36 +1102,41 @@ function histograms(stream: Stream, cacheBits: number): Int32Array[] {
 // every size in one pass (the lengths and distances are the same for each)
 function bestCacheBits(stream: Stream, pixels: Uint32Array): number {
     const { ops, values, count } = stream;
-    const caches = Array.from({ length: 11 }, (_, b) => new Uint32Array(1 << b));
-    const literals = Array.from({ length: 11 }, () => [0, 1, 2, 3].map(() => new Float64Array(256)));
-    const hits = Array.from({ length: 11 }, (_, b) => new Float64Array(1 << b));
-    for (let k = 0, i = 0; k < count; k++) {
+    // the caches and their hits: the one of b bits from index 2^b on
+    const caches = new Uint32Array(2048), hits = new Uint32Array(2048);
+    // the histograms (green, red, blue, alpha) of all literals, and of those that are hits in the cache of b bits
+    const all = new Uint32Array(1024), hitChannels = new Uint32Array(11 * 1024);
+    for (let k = 0, i = 0, last = 0, seen = false; k < count; k++) {
         if (ops[k] === Op.COPY) {
             for (const end = i + values[k]; i < end; i++) {
-                const p = pixels[i], h = Math.imul(p, 0x1e35a7bd);
-                for (let b = 1; b <= 10; b++) caches[b][h >>> 32 - b] = p;
+                const p = pixels[i];
+                // (the pixel before is in every cache)
+                if (seen && p === last) continue;
+                const h = Math.imul(p, 0x1e35a7bd);
+                for (let b = 1; b <= 10; b++) caches[(1 << b) + (h >>> 32 - b)] = p;
+                last = p;
+                seen = true;
             }
             continue;
         }
-        const p = pixels[i++], h = Math.imul(p, 0x1e35a7bd);
-        // (no cache: every literal is one)
-        const l0 = literals[0];
-        l0[0][p >> 8 & 255]++;
-        l0[1][p >> 16 & 255]++;
-        l0[2][p & 255]++;
-        l0[3][p >>> 24]++;
+        const p = pixels[i++], h = Math.imul(p, 0x1e35a7bd), green = p >> 8 & 255, red = 256 + (p >> 16 & 255), blue = 512 + (p & 255), alpha = 768 + (p >>> 24);
+        all[green]++;
+        all[red]++;
+        all[blue]++;
+        all[alpha]++;
         for (let b = 1; b <= 10; b++) {
-            const key = h >>> 32 - b, cache = caches[b];
-            if (cache[key] === p) hits[b][key]++;
-            else {
-                const l = literals[b];
-                l[0][p >> 8 & 255]++;
-                l[1][p >> 16 & 255]++;
-                l[2][p & 255]++;
-                l[3][p >>> 24]++;
-                cache[key] = p;
-            }
+            const key = (1 << b) + (h >>> 32 - b);
+            if (caches[key] === p) {
+                const o = b * 1024;
+                hits[key]++;
+                hitChannels[o + green]++;
+                hitChannels[o + red]++;
+                hitChannels[o + blue]++;
+                hitChannels[o + alpha]++;
+            } else caches[key] = p;
         }
+        last = p;
+        seen = true;
     }
     // (the green code also has the lengths: the same for each size, left out)
     const bitsOf = (h: ArrayLike<number>, total: number): number => {
@@ -1137,16 +1146,17 @@ function bestCacheBits(stream: Stream, pixels: Uint32Array): number {
     };
     let best = 0, bestBits = Infinity;
     for (let b = 0; b <= 10; b++) {
-        const l = literals[b];
+        const left = all.map((v, i) => v - hitChannels[b * 1024 + i]), l = [0, 256, 512, 768].map(o => left.subarray(o, o + 256));
+        const own = hits.subarray(1 << b, 2 << b);
         let n = 0;
         for (let i = 0; i < 256; i++) n += l[0][i];
         let hitCount = 0;
-        for (let i = 0; i < hits[b].length; i++) hitCount += hits[b][i];
+        for (let i = 0; b && i < own.length; i++) hitCount += own[i];
         const green = n + hitCount;
         let bits = bitsOf(l[1], n) + bitsOf(l[2], n) + bitsOf(l[3], n);
         // (green: the literals' and the hits' symbols share a code)
         for (let i = 0; i < 256; i++) if (l[0][i]) bits += 5 - l[0][i] * Math.log2(l[0][i] / green);
-        if (b) for (let i = 0; i < hits[b].length; i++) if (hits[b][i]) bits += 5 - hits[b][i] * Math.log2(hits[b][i] / green);
+        if (b) for (let i = 0; i < own.length; i++) if (own[i]) bits += 5 - own[i] * Math.log2(own[i] / green);
         if (bits < bestBits) {
             bestBits = bits;
             best = b;
@@ -1191,6 +1201,26 @@ function tokenSymbols(stream: Stream, k: number, out: Int32Array): void {
     } else out[0] = NUM_LITERAL_CODES + NUM_LENGTH_CODES + v;
 }
 
+/** Pairs of numbers, appended one after the other */
+class NumberList {
+    length = 0;
+    private data = new Float64Array(1 << 16);
+
+    push(a: number, b: number): void {
+        if (this.length + 2 > this.data.length) {
+            const larger = new Float64Array(this.data.length * 2);
+            larger.set(this.data);
+            this.data = larger;
+        }
+        this.data[this.length++] = a;
+        this.data[this.length++] = b;
+    }
+
+    values(): Float64Array {
+        return this.data.subarray(0, this.length);
+    }
+}
+
 /**
  * The prefix groups of an image's blocks (2^bits pixels square), clustered by their symbols (k-means by the bits the
  * clusters' codes would take, from the blocks farthest apart); [groups of the blocks, their histograms], or null if a
@@ -1201,35 +1231,45 @@ async function prefixGroups(stream: Stream, width: number, height: number, cache
     const greenSize = NUM_LITERAL_CODES + NUM_LENGTH_CODES + (cacheBits ? 1 << cacheBits : 0);
     const sizes = [greenSize, 256, 256, 256, NUM_DISTANCE_CODES], offsets = [0, greenSize, greenSize + 256, greenSize + 512, greenSize + 768];
     const total = greenSize + 768 + NUM_DISTANCE_CODES;
-    // each block's histogram (sparse: symbol, count; of green, red, blue, alpha, distances one after the other): the
-    // symbols keyed by block and sorted
-    const syms = new Int32Array(5), keys: number[] = [];
-    for (let k = 0, i = 0; k < stream.count; k++) {
-        const x = i % width, y = (i / width) | 0, blk = (y >> bits) * bw + (x >> bits);
-        tokenSymbols(stream, k, syms);
-        for (let c = 0; c < 5; c++) if (syms[c] >= 0) keys.push(blk * total + offsets[c] + syms[c]);
-        i += stream.ops[k] === Op.COPY ? stream.values[k] : 1;
-    }
-    const sorted = Int32Array.from(keys).sort();
-    const starts = new Int32Array(nb + 1), sparse: number[] = [];
-    let blk = 0;
-    for (let e = 0; e < sorted.length;) {
-        const key = sorted[e], b = Math.floor(key / total);
-        while (blk < b) starts[++blk] = sparse.length;
-        let n = 0;
-        while (e < sorted.length && sorted[e] === key) {
-            n++;
-            e++;
+    // each block's histogram (sparse: symbol, count; of green, red, blue, alpha, distances one after the other, by
+    // symbol), counted a row of blocks at a time
+    const syms = new Int32Array(5), starts = new Int32Array(nb + 1), sparse = new NumberList();
+    // (a block has at most 5 symbols per pixel)
+    const counts = new Uint32Array(bw * total), size = 5 << 2 * bits, touched = new Int32Array(bw * size), distinct = new Int32Array(bw);
+    let blockRow = 0;
+    const endRow = (): void => {
+        for (let b = 0; b < bw; b++) {
+            const symbols = touched.subarray(b * size, b * size + distinct[b]).sort(), o = b * total;
+            for (let e = 0; e < symbols.length; e++) {
+                sparse.push(symbols[e], counts[o + symbols[e]]);
+                counts[o + symbols[e]] = 0;
+            }
+            distinct[b] = 0;
+            starts[blockRow * bw + b + 1] = sparse.length;
         }
-        sparse.push(key - b * total, n);
+        blockRow++;
+    };
+    for (let k = 0, x = 0, y = 0; k < stream.count; k++) {
+        while (blockRow < y >> bits) endRow();
+        const b = x >> bits, o = b * total;
+        tokenSymbols(stream, k, syms);
+        for (let c = 0; c < 5; c++) {
+            if (syms[c] < 0) continue;
+            const s = offsets[c] + syms[c];
+            if (!counts[o + s]++) touched[b * size + distinct[b]++] = s;
+        }
+        x += stream.ops[k] === Op.COPY ? stream.values[k] : 1;
+        if (x >= width) {
+            y += x / width | 0;
+            x %= width;
+        }
     }
-    // (the last block with symbols and those after it end here)
-    while (blk < nb) starts[++blk] = sparse.length;
+    while (blockRow < bh) endRow();
     // (the blocks' histograms in shared memory, for threads)
     const array = <T>(Type: new (buffer: ArrayBufferLike) => T, bytes: number, length: number): T =>
         new Type(threads ? new SharedArrayBuffer(bytes * length) : new ArrayBuffer(bytes * length));
     const entries = array(Float64Array, 8, sparse.length);
-    entries.set(sparse);
+    entries.set(sparse.values());
     const sharedStarts = threads ? shared(starts) : starts;
     // the bits of a block coded with a cluster's (smoothed) probabilities
     const logs = (cl: Float64Array): Float64Array => {
@@ -1507,12 +1547,19 @@ function colorTransform(p: Uint32Array, width: number, height: number, bits: num
     // (an accumulated histogram's sum, its entries' v log v and logs, and the sum of the former)
     SLOG ??= Float64Array.from({ length: 65536 }, (_, v) => slog(v));
     const redSlogs = new Float64Array(256), blueSlogs = new Float64Array(256), redLogs = new Float64Array(256), blueLogs = new Float64Array(256);
-    const sums = (h: Uint32Array, slogs: Float64Array, logs: Float64Array): [number, number] => {
+    // (only computed again for the entries that changed since the last tile)
+    const redKnown = new Uint32Array(256), blueKnown = new Uint32Array(256);
+    const sums = (h: Uint32Array, known: Uint32Array, slogs: Float64Array, logs: Float64Array): [number, number] => {
         let total = 0, entropy = 0;
         for (let i = 0; i < 256; i++) {
-            total += h[i];
-            entropy += slogs[i] = slog(h[i]);
-            logs[i] = h[i] ? Math.log2(h[i]) : 0;
+            const v = h[i];
+            total += v;
+            if (v !== known[i]) {
+                logs[i] = Math.log2(v);
+                slogs[i] = v * logs[i];
+                known[i] = v;
+            }
+            entropy += slogs[i];
         }
         return [total, entropy];
     };
@@ -1535,7 +1582,7 @@ function colorTransform(p: Uint32Array, width: number, height: number, bits: num
                     blue[count] = v & 255;
                 }
             // (green to red: by halving steps from 32)
-            const [redSum, redSlog] = sums(accumulatedRed, redSlogs, redLogs);
+            const [redSum, redSlog] = sums(accumulatedRed, redKnown, redSlogs, redLogs);
             const redCost = (gtr: number): number => {
                 const m = s8(gtr);
                 let n = 0;
@@ -1559,7 +1606,7 @@ function colorTransform(p: Uint32Array, width: number, height: number, bits: num
                 }
             }
             // (green and red to blue: along the axes and diagonals)
-            const [blueSum, blueSlog] = sums(accumulatedBlue, blueSlogs, blueLogs);
+            const [blueSum, blueSlog] = sums(accumulatedBlue, blueKnown, blueSlogs, blueLogs);
             const blueCost = (gtb: number, rtb: number): number => {
                 const mg = s8(gtb), mr = s8(rtb);
                 let n = 0;
@@ -1611,17 +1658,21 @@ function colorTransform(p: Uint32Array, width: number, height: number, bits: num
 /**
  * libwebp's entropy analysis (AnalyzeEntropy): which of the pixels and their differences to the pixel left of them,
  * each with green subtracted from red and blue or not, take the fewest bits (the predictor with the cost of its
- * sub-image of 2^bits blocks); pixels repeating the left or upper one are left out, backward references take them
+ * sub-image of 2^bits blocks); pixels repeating the left or upper one are left out, backward references take them.
+ * Returns the bits of each choice (see Transforms) and the share of pixels left out
  */
-function analyze(argb: Uint32Array, width: number, height: number, bits: number): { predict: boolean, subtractGreen: boolean } {
+function analyze(argb: Uint32Array, width: number, height: number, bits: number): { bits: number[], repeated: number } {
     // the histograms: alpha, red, green, blue of the pixels (0-3) and of the differences (4-7), red and blue less green
     // of the pixels (8, 9) and of the differences (10, 11)
     const h = Array.from({ length: 12 }, () => new Uint32Array(256));
-    let prev = argb[0];
+    let prev = argb[0], repeated = 0;
     for (let i = 0; i < argb.length; i++) {
         const p = argb[i], d = subPixels(p, prev);
         prev = p;
-        if (d === 0 || (i >= width && p === argb[i - width])) continue;
+        if (d === 0 || (i >= width && p === argb[i - width])) {
+            repeated++;
+            continue;
+        }
         h[0][p >>> 24]++;
         h[1][p >> 16 & 255]++;
         h[2][p >> 8 & 255]++;
@@ -1644,12 +1695,80 @@ function analyze(argb: Uint32Array, width: number, height: number, bits: number)
         return sum;
     };
     const e = h.map(bitsOf), blocks = subSize(width, bits) * subSize(height, bits);
-    const entropy = [
+    return { bits: [
         e[0] + e[1] + e[2] + e[3], e[4] + e[5] + e[6] + e[7] + blocks * Math.log2(14),
         e[0] + e[8] + e[2] + e[9], e[4] + e[10] + e[6] + e[11] + blocks * Math.log2(24),
-    ];
-    const best = entropy.indexOf(Math.min(...entropy));
-    return { predict: best === 1 || best === 3, subtractGreen: best >= 2 };
+    ], repeated: repeated / argb.length };
+}
+
+// the choices of transforms: bit 0 the predictor (and the color transform after it), bit 1 subtracting green
+const PREDICT = 1, SUBTRACT_GREEN = 2;
+
+/**
+ * Picks the transforms: by the entropy analysis, which misjudges some images as it can't see repeated parts and what the
+ * color transform saves, so its choice is compared with others by coding bands of the image (not for small ones). For images with many
+ * repeated pixels (pages, graphics) that's the best choices with and without the predictor (another one has to be 10%
+ * smaller: the bands don't show everything that repeats), for others with the predictor whether green is subtracted
+ * before the color transform. Returns too whether it's a detailed photo
+ */
+async function chooseTransforms(argb: Uint32Array, width: number, height: number, redBlue: boolean, tuning: Tuning): Promise<{ choice: number, detailed: boolean }> {
+    if (!tuning.analyze) return { choice: PREDICT | SUBTRACT_GREEN, detailed: false };
+    const { bits, repeated } = analyze(argb, width, height, 4), chosen = bits.indexOf(Math.min(...bits));
+    if (!tuning.compare || argb.length < COMPARED_PIXELS) return { choice: chosen, detailed: false };
+    const graphic = repeated > 0.2;
+    if (!graphic && !(chosen & PREDICT && redBlue)) return { choice: chosen, detailed: false };
+    const others = graphic ? [bits[1] < bits[3] ? 1 : 3, bits[0] < bits[2] ? 0 : 2] : [1, 3];
+    const sums = new Map<number, number>([[chosen, 0], ...others.map((c): [number, number] => [c, 0])]);
+    const bands = graphic ? 6 : 4, rows = Math.min(height, Math.max(16, Math.ceil(height / (graphic ? 48 : 64) / 16) * 16));
+    for (let k = 0; k < bands; k++) {
+        const top = Math.max(0, Math.min(height - rows, Math.floor((k + 0.5) * height / bands - rows / 2)));
+        for (const [choice, sum] of sums) {
+            const band = argb.slice(top * width, (top + rows) * width);
+            let extra = 0;
+            if (choice & SUBTRACT_GREEN && redBlue) subtractGreen(band);
+            if (choice & PREDICT) {
+                // (roughly for graphics: the usual predictors, no color transform)
+                extra = 2 * (await applyPredictor(band, width, rows, 4, null, graphic ? GRAPHIC_MODES : tuning.modes)).length;
+                if (redBlue && tuning.colorTransform && !graphic) extra += 12 * (transformColors(band, width, rows)?.changed ?? 0);
+            }
+            const near = streamBits(tokenize(band, width, { ...tuning, chain: 0 }), band);
+            sums.set(choice, sum + extra + (graphic ? Math.min(near, streamBits(tokenize(band, width, { ...tuning, chain: 8 }), band)) : near));
+        }
+    }
+    let best = chosen;
+    for (const [choice, sum] of sums) if (sum < (sums.get(best) as number) && (!graphic || sum < 0.9 * (sums.get(chosen) as number))) best = choice;
+    return { choice: best, detailed: !graphic && (sums.get(best) as number) > DETAILED_BITS * bands * rows * width };
+}
+
+// (in smaller images there's little to gain)
+const COMPARED_PIXELS = 1 << 14;
+const GRAPHIC_MODES = [1, 2, 11, 12];
+// the bits per pixel from which an image without repeated pixels is a detailed photo
+const DETAILED_BITS = 6;
+
+function subtractGreen(pixels: Uint32Array): void {
+    for (let i = 0; i < pixels.length; i++) {
+        const p = pixels[i], green = p >> 8 & 255;
+        // the set bits between red and blue absorb blue's borrow
+        pixels[i] = (p & 0xff00ff00 | (p | 0x0000ff00) - (green << 16 | green) & 0x00ff00ff) >>> 0;
+    }
+}
+
+const COLOR_BITS = 5;
+
+/**
+ * The residuals' red and blue predicted from their green, like libwebp does with the predictor: the multipliers and how
+ * many blocks have some, or null (with the pixels as they were) if red and blue don't take fewer bits in all, with about
+ * 12 bits per block that changes them
+ */
+function transformColors(pixels: Uint32Array, width: number, height: number): { multipliers: Uint32Array, changed: number } | null {
+    const before = pixels.slice(), multipliers = colorTransform(pixels, width, height, COLOR_BITS);
+    // (all multipliers 0 leave the pixels as they are)
+    const changed = multipliers.reduce((n, m) => n + (m !== 0xff000000 ? 1 : 0), 0);
+    if (!changed) return null;
+    if (redBlueBits(pixels) + 12 * changed < redBlueBits(before)) return { multipliers, changed };
+    pixels.set(before);
+    return null;
 }
 
 /**
@@ -1699,19 +1818,26 @@ export function predictorChunks({ p, src, modes, width, height, bits, candidates
         if (x === 0) predicted[x++] = src[row - width];
         predictRun(mode, src, row + x, x1 - x, width, predicted, x - x0);
     };
+    // (the modes in the order they're tried, the last block's first: the others' costs soon exceed a good one's)
+    const order = candidates.map((_, i) => i);
     return chunk => {
         for (let by = chunk * PREDICTOR_ROWS; by < Math.min(blocksY, (chunk + 1) * PREDICTOR_ROWS); by++)
             for (let bx = 0; bx < blocksX; bx++) {
-                let best = candidates[0], bestCost = Infinity;
+                let bestIndex = order[0], bestCost = Infinity;
                 const x0 = bx * size, y0 = by * size, x1 = Math.min(width, x0 + size), y1 = Math.min(height, y0 + size);
-                for (const mode of candidates) {
+                for (const index of order) {
                     let cost = 0;
-                    for (let y = y0; y < y1 && cost < bestCost; y++) {
-                        predictRow(mode, x0, x1, y);
+                    // (at the same cost the first of the candidates)
+                    const limit = index < bestIndex ? bestCost + 1 : bestCost;
+                    for (let y = y0; y < y1 && cost < limit; y++) {
+                        predictRow(candidates[index], x0, x1, y);
                         for (let x = x0, i = y * width + x0; x < x1; x++, i++) cost += residualCost(subPixels(src[i], predicted[x - x0]));
                     }
-                    if (cost < bestCost) { bestCost = cost; best = mode; }
+                    if (cost < limit) { bestCost = cost; bestIndex = index; }
                 }
+                const best = candidates[bestIndex];
+                order.splice(order.indexOf(bestIndex), 1);
+                order.unshift(bestIndex);
                 modes[by * blocksX + bx] = (0xff000000 | best << 8) >>> 0;
                 for (let y = y0; y < y1; y++) {
                     predictRow(best, x0, x1, y);
@@ -1730,7 +1856,7 @@ export async function encode(argb: Uint32Array, width: number, height: number, t
     checkFormatSize('WebP', width, height, 16384);
     const tuning = TUNING[Math.min(2, effort)];
     const colors = new Map<number, number>();
-    for (let i = 0; i < argb.length && colors.size <= 256; i++) if (!colors.has(argb[i])) colors.set(argb[i], colors.size);
+    for (let i = 0; i < argb.length && colors.size <= 256; i++) if ((!i || argb[i] !== argb[i - 1]) && !colors.has(argb[i])) colors.set(argb[i], colors.size);
     if (colors.size > 256) return encodeWith(argb, width, height, null, threads, tuning);
     const indexed = await encodeWith(argb, width, height, colors, threads, tuning);
     // (few colors: their packed indices win)
@@ -1752,7 +1878,7 @@ async function encodeWith(argb: Uint32Array, width: number, height: number, colo
     w.write(hasAlpha ? 1 : 0, 1);
     w.write(0, 3);
 
-    let pixels: Uint32Array, codedWidth = width, predicted = false;
+    let pixels: Uint32Array, codedWidth = width, predicted = false, detailed = false;
     if (colors) {
         // (a palette, with several pixels packed per byte for up to 16 colors; sorted palettes delta-code better)
         const palette = Uint32Array.from([...colors.keys()].sort((a, b) => a - b));
@@ -1768,10 +1894,11 @@ async function encodeWith(argb: Uint32Array, width: number, height: number, colo
         codedWidth = subSize(width, bits);
         pixels = new Uint32Array(codedWidth * height);
         const perPixel = 8 >> bits;
-        for (let y = 0; y < height; y++)
-            for (let x = 0; x < width; x++) {
+        for (let y = 0, i = 0, index = colors.get(argb[0]) as number; y < height; y++)
+            for (let x = 0; x < width; x++, i++) {
                 const o = y * codedWidth + (x >> bits);
-                pixels[o] = (pixels[o] | 0xff000000 | (colors.get(argb[y * width + x]) as number) << 8 + (x & (1 << bits) - 1) * perPixel) >>> 0;
+                if (i && argb[i] !== argb[i - 1]) index = colors.get(argb[i]) as number;
+                pixels[o] = (pixels[o] | 0xff000000 | index << 8 + (x & (1 << bits) - 1) * perPixel) >>> 0;
             }
     } else {
         pixels = threads ? shared(argb) : argb.slice();
@@ -1780,44 +1907,35 @@ async function encodeWith(argb: Uint32Array, width: number, height: number, colo
         for (let i = 0; i < pixels.length && !redBlue; i++) if (pixels[i] & 0x00ff00ff) redBlue = true;
         // (and the predictor and subtracting green only where they're estimated to pay off: graphics with flat areas
         // and repeated parts compress better without the predictor)
-        const { predict, subtractGreen } = tuning.analyze ? analyze(argb, width, height, 4) : { predict: true, subtractGreen: true };
-        if (redBlue && subtractGreen) {
+        const picked = await chooseTransforms(argb, width, height, redBlue, tuning), choice = picked.choice;
+        detailed = picked.detailed;
+        if (redBlue && choice & SUBTRACT_GREEN) {
             w.write(1, 1);
             w.write(Transform.SUBTRACT_GREEN, 2);
-            for (let i = 0; i < pixels.length; i++) {
-                const p = pixels[i], green = p >> 8 & 255;
-                // the set bits between red and blue absorb blue's borrow
-                pixels[i] = (p & 0xff00ff00 | (p | 0x0000ff00) - (green << 16 | green) & 0x00ff00ff) >>> 0;
-            }
+            subtractGreen(pixels);
         }
 
         const bits = 4;
-        if (predict) {
+        if (choice & PREDICT) {
             predicted = true;
             w.write(1, 1);
             w.write(Transform.PREDICTOR, 2);
             w.write(bits - 2, 3);
             const modes = await applyPredictor(pixels, width, height, bits, threads, tuning.modes);
             await writeImage(w, modes, subSize(width, bits), false, null, tuning);
-            // (the residuals' red and blue predicted from their green, like libwebp does with the predictor; not if no block
-            // gains from it, all multipliers 0 leave the pixels as they are)
-            if (redBlue && tuning.colorTransform) {
-                const colorBits = 5, before = pixels.slice(), multipliers = colorTransform(pixels, width, height, colorBits);
-                // (nor if red and blue don't take fewer bits in all, with about 12 bits per block that changes them)
-                const changed = multipliers.reduce((n, m) => n + (m !== 0xff000000 ? 1 : 0), 0);
-                if (changed && redBlueBits(pixels) + 12 * changed >= redBlueBits(before)) pixels.set(before);
-                else if (changed) {
-                    w.write(1, 1);
-                    w.write(Transform.COLOR, 2);
-                    w.write(colorBits - 2, 3);
-                    await writeImage(w, multipliers, subSize(width, colorBits), false, null, tuning);
-                }
+            const colors = redBlue && tuning.colorTransform ? transformColors(pixels, width, height) : null;
+            if (colors) {
+                w.write(1, 1);
+                w.write(Transform.COLOR, 2);
+                w.write(COLOR_BITS - 2, 3);
+                await writeImage(w, colors.multipliers, subSize(width, COLOR_BITS), false, null, tuning);
             }
         }
     }
 
     w.write(0, 1); // no more transforms
-    const chain = predicted && tuning.predictedChain !== undefined ? tuning.predictedChain : tuning.chain;
+    // (a detailed photo's residuals hardly repeat further away than in the pixels next to them; a gradient's do)
+    const chain = detailed ? 0 : predicted && tuning.predictedChain !== undefined ? tuning.predictedChain : tuning.chain;
     await writeImage(w, pixels, codedWidth, true, threads, { ...tuning, chain });
     return w.finish();
 }
