@@ -603,12 +603,13 @@ function resamplePremultiplied(src: Uint8ClampedArray, width: number, height: nu
                 }
             }
 
-            // a is alpha * 255 with BITS fractional bits: unpremultiply, the clamped output rounds and clamps
+            // a is alpha * 255 with BITS fractional bits: unpremultiply, the clamped output rounds and clamps (an alpha
+            // beyond 255 too: the colors overshoot with it, so they are divided by all of it)
             if (a < 127.5 * ONE) {
                 out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
                 continue;
             }
-            const f = 255 / Math.min(a, 65025 * ONE);
+            const f = 255 / a;
             out[o] = r * f;
             out[o + 1] = g * f;
             out[o + 2] = b * f;

@@ -1663,7 +1663,9 @@ export class Image {
                 throw new RangeError(`The image to take the colors from has to be ${this.width}x${this.height}, not ${colors.width}x${colors.height}`);
             // (the gain map's resolution gets the colors at its resolution)
             if (this.__gain_map__) return this.__recolor__(image => image.recolor(image.width === colors.width && image.height === colors.height ? colors : colors.clone().resize(image.width, image.height)));
-            const from = colors.bitmap, to = this.bitmap;
+            const to = this.bitmap;
+            // (a view of the same memory is read before it's written)
+            const from = colors.bitmap.buffer === to.buffer ? colors.bitmap.slice() : colors.bitmap;
             for (let i = 0; i < to.length; i += 4) {
                 to[i] = from[i];
                 to[i + 1] = from[i + 1];
