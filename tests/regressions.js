@@ -578,6 +578,15 @@ const rgba = (image, x, y) => Colors.toRGBA(image.getPixelAt(x, y));
 
         // recolor(image) takes the RGB, keeps the alpha
         const shape = new Image(4, 1).fill(x => [0xffffff00, 0xffffff40, 0xffffff80, 0xffffffff][x]);
+        {
+            // (views of the same memory, one pixel apart)
+            const memory = new Uint8ClampedArray(20), from = new Image(4, 1), to = new Image(4, 1);
+            [32, 64, 128, 192, 0].forEach((v, i) => memory.set([v, v, v, 255], i * 4));
+            from.bitmap = memory.subarray(0, 16);
+            to.bitmap = memory.subarray(4);
+            to.recolor(from);
+            assert([0, 1, 2, 3].map(x => px(to, x, 0)[0]).join() === '32,64,128,192', 'recolor(image) of overlapping views');
+        }
         const filled = shape.clone().recolor(Image.linearGradient(4, 1, {stops: [0xff0000ff, 0x0000ffff], angle: 90}));
         const colors = Image.linearGradient(4, 1, {stops: [0xff0000ff, 0x0000ffff], angle: 90});
         for (let x = 0; x < 4; x++)
