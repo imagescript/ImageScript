@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.20.8
+
+### Security
+
+- SVGs that draw masks, clip paths, layers, filters or texts very many times or inside each other no longer take from many seconds to minutes: the work of a render is limited, by the size of the image and of the document. More throws a `RangeError` ("SVG too complex"). Some extreme SVGs that rendered in about 5 seconds are refused now, such as ones with 300,000 characters of text
+
+### Fixes
+
+- JPEG XL animations with many frames of no duration decode again, as `cjxl` makes them from GIFs with delays of 0: they threw a `RangeError` since 3.20.7. Frames that are never seen are skipped
+- `resize` with `mode: 'bicubic'` keeps the colors at the edges of transparent areas, where opaque pixels came out up to about 10% too bright
+- `recolor(image)` works when both images are views of the same memory
+
 ## 3.20.7
 
 ### Security
