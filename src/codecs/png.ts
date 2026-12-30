@@ -2,6 +2,7 @@ import { crc32 } from './crc.ts';
 import { MAX_PIXELS, checkPixels } from '../util/limits.ts';
 import { concat } from '../util/mem.ts';
 import { littleEndian } from '../util/alpha.ts';
+import { knownCICP, srgbDecode, type ColorInfo, type ColorSpace } from '../util/icc.ts';
 import { encode as utf8, decode as utf8Decode } from '../util/utf8.ts';
 import { orientation as exifOrientation, orientationTag, xmpOrientation } from './exif.ts';
 import { RGBAPaletteBuilder, applyRGBAPalette } from './quantize-rgba.ts';
@@ -17,6 +18,9 @@ const IEND = 0x49454e44;
 const eXIf = 0x65584966;
 const iCCP = 0x69434350;
 const sRGB = 0x73524742;
+const cICP = 0x63494350;
+const gAMA = 0x67414d41;
+const cHRM = 0x6348524d;
 const tEXt = 0x74455874;
 const zTXt = 0x7a545874;
 const iTXt = 0x69545874;
@@ -46,15 +50,13 @@ export interface EncodeOptions {
     filter?: boolean;
 }
 
-export interface Decoded {
+export interface Decoded extends ColorInfo {
     width: number;
     height: number;
     /** 8-bit RGBA */
     pixels: Uint8Array;
     /** Exif orientation (1-8) */
     orientation: number;
-    /** the embedded ICC profile (unless an sRGB chunk says the image is sRGB) */
-    icc?: Uint8Array;
 }
 
 // where the pixels of an (interlacing) pass go: output offset of the pass' row y, and the step between its pixels
@@ -607,8 +609,8 @@ interface Parsed {
     transparency: Uint8Array | null;
     idat: Uint8Array[];
     exif: Uint8Array | null;
-    /** the iCCP chunk, null if there is none or an sRGB chunk */
-    iccp: Uint8Array | null;
+    /** the chunks that describe the colors: only the one that counts */
+    color: { cicp?: [number, number], iccp?: Uint8Array, colorSpace?: ColorSpace };
     text: Array<{ type: number, chunk: Uint8Array }>;
     /** set for APNGs: number of frames and plays (0 = forever) */
     animation: { frames: number, plays: number } | null;
@@ -632,7 +634,7 @@ function parse(array: Uint8Array): Parsed {
     let transparency: Uint8Array | null = null;
     const idat: Uint8Array[] = [];
     let exif: Uint8Array | null = null;
-    let iccp: Uint8Array | null = null, srgb = false;
+    let iccp: Uint8Array | null = null, srgb = false, cicp: Uint8Array | null = null, gamma = 0, chroma: number[] | null = null;
     const text: Array<{ type: number, chunk: Uint8Array }> = [];
     let animation: Parsed['animation'] = null;
     const frames: Parsed['frames'] = [];
@@ -711,6 +713,9 @@ function parse(array: Uint8Array): Parsed {
         } else if (type === eXIf) exif ??= chunk;
         else if (type === iCCP) iccp ??= chunk;
         else if (type === sRGB) srgb = true;
+        else if (type === cICP) cicp ??= chunk;
+        else if (type === gAMA && length === 4) gamma ||= view.getUint32(start) / 100000;
+        else if (type === cHRM && length === 32) chroma ??= Array.from({ length: 8 }, (_, i) => view.getInt32(start + i * 4) / 100000);
         else if (type === tEXt || type === zTXt || type === iTXt) text.push({ type, chunk });
         else if (type === IEND) { ended = true; break; }
 
@@ -738,7 +743,12 @@ function parse(array: Uint8Array): Parsed {
         }
         if (!frames.length || (frames.length < animation.frames && !truncated) || frames.some(f => !f.data.length)) animationError = true;
     }
-    return { header, palette, transparency, idat, exif, iccp: srgb ? null : iccp, text, animation, frames, animationError, truncated, native: { failed: false } };
+    // the first of these that says something: cICP (unless it's HDR's or unknown), sRGB, iCCP, gAMA with cHRM
+    const color: Parsed['color'] = {};
+    if (cicp?.length === 4 && cicp[2] === 0 && cicp[3] === 1 && knownCICP(cicp[0], cicp[1])) color.cicp = [cicp[0], cicp[1]];
+    else if (!srgb && iccp) color.iccp = iccp;
+    else if (!srgb && gamma) color.colorSpace = gammaSpace(gamma, chroma);
+    return { header, palette, transparency, idat, exif, color, text, animation, frames, animationError, truncated, native: { failed: false } };
 }
 
 // the interlace passes of an image ([x start, y start, x step, y step, width, height]) and its inflated size
@@ -799,11 +809,23 @@ export async function decode(array: Uint8Array, maxPixels = MAX_PIXELS): Promise
     const { width, height } = p.header;
     checkPixels(width, height, maxPixels);
     const pixels = await decodeImageData(p, p.idat, width, height);
-    return { width, height, pixels, orientation: orientationOf(p), icc: await profile(p.iccp) };
+    return { width, height, pixels, orientation: orientationOf(p), ...await colorInfo(p) };
 }
 
+// the color space of a gAMA chunk (the exponent the samples were encoded with), with a cHRM chunk's white and primaries
+// (without one sRGB's). 1/2.2 stands for sRGB's curve, which writers of sRGB images store that way (within the 5% that
+// libpng takes as the same)
+function gammaSpace(gamma: number, chroma: number[] | null): ColorSpace {
+    const [wx, wy, rx, ry, gx, gy, bx, by] = chroma ?? [0.3127, 0.329, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06];
+    const curve = Math.abs(gamma * 2.2 - 1) < 0.05 ? srgbDecode : (v: number) => v ** (1 / gamma);
+    return { xy: [[rx, ry], [gx, gy], [bx, by], [wx, wy]], curve };
+}
+
+// what a file says about its colors, as the decoders return it (a damaged profile says nothing)
+const colorInfo = async ({ color }: Parsed): Promise<ColorInfo> => ({ cicp: color.cicp, colorSpace: color.colorSpace, icc: await profile(color.iccp) });
+
 // an iCCP chunk's profile (a name, the compression method 0, the deflated profile), undefined if it's damaged
-async function profile(chunk: Uint8Array | null): Promise<Uint8Array | undefined> {
+async function profile(chunk: Uint8Array | undefined): Promise<Uint8Array | undefined> {
     if (!chunk) return undefined;
     const separator = chunk.indexOf(0);
     if (separator < 1 || separator > 79 || chunk[separator + 1] !== 0) return undefined;
@@ -854,7 +876,7 @@ export function isAnimated(array: Uint8Array): boolean {
  * all of them
  * @return plays: 0 = forever
  */
-export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false, maxPixels = MAX_PIXELS): Promise<{ width: number, height: number, plays: number, frames: AsyncIterable<APNGFrame>, icc?: Uint8Array, orientation: number }> {
+export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false, maxPixels = MAX_PIXELS): Promise<{ width: number, height: number, plays: number, frames: AsyncIterable<APNGFrame>, orientation: number } & ColorInfo> {
     const p = parse(array);
     const { width, height } = p.header;
     const orientation = orientationOf(p);
@@ -867,7 +889,7 @@ export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false,
         const still = async function* (): AsyncGenerator<APNGFrame> {
             yield { x: 0, y: 0, width, height, duration: 0, dispose: 0, blend: 0, pixels };
         };
-        return { width, height, plays: 0, frames: still(), icc: await profile(p.iccp), orientation };
+        return { width, height, plays: 0, frames: still(), ...await colorInfo(p), orientation };
     }
 
     for (const { control: c } of p.frames)
@@ -894,7 +916,7 @@ export async function decodeAnimation(array: Uint8Array, firstFrameOnly = false,
         }
     }
 
-    return { width, height, plays: p.animation.plays, frames: frames(), icc: await profile(p.iccp), orientation };
+    return { width, height, plays: p.animation.plays, frames: frames(), ...await colorInfo(p), orientation };
 }
 
 /**

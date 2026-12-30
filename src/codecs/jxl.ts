@@ -20,7 +20,7 @@ import { encodeRGBA } from './jxl/fast-lossless.ts';
 import { encodeModular } from './jxl/modular-lossless.ts';
 import { encodeVarDCT } from './jxl/vardct-enc.ts';
 import { concat } from '../util/mem.ts';
-import { srgbDecode, type Curve } from '../util/icc.ts';
+import { srgbDecode, type ColorSpace, type Curve } from '../util/icc.ts';
 import { readISO, writeISO, type Params } from './gainmap.ts';
 
 const CONTAINER = [0, 0, 0, 12, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a];
@@ -99,12 +99,6 @@ function codestream(d: Uint8Array): Uint8Array {
         at += p.length;
     }
     return out;
-}
-
-/** A color space given by its primaries and white (xy: red, green, blue, white; null for gray) and tone curve */
-export interface ColorSpace {
-    xy: number[][] | null;
-    curve: Curve;
 }
 
 // the xy chromaticities of the enumerated white points and primaries (red, green, blue)

@@ -1,4 +1,4 @@
-import { colorSpaceTransform, profileTransform } from './util/icc.ts';
+import { colorTransform, type ColorInfo } from './util/icc.ts';
 import * as gifCodec from './codecs/gif.ts';
 import * as png from './codecs/png.ts';
 import * as webp from './codecs/webp.ts';
@@ -775,8 +775,8 @@ export class Animation {
             if (applyOrientation && orientation > 1) for (const frame of frames) frame.image.__orient__(orientation);
             return frames;
         };
-        const profile = (frames: Frame[], icc: Uint8Array | undefined, space?: jxl.ColorSpace): Frame[] => {
-            const transform = !applyColorProfile ? null : icc ? profileTransform(icc) : space ? colorSpaceTransform(space.xy, space.curve) : null;
+        const profile = (frames: Frame[], color: ColorInfo): Frame[] => {
+            const transform = applyColorProfile ? colorTransform(color) : null;
             if (transform) for (const frame of frames) transform(frame.image.bitmap);
             return frames;
         };
@@ -788,7 +788,7 @@ export class Animation {
         if (type === 'webp') {
             const animated = webp.isAnimated(data);
             const decoded = webp.decodeAnimation(data, false, maxPixels);
-            const frames = orient(profile(canvasFrames(decoded.width, decoded.height, webp.composite(decoded)), decoded.icc), decoded.orientation);
+            const frames = orient(profile(canvasFrames(decoded.width, decoded.height, webp.composite(decoded)), decoded), decoded.orientation);
             const animation = new Animation(frames, { loopCount: fromPlays(decoded.loopCount), width: frames[0]?.width ?? decoded.width, height: frames[0]?.height ?? decoded.height });
             animation.__animationSignal__ = animated;
             // (a still image has no duration: the frame's default)
@@ -806,7 +806,7 @@ export class Animation {
             // (composited as they are decoded: the raw frames don't pile up)
             const step = png.compositor(decoded.width, decoded.height), shown: Array<{ pixels: Uint8Array, duration: number }> = [];
             for await (const frame of decoded.frames) shown.push({ pixels: step(frame), duration: frame.duration });
-            const frames = orient(profile(canvasFrames(decoded.width, decoded.height, shown), decoded.icc), decoded.orientation);
+            const frames = orient(profile(canvasFrames(decoded.width, decoded.height, shown), decoded), decoded.orientation);
             const animation = new Animation(frames, { loopCount: fromPlays(decoded.plays), width: frames[0]?.width ?? decoded.width, height: frames[0]?.height ?? decoded.height });
             animation.__animationSignal__ = true;
             return animation;
@@ -814,7 +814,7 @@ export class Animation {
 
         if (type === 'jxl') {
             const frames: Frame[] = [];
-            let loops = Infinity, animated = false, icc: Uint8Array | undefined, space: jxl.ColorSpace | undefined;
+            let loops = Infinity, animated = false, color: ColorInfo = {};
             let orientation = 1, full = null as { width: number, height: number } | null;
             // (a lossy still image decodes scaled down by the size hint, like with Image.decode)
             const hint = sizeHint(options.sizeHint);
@@ -828,8 +828,7 @@ export class Animation {
                 full = decoded.full;
                 loops = fromPlays(decoded.loopCount);
                 animated ||= decoded.animated;
-                icc = decoded.icc;
-                space = decoded.colorSpace;
+                color = decoded;
             }
             // (a gain map that can't be read leaves the frames without one, it doesn't fail the decoding)
             const map = gainMap && data[0] !== 0xff ? await jxl.decodeGainMap(data, maxPixels).catch(() => undefined) : undefined;
@@ -841,7 +840,7 @@ export class Animation {
                 if (full) scaled.__rescale__(full.width, full.height, frame.image.width, frame.image.height);
                 frame.image.gainMap = scaled;
             }
-            for (const frame of orient(profile(frames, icc, space), orientation)) {
+            for (const frame of orient(profile(frames, color), orientation)) {
                 const mapOfFrame = frame.image.gainMap;
                 if (!mapOfFrame || !applyOrientation || orientation <= 1) continue;
                 try {

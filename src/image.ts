@@ -21,7 +21,7 @@ import * as quantize from './codecs/quantize.ts';
 import * as textRenderer from './render/text.ts';
 import * as svgRenderer from './render/svg.ts';
 import { BinaryData, view, isBinaryData } from './util/mem.ts';
-import { cicpTransform, colorSpaceTransform, profileTransform } from './util/icc.ts';
+import { colorTransform, type ColorSpace } from './util/icc.ts';
 import { ImageType } from './image-type.ts';
 import { textLayout, TextLayoutOptions } from './text-layout.ts';
 import { Metadata, resolveMetadata, pngText, exifData, gifComments } from './metadata.ts';
@@ -665,9 +665,9 @@ export interface DecodeOptions {
     /**
      * Whether to use the image's embedded color profile (color information describing its pixels) to convert its
      * colors to sRGB, the standard used by most screens and browsers. Common RGB and gray profiles described by a
-     * color matrix and tone curves are converted, as are AVIFs using other color ranges (such as Display P3 or BT.2020).
-     * Colors outside sRGB are clipped. Profiles that rely on lookup tables, CMYK profiles and profiles already in
-     * sRGB are left unchanged
+     * color matrix and tone curves are converted, as are AVIFs, PNGs and JPEG XLs that name another color space
+     * without a profile (such as Display P3 or BT.2020, or a PNG's gamma). Colors outside sRGB are clipped. Profiles
+     * that rely on lookup tables, CMYK profiles and profiles already in sRGB are left unchanged
      * @defaultValue `true`
      */
     applyColorProfile?: boolean;
@@ -3051,7 +3051,7 @@ export class Image {
 
         // (a JPEG or JPEG XL decoded scaled down: its full size, to scale its gain map alike)
         let fullSize = null as { width: number, height: number } | null;
-        const decoded: { width: number, height: number, pixels: Uint8Array, orientation?: number, icc?: Uint8Array, cicp?: [number, number], colorSpace?: jxl.ColorSpace, gainMap?: avif.DecodedGainMap } = await decoding(async () => {
+        const decoded: { width: number, height: number, pixels: Uint8Array, orientation?: number, icc?: Uint8Array, cicp?: [number, number], colorSpace?: ColorSpace, gainMap?: avif.DecodedGainMap } = await decoding(async () => {
             if (ImageType.isPNG(dataView)) return png.decode(data, maxPixels);
             if (ImageType.isJPEG(dataView)) {
                 const scale = hint ? hintScale(jpeg.header(data), applyOrientation, hint) : 1;
@@ -3095,11 +3095,7 @@ export class Image {
             throw new Error('Unsupported image type');
         });
 
-        // (without one: an AVIF's color primaries and transfer, a JPEG XL's enumerated color space)
-        if (applyColorProfile) {
-            const { icc, cicp, colorSpace } = decoded;
-            (icc ? profileTransform(icc) : cicp ? cicpTransform(...cicp) : colorSpace ? colorSpaceTransform(colorSpace.xy, colorSpace.curve) : null)?.(decoded.pixels);
-        }
+        if (applyColorProfile) colorTransform(decoded)?.(decoded.pixels);
         // (a decoder that reads sizes from damaged data can end up with none, or with other pixels than they say)
         if (!(decoded.width >= 1 && decoded.height >= 1) || decoded.pixels.length !== decoded.width * decoded.height * 4)
             throw new Error('Image: damaged or truncated image data');

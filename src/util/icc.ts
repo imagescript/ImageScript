@@ -142,6 +142,9 @@ const CICP_PRIMARIES: Record<number, number[][]> = {
     22: [[0.630, 0.340], [0.295, 0.605], [0.155, 0.077], [0.3127, 0.3290]],
 };
 const D50 = [0.9642, 1, 0.8249];
+
+/** Whether {@link cicpTransform} knows the primaries and the transfer is one of SDR images */
+export const knownCICP = (primaries: number, transfer: number): boolean => primaries in CICP_PRIMARIES && transfer !== 16 && transfer !== 18;
 const BRADFORD = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296];
 
 /**
@@ -151,10 +154,31 @@ const BRADFORD = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0
  * sRGB)
  */
 export function cicpTransform(primaries: number, transfer: number): ((rgba: Uint8Array | Uint8ClampedArray) => void) | null {
+    if (!knownCICP(primaries, transfer)) return null;
     const xy = CICP_PRIMARIES[primaries];
-    if (!xy || transfer === 16 || transfer === 18) return null;
     const curve: Curve = transfer === 4 ? v => v ** 2.2 : transfer === 5 ? v => v ** 2.8 : transfer === 8 ? v => v : srgbDecode;
     return colorSpaceTransform(xy, curve);
+}
+
+/** a color space: its primaries and white (see {@link colorSpaceTransform}) and its tone curve */
+export interface ColorSpace {
+    xy: number[][] | null;
+    curve: Curve;
+}
+
+/** what a file says about its colors */
+export interface ColorInfo {
+    icc?: Uint8Array;
+    /** CICP color primaries and transfer characteristics */
+    cicp?: [number, number];
+    colorSpace?: ColorSpace;
+}
+
+/** The transform of a decoded file's pixels to sRGB: by its ICC profile, else its CICP codes, else its color space */
+export function colorTransform({ icc, cicp, colorSpace }: ColorInfo): ((rgba: Uint8Array | Uint8ClampedArray) => void) | null {
+    if (icc) return profileTransform(icc);
+    if (cicp) return cicpTransform(...cicp);
+    return colorSpace ? colorSpaceTransform(colorSpace.xy, colorSpace.curve) : null;
 }
 
 /** sRGB's tone curve */
