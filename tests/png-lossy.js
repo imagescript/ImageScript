@@ -334,7 +334,33 @@ const cutout = (width = 160, height = 120) => {
         for (const [name, hash] of Object.entries(HASHES)) if (got[name] !== hash) panic(`${name}: hash ${got[name]}, not ${hash}`);
     }
 
-    // 22. APNG files don't depend on threads either
+    // 22. a small palette keeps the visible colors that fit: an opaque pixel among translucent ones, close shades
+    {
+        const row = (...pixels) => {
+            const image = new Image(pixels.length, 1);
+            image.bitmap.set(pixels.flat());
+            return image;
+        };
+        const pixelsOf = async (image, options) => {
+            const {bitmap} = await Image.decode(await image.encodePNG(options));
+            return Array.from({length: bitmap.length / 4}, (_, i) => bitmap.slice(i * 4, i * 4 + 4).join());
+        };
+        for (const dither of ['none', 'floyd-steinberg', 'atkinson', 'ordered']) {
+            const opaque = await pixelsOf(row([255, 0, 0, 255], [0, 0, 0, 8], [0, 0, 0, 16], [0, 0, 0, 24]), {colors: 2, dither});
+            if (opaque[0] !== '255,0,0,255' || opaque.slice(1).some(p => !p.startsWith('0,0,0,'))) panic(`one opaque pixel, ${dither}: ${opaque.join(' ')}`);
+            const translucent = await pixelsOf(row([0, 0, 0, 255], [80, 80, 80, 255], [160, 160, 160, 255], [255, 0, 0, 128]), {colors: 2, dither});
+            if (translucent[3] !== '255,0,0,128') panic(`one translucent pixel, ${dither}: ${translucent.join(' ')}`);
+            // (the hidden color of a transparent pixel isn't a color)
+            const hidden = await pixelsOf(row([0, 0, 0, 255], [7, 7, 7, 255], [0, 0, 0, 0], [9, 99, 200, 0]), {colors: 3, dither});
+            if (hidden.join(' ') !== '0,0,0,255 7,7,7,255 0,0,0,0 0,0,0,0') panic(`hidden colors, ${dither}: ${hidden.join(' ')}`);
+            // 100 dark shades close to each other use all of the 64 entries
+            const shades = Array.from({length: 100}, (_, i) => [i % 5 * 8 + (i / 5 | 0) % 5, i % 5 * 8, (i / 25 | 0) * 2, 255]);
+            const used = new Set(await pixelsOf(row(...shades), {colors: 64, dither: 'none'}));
+            if (used.size !== 64) panic(`close shades: ${used.size} of 64 entries`);
+        }
+    }
+
+    // 23. APNG files don't depend on threads either
     {
         const big = cutout(1100, 700), frames = [new Frame(big, {duration: 100}), new Frame(big.clone().invert(), {duration: 100})];
         const reference = Buffer.from(await new Animation(frames).encodeAPNG({threads: 8}));

@@ -34,6 +34,9 @@ interface Box {
     score: number;
 }
 
+// the most distinct colors that are counted one by one, to split bins when there are entries left
+const MAX_EXACT = 4096;
+
 /**
  * Builds a palette of at most `colors` entries (straight RGBA, 4 bytes each) for the pixels of images given in two
  * passes (`count` all of them, then `sum` all of them, so none has to be kept): a weighted median cut on
@@ -47,16 +50,35 @@ export class RGBAPaletteBuilder {
     private weight = new Float64Array(0);
     private mean = new Float64Array(0);
     private transparent = false;
+    // the pixels per color (a word of its bytes), null once there are more than MAX_EXACT
+    private exact: Map<number, number> | null = new Map();
 
     count(pixels: Uint8Array): void {
         if (this.summing) throw new Error('RGBAPaletteBuilder: count after sum');
+        let last = 0, run = 0;
+        const add = (): void => {
+            if (!this.exact || !run) return;
+            const seen = this.exact.get(last);
+            if (seen === undefined && this.exact.size === MAX_EXACT) this.exact = null;
+            else this.exact.set(last, (seen ?? 0) + run);
+        };
         for (let i = 0; i < pixels.length; i += 4) {
             const a = pixels[i + 3];
-            if (!a) this.transparent = true;
-            else {
-                this.bins[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)]++;
+            if (!a) {
+                this.transparent = true;
+                continue;
             }
+            this.bins[binOf(pixels[i], pixels[i + 1], pixels[i + 2], a)]++;
+            if (!this.exact) continue;
+            const color = pixels[i] << 24 | pixels[i + 1] << 16 | pixels[i + 2] << 8 | a;
+            if (color !== last) {
+                add();
+                last = color;
+                run = 0;
+            }
+            run++;
         }
+        add();
     }
 
     sum(pixels: Uint8Array): void {
@@ -105,13 +127,15 @@ export class RGBAPaletteBuilder {
             }
         }
         const budget = colors - (transparent ? 1 : 0);
-        // (translucent pixels' share of the entries: their share of the pixels, but at least 15%)
+        // (translucent pixels' share of the entries: their share of the pixels, but at least one for either)
         // (a group that has fewer points than its share gives the rest to the other one)
         let softBudget = Math.min(soft.length, Math.round(budget * softWeight / (solidWeight + softWeight)));
-        if (soft.length && budget >= 2) softBudget = Math.max(1, softBudget);
+        if (soft.length && solid.length && budget >= 2) softBudget = Math.min(budget - 1, Math.max(1, softBudget));
         const solidBudget = Math.min(solid.length, budget - softBudget);
         softBudget = Math.min(soft.length, budget - solidBudget);
-        const centers = Float64Array.from([...reduce(mean, weight, Int32Array.from(solid), solidBudget), ...reduce(mean, weight, Int32Array.from(soft), softBudget)]);
+        // (every bin has an entry and some are left: the bins with the most different colors are split)
+        const centers = this.exact && n < budget ? this.splitBins(this.exact, budget)
+            : Float64Array.from([...reduce(mean, weight, Int32Array.from(solid), solidBudget), ...reduce(mean, weight, Int32Array.from(soft), softBudget)]);
 
         // straight RGBA entries
         const entries = new Map<number, number[]>();
@@ -127,6 +151,20 @@ export class RGBAPaletteBuilder {
         if (transparent) list.push([0, 0, 0, 0]);
         if (!list.length) list.push([0, 0, 0, 0]);
         return Uint8Array.from(list.flat());
+    }
+
+    /** the means of up to `target` clusters of the colors: the bins' colors, those of the most different ones split */
+    private splitBins(colors: Map<number, number>, target: number): Float64Array {
+        const weight = Float64Array.from(colors.values()), mean = new Float64Array(colors.size * 4), bins = new Map<number, number[]>();
+        let id = 0;
+        for (const color of colors.keys()) {
+            const r = color >>> 24, g = color >> 16 & 255, b = color >> 8 & 255, a = color & 255;
+            mean.set([r * a / 255, g * a / 255, b * a / 255, a], id * 4);
+            const bin = binOf(r, g, b, a), members = bins.get(bin);
+            if (members) members.push(id++);
+            else bins.set(bin, [id++]);
+        }
+        return cut(mean, weight, Array.from(bins.values(), members => boxOf(mean, weight, Int32Array.from(members))), target);
     }
 }
 
@@ -153,15 +191,13 @@ function boxOf(mean: Float64Array, weight: Float64Array, members: Int32Array): B
 
 /** median cut of some points, then k-means: the means (4 values each) of up to `target` clusters */
 function reduce(mean: Float64Array, weight: Float64Array, points: Int32Array, target: number): Float64Array {
-    let centers = cut(mean, weight, points, target);
+    let centers = cut(mean, weight, points.length && target > 0 ? [boxOf(mean, weight, points)] : [], target);
     for (let iteration = 0; iteration < 4 && centers.length / 4 > 1; iteration++) centers = refine(mean, weight, points, centers);
     return centers;
 }
 
-/** median cut: the means (4 values each) of up to `target` boxes */
-function cut(mean: Float64Array, weight: Float64Array, points: Int32Array, target: number): Float64Array {
-    const boxes: Box[] = [];
-    if (points.length && target > 0) boxes.push(boxOf(mean, weight, points));
+/** median cut: the means (4 values each) of up to `target` boxes, split from the given ones */
+function cut(mean: Float64Array, weight: Float64Array, boxes: Box[], target: number): Float64Array {
     while (boxes.length < target) {
         let best = -1;
         for (let i = 0; i < boxes.length; i++) if (boxes[i].members.length > 1 && boxes[i].score > 0 && (best < 0 || boxes[i].score > boxes[best].score)) best = i;
