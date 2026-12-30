@@ -1,22 +1,22 @@
 {
   "ImageScript": {
-    "package": "imagescript@4.5.1",
-    "bytes": 2792243,
+    "package": "imagescript@4.6.0",
+    "bytes": 2837008,
     "packages": 1
   },
   "Jimp": {
-    "package": "jimp@2.3.1",
-    "bytes": 17957118,
+    "package": "jimp@2.4.0",
+    "bytes": 18012317,
     "packages": 60
   },
   "image-js": {
     "package": "image-js@1.7.1",
-    "bytes": 47903062,
+    "bytes": 47904058,
     "packages": 55
   },
   "PureJsImage": {
-    "package": "purejsimage@0.29.0",
-    "bytes": 20767672,
+    "package": "purejsimage@0.33.0",
+    "bytes": 25911715,
     "packages": 1
   },
   "Photon": {
