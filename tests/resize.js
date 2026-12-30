@@ -43,4 +43,16 @@ const samePixels = require('./util/pixels');
                                         process.exit(1);
                                 }
                         }
+
+        // the color of an opaque area stays the same next to transparent pixels, also where bicubic's alpha overshoots
+        for (const [w, h, sw, sh] of [[2, 1, 8, 1], [1, 2, 1, 8], [2, 2, 9, 7]]) {
+                const edge = new Image(w, h).fill((x, y) => x === w - 1 && y === h - 1 ? 0x6496c8ff : 0xe7164d00);
+                const large = edge.resize(sw, sh, {mode: 'bicubic'}).bitmap;
+                if (large[large.length - 1] !== 255) { console.error('bicubic edge: not opaque'); process.exit(1); }
+                for (let i = 0; i < large.length; i += 4)
+                        if (large[i + 3] > 40 && [100, 150, 200].some((v, k) => Math.abs(large[i + k] - v) > 3)) {
+                                console.error(`bicubic edge ${w}x${h}: ${large.slice(i, i + 4)}`);
+                                process.exit(1);
+                        }
+        }
 })();
