@@ -1,8 +1,8 @@
 const {Image, LimitError} = require('..');
 const fs = require('fs');
 
-// (Bun's JavaScriptCore runs the layout several times slower than V8)
-const slack = process.versions.bun ? 4 : 1;
+// (Bun's JavaScriptCore runs the layout several times slower than V8, as does V8 collecting coverage)
+const slack = process.versions.bun || process.env.NODE_V8_COVERAGE ? 4 : 1;
 
 const panic = message => {
 	console.error(message);
